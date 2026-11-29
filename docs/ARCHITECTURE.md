@@ -45,7 +45,7 @@ ships two first-class surfaces (REPL and web) and one batch surface
 | Surface | Entry point | Process model | Confirmation channel | Per-session state |
 |---------|-------------|---------------|----------------------|-------------------|
 | **REPL** | `make repl` → `python -m agentic_cab repl` | One long-lived Python process. Stdin loop reads chat input; agent calls tools in-process. | `CLIConfirmationChannel` reads bare y/n from `/dev/tty` — a separate file handle from stdin, so chat text cannot inject approvals. | Adapter instance lives for the whole process; provider in-memory caches (`_option_cache`, `_intent_cache`) survive across turns naturally. |
-| **Web** | `make web` → `uvicorn agentic_cab.web.app:create_app --factory` | Single uvicorn worker, FastAPI app. One browser tab = one server-minted `session_id` (`POST /sessions`). SSE stream pushes assistant tokens and gate prompts; `POST /sessions/{session_id}/confirmations/{subject_id}` delivers the y/n. Requests with a non-loopback `Host` get 400 (`TrustedHostMiddleware`); state-changing requests with a foreign `Origin` get 403 (`SameOriginMiddleware`). See "Web session authentication" below. | `WebConfirmationChannel` blocks the tool call on an `asyncio.Future` resolved by the POST handler — only the caller's own session channel is reachable. | `UberSimAdapter` is memoized per `session_id` (PR #8) so option/intent caches survive within a session. They do not survive worker restart — see WRITEUP §2 "Provider option durability". |
+| **Web** | `make web` → `uvicorn agentic_cab.web.app:create_app --factory` | Single uvicorn worker, FastAPI app. One browser tab = one server-minted `session_id` (`POST /sessions`). SSE stream pushes assistant tokens and gate prompts, fanned out per-subscriber so every open tab gets every event, with pending prompts replayed to a new stream; `POST /sessions/{session_id}/confirmations/{subject_id}` delivers the y/n. Requests with a non-loopback `Host` get 400 (`TrustedHostMiddleware`); state-changing requests with a foreign `Origin` get 403 (`SameOriginMiddleware`). Errors reach the browser as `"internal error"` plus a `correlation_id`. See "Web session authentication" below. | `WebConfirmationChannel` blocks the tool call on an `asyncio.Future` resolved by the POST handler — only the caller's own session channel is reachable. | `UberSimAdapter` is memoized per `session_id` (PR #8) so option/intent caches survive within a session. They do not survive worker restart — see WRITEUP §2 "Provider option durability". |
 | **Scenarios** | `make transcripts` (or `pytest -m scenario`) | Per-scenario in-process run with a `FrozenClock` and a `ScriptedConfirmationChannel`. Each scenario is a fresh state DB and adapter under a `tmp_path`. | `ScriptedConfirmationChannel` reads decisions from the scenario YAML. | Isolated per run; not shared with REPL/web. |
 
 Shared by all three surfaces:
@@ -120,6 +120,33 @@ an identifier (who approved) and is recorded as `approver_id` on the
 `verified` row. The confirmation body carries only `approved`; the approver is
 set inside `WebConfirmationChannel`, whose `resolve()` has no approver
 parameter at all.
+
+SSE delivery (`web/sse.py`, `SessionEventBus`) is per-subscriber: each
+authorized `GET /events` stream opens its own queue, and `publish` fans every
+row out to all of the session's subscribers, so two tabs (or a reconnect that
+overlaps a dying connection) each receive every event, `pending_confirmation`
+included. Each queue holds at most 256 rows; a subscriber that falls that far
+behind is disconnected (queue drained, stream ended) rather than silently
+losing a row, and its `EventSource` reconnects on its own. A new stream first
+replays the prompts still pending on its own session's channel
+(`WebConfirmationChannel.pending_events()`), so a prompt published during a
+reconnect gap still reaches the human. Seeing a prompt grants nothing: one
+`resolve()` decides, once, with the session's principal. A bus entry exists
+only while it has a subscriber: `publish` with no subscriber drops the row and
+creates nothing, the stream's subscription is closed when the client
+disconnects, and session eviction (idle or LRU) calls `_bus.close_session(sid)`
+to end that session's streams. Publishes to unknown or evicted ids therefore
+cannot grow memory; the JSONL action log stays the durable record.
+
+Error contract: the browser never sees exception text. A failed chat turn
+publishes `{"kind": "error", "message": "internal error", "correlation_id": …}`
+on the SSE stream, and any unhandled route exception returns 500
+`{"detail": "internal error", "correlation_id": …}`. The `correlation_id` is a
+ULID (`core/ids.py::new_correlation_id`, injected into `create_app` as
+`correlation_ids`); the exception and traceback are logged to structlog only
+(`web.chat.error` / `web.unhandled_error`) under the same id. The confirmation
+404 detail is the constant `"no pending confirmation"` and never echoes the
+requested `subject_id`.
 
 Not deployed today: no container, no orchestrator, no horizontal scale. The web surface assumes a single worker (in-memory adapter memoization is per-process; SSE expects sticky sessions). Production direction — a worker pool with shared-store option durability, secrets-manager-backed credentials, and a polling `track_booking` loop — is sketched in [`docs/WRITEUP.md`](WRITEUP.md) §2 and the priority list in §3.
 
