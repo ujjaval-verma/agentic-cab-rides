@@ -6,11 +6,23 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from agentic_cab.core.fingerprint import canonical_json, fingerprint
-from agentic_cab.core.types import Money, Option, RideOptionDetails
+from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, RouteStop
 
 # Pinned sha256 digest of _opt(). If this breaks because Pydantic changed serialization,
 # update the pin AND decide whether existing stored fingerprints need migrating.
-_OPT_PINNED_DIGEST = "1ef947fca566803bb4a8cf67fa206eb3d7994fe53725a46e59291d4d7855df22"
+# Re-pinned when RideOptionDetails gained `route` (the confirmation summary is built from
+# the fingerprinted snapshot). Stored drafts from before that change no longer verify;
+# drafts live for minutes, so no migration is needed.
+_OPT_PINNED_DIGEST = "2645466351c869db2a1546fcf7cba41df3300efc5d532278d23484cfb3595dca"
+
+
+def _route() -> RideRoute:
+    return RideRoute(
+        pickup=RouteStop(formatted="1 Market St, San Francisco", lat=37.79, lng=-122.39),
+        dropoff=RouteStop(formatted="SFO Terminal 2", lat=37.6164, lng=-122.3853),
+        when=datetime(2026, 5, 19, 12, 30, tzinfo=UTC),
+        party_size=2,
+    )
 
 
 def _opt() -> Option:
@@ -21,7 +33,7 @@ def _opt() -> Option:
         price=Money(amount_cents=1500, currency="USD"),
         eta_seconds=180,
         when=None,
-        details=RideOptionDetails(vehicle_class="uberx", capacity=4),
+        details=RideOptionDetails(vehicle_class="uberx", capacity=4, route=_route()),
         provider_metadata={"zone": "SF-1"},
         expires_at=datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
     )
@@ -36,6 +48,17 @@ def test_fingerprint_is_64_hex():
 def test_fingerprint_changes_on_price_mutation():
     a = _opt()
     b = a.model_copy(update={"price": Money(amount_cents=9999, currency="USD")})
+    assert fingerprint(a) != fingerprint(b)  # noqa: S101 pytest assertion
+
+
+def test_fingerprint_changes_on_route_mutation():
+    """The route is in the fingerprinted snapshot, so a swapped dropoff is a mismatch."""
+    a = _opt()
+    assert isinstance(a.details, RideOptionDetails)  # noqa: S101 pytest assertion
+    assert a.details.route is not None  # noqa: S101 pytest assertion
+    evil = RouteStop(formatted="Somewhere Else", lat=37.0, lng=-122.0)
+    route_b = a.details.route.model_copy(update={"dropoff": evil})
+    b = a.model_copy(update={"details": a.details.model_copy(update={"route": route_b})})
     assert fingerprint(a) != fingerprint(b)  # noqa: S101 pytest assertion
 
 
