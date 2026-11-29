@@ -9,6 +9,7 @@ request on its channel, and calling POST /sessions/{sid}/confirmations/{subject_
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import agentic_cab.web.app as app_module
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.web.app import (
@@ -27,11 +29,14 @@ from agentic_cab.web.app import (
     _SESSION_COOKIE_MAX_AGE,
     _SESSION_IDLE_TTL,
     _create_session,
+    _event_stream,
     _evict_stale_sessions,
     _sessions,
     create_app,
 )
-from agentic_cab.web.channel import WebConfirmationChannel
+from agentic_cab.web.sse import SessionEventBus
+from tests.unit._web_helpers import await_pending as _await_pending
+from tests.unit._web_helpers import await_subscribers
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +51,14 @@ def _isolated_sessions() -> Iterator[None]:
     _sessions.clear()
     yield
     _sessions.clear()
+
+
+@pytest.fixture(autouse=True)
+def bus(monkeypatch: pytest.MonkeyPatch) -> SessionEventBus:
+    """A fresh module-level SSE bus per test, so bus state never leaks across tests."""
+    fresh = SessionEventBus()
+    monkeypatch.setattr(app_module, "_bus", fresh)
+    return fresh
 
 
 # Loopback base URL for every web test client. Starlette's default Host
@@ -504,14 +517,6 @@ def _confirmation_req(subject_id: str) -> ConfirmationRequest:
     )
 
 
-async def _await_pending(channel: WebConfirmationChannel) -> None:
-    for _ in range(200):
-        if channel.has_pending():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("confirmation never became pending")
-
-
 def _new_app(tmp_path: Path) -> FastAPI:
     return create_app(
         data_dir=tmp_path / "data",
@@ -755,7 +760,7 @@ def test_get_session_log_returns_empty_for_fresh_session(tmp_path: Path) -> None
     assert data["rows"] == []  # noqa: S101 pytest assertion
 
 
-def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
+def test_startup_flushes_pending_confirmations(tmp_path: Path, bus: SessionEventBus) -> None:
     """On startup, pending_confirmations rows are re-published to the SSE bus.
 
     We seed the pending_confirmations table directly (bypassing the channel)
@@ -806,6 +811,9 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
     pending = store.list_pending_confirmations(now=datetime.now(UTC))
     ids = {r.request.subject_id for r in pending}
     assert "draft-startup-test" in ids  # noqa: S101 pytest assertion
+    # Nobody is subscribed at startup: the flush publishes into an empty bus and
+    # must not create an entry for the pre-restart session.
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
 def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> None:
@@ -1237,3 +1245,69 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
     response = client.post("/chat", json={"session_id": sid, "message": "hi again"})
     assert response.status_code == 403  # noqa: S101 pytest assertion
     assert sid not in _sessions  # noqa: S101 pytest assertion
+
+
+# ---------- SSE stream lifecycle and bus cleanup ----------
+#
+# `_event_stream` is driven directly with anext/aclose: TestClient and httpx's
+# ASGI transport deadlock on an infinite SSE body (see
+# test_get_events_route_is_registered).
+
+
+async def test_event_stream_close_removes_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        stream = _event_stream(bus, _sessions[sid].channel, sid)
+        first = asyncio.ensure_future(anext(stream))
+        await await_subscribers(bus, sid, 1)
+
+        bus.publish(sid, {"kind": "action_log", "seq": 1})
+        event = await asyncio.wait_for(first, timeout=2.0)
+        assert json.loads(event["data"]) == {"kind": "action_log", "seq": 1}  # noqa: S101 pytest assertion
+
+        await stream.aclose()
+        assert bus.session_count() == 0  # noqa: S101 pytest assertion
+
+
+def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    client, clock = _make_clocked_client(tmp_path)
+    sid = _mint(client)
+    bus.open(sid)
+    bus.open(sid)
+
+    clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
+    _mint(client)  # runs the eviction sweep
+
+    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sid) == 0  # noqa: S101 pytest assertion
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
+
+
+def test_lru_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
+    store.apply_schema()
+    sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
+    for sid in sids:
+        _create_session(sid, store=store, clock=clock)
+        clock.tick(timedelta(seconds=1))
+    bus.open(sids[0])  # least recently used: evicted
+    bus.open(sids[1])  # survives
+
+    _evict_stale_sessions(clock)
+
+    assert sids[0] not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sids[0]) == 0  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sids[1]) == 1  # noqa: S101 pytest assertion
+    assert bus.session_count() == 1  # noqa: S101 pytest assertion
+
+
+def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient, bus: SessionEventBus) -> None:
+    unknown = [_ulid(1000 + i) for i in range(50)]
+    for sid in unknown:
+        assert app.get("/events", params={"session_id": sid}).status_code == 403  # noqa: S101 pytest assertion
+        bus.publish(sid, {"kind": "action_log"})
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
+    assert not _sessions  # noqa: S101 pytest assertion

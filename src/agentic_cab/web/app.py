@@ -279,6 +279,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
     ]
     for sid in idle_ids:
         del _sessions[sid]
+        _bus.close_session(sid)
         _log.info("web.session.evicted", session_id=sid, reason="idle")
 
     overflow = len(_sessions) - _MAX_SESSIONS
@@ -289,6 +290,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
         )
         for sid, _state in evictable[:overflow]:
             del _sessions[sid]
+            _bus.close_session(sid)
             _log.info("web.session.evicted", session_id=sid, reason="lru")
 
         remaining_overflow = len(_sessions) - _MAX_SESSIONS
@@ -297,6 +299,20 @@ def _evict_stale_sessions(clock: Clock) -> None:
                 "web.session.cap_exceeded_pinned",
                 overflow=remaining_overflow,
             )
+
+
+async def _event_stream(
+    bus: SessionEventBus, channel: WebConfirmationChannel, session_id: str
+) -> AsyncGenerator[dict[str, str], None]:
+    """Body of `GET /events` for an already-authorized session.
+
+    The subscription is registered before the first await and closed when the
+    generator ends — sse-starlette cancels it on client disconnect — so the bus
+    entry lives exactly as long as the stream.
+    """
+    with bus.open(session_id) as sub:
+        async for row in sub:
+            yield {"data": json.dumps(row, default=str)}
 
 
 # ---------- App factory ----------
@@ -404,17 +420,12 @@ def create_app(
         Authorized before any stream opens; EventSource sends the same-origin
         session cookie automatically, so the token never rides in the URL.
         """
-        _auth(request, session_id)
+        state = _auth(request, session_id)
         _log.info("web.events.subscribe", session_id=session_id)
-
-        async def _generator() -> AsyncGenerator[dict[str, str], None]:
-            async for row in _bus.subscribe(session_id):
-                yield {"data": json.dumps(row, default=str)}
-
         # ping=15 sends a `: ping` comment every 15s so browsers / proxies / OS
         # idle timers don't kill the stream when the agent is quiet. ping=0
         # disabled this and surfaced as spurious "connection lost" banners.
-        return EventSourceResponse(_generator(), ping=15)
+        return EventSourceResponse(_event_stream(_bus, state.channel, session_id), ping=15)
 
     @app.post("/sessions")
     async def create_session(request: Request) -> JSONResponse:
