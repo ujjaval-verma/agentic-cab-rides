@@ -24,6 +24,10 @@ Origin: `SameOriginMiddleware` (web/origin.py) refuses (403) any POST/PUT/
 PATCH/DELETE whose `Origin` is present and not this server's own origin, so a
 page on another localhost port cannot drive /chat or approve a confirmation.
 
+Errors: a failed chat turn (SSE `error` event) and any unhandled route
+exception (500) carry only `"internal error"` plus a ULID `correlation_id`; the
+exception detail is logged to structlog under that id and never sent.
+
 Layer: web/* may import from agent/, tools/, adapters/. Nothing in tools/ or
 adapters/ may import from here (invariant 1).
 """
@@ -248,6 +252,7 @@ _FORBIDDEN = "forbidden"
 # The only error text the browser ever sees for a server-side failure; the
 # detail is logged under the correlation id returned alongside it.
 _INTERNAL_ERROR = "internal error"
+_NO_PENDING_CONFIRMATION = "no pending confirmation"
 
 
 def _authorize(
@@ -419,6 +424,22 @@ def create_app(
         www_redirect=False,
     )
 
+    async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
+        """Any exception a route did not handle: generic 500 body, detail to structlog."""
+        cid = correlation_ids()
+        _log.error(
+            "web.unhandled_error",
+            path=request.url.path,
+            method=request.method,
+            correlation_id=cid,
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=500, content={"detail": _INTERNAL_ERROR, "correlation_id": cid}
+        )
+
+    app.add_exception_handler(Exception, _unhandled_error)
+
     # Mount static files (CSS, JS) — served under /static/
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -575,9 +596,8 @@ def create_app(
         """
         state = _auth(request, session_id)
         if not state.channel.resolve(subject_id, approved=body.approved):
-            raise HTTPException(
-                status_code=404, detail=f"No pending confirmation for {subject_id!r}"
-            )
+            # Constant detail: the response never echoes request-supplied text.
+            raise HTTPException(status_code=404, detail=_NO_PENDING_CONFIRMATION)
         _log.info(
             "web.confirmation.resolved",
             session_id=session_id,

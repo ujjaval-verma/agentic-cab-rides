@@ -1367,6 +1367,40 @@ def test_app_js_error_branch_renders_correlation_id() -> None:
     assert "innerHTML =" not in js  # noqa: S101 pytest assertion
 
 
+def test_unhandled_route_error_returns_generic_500_with_correlation_id(tmp_path: Path) -> None:
+    client = _client(_app_with_fixed_cid(tmp_path), raise_server_exceptions=False)
+    sid = _mint(client)
+    with (
+        patch(
+            "agentic_cab.web.app.JSONLActionLog.read",
+            side_effect=RuntimeError("internal-detail-x"),
+        ),
+        capture_logs() as logs,
+    ):
+        response = client.get(f"/sessions/{sid}/log")
+
+    assert response.status_code == 500  # noqa: S101 pytest assertion
+    assert response.json() == {"detail": "internal error", "correlation_id": _CID}  # noqa: S101 pytest assertion
+    assert "internal-detail" not in response.text  # noqa: S101 pytest assertion
+    errors = [e for e in logs if e["event"] == "web.unhandled_error"]
+    assert len(errors) == 1  # noqa: S101 pytest assertion
+    assert errors[0]["correlation_id"] == _CID  # noqa: S101 pytest assertion
+    assert errors[0]["method"] == "GET"  # noqa: S101 pytest assertion
+    assert errors[0]["path"] == f"/sessions/{sid}/log"  # noqa: S101 pytest assertion
+    assert errors[0]["exc_info"]  # noqa: S101 pytest assertion
+
+
+async def test_confirmation_404_does_not_echo_subject_id(tmp_path: Path) -> None:
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        response = await client.post(
+            f"/sessions/{sid}/confirmations/probe-subject-123", json={"approved": True}
+        )
+    assert response.status_code == 404  # noqa: S101 pytest assertion
+    assert response.json() == {"detail": "no pending confirmation"}  # noqa: S101 pytest assertion
+    assert "probe-subject-123" not in response.text  # noqa: S101 pytest assertion
+
+
 def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
     client, clock = _make_clocked_client(tmp_path)
     sid = _mint(client)
