@@ -1269,6 +1269,55 @@ async def test_event_stream_close_removes_bus_entry(tmp_path: Path, bus: Session
         assert bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
+async def test_event_stream_replays_pending_confirmation_to_late_subscriber(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    """A prompt published while no stream was open still reaches the next stream."""
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        channel = _sessions[sid].channel
+        task = asyncio.ensure_future(channel.request(_confirmation_req("draft-late")))
+        await _await_pending(channel)
+        assert bus.session_count() == 0, "published into an empty bus"  # noqa: S101 pytest assertion
+
+        stream = _event_stream(bus, channel, sid)
+        event = json.loads((await asyncio.wait_for(anext(stream), timeout=2.0))["data"])
+        assert event["kind"] == "pending_confirmation"  # noqa: S101 pytest assertion
+        assert event["subject_id"] == "draft-late"  # noqa: S101 pytest assertion
+
+        # Live rows follow the replay on the same stream.
+        bus.publish(sid, {"kind": "action_log"})
+        live = json.loads((await asyncio.wait_for(anext(stream), timeout=2.0))["data"])
+        assert live == {"kind": "action_log"}  # noqa: S101 pytest assertion
+
+        await stream.aclose()
+        channel.resolve("draft-late", approved=False)
+        await asyncio.wait_for(task, timeout=3.0)
+
+
+async def test_event_stream_never_replays_another_sessions_prompt(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+        sid_a = await _amint(client_a)
+        sid_b = await _amint(client_b)
+        channel_b = _sessions[sid_b].channel
+        task = asyncio.ensure_future(channel_b.request(_confirmation_req("draft-of-b")))
+        await _await_pending(channel_b)
+
+        stream_a = _event_stream(bus, _sessions[sid_a].channel, sid_a)
+        first = asyncio.ensure_future(anext(stream_a))
+        await await_subscribers(bus, sid_a, 1)
+        bus.publish(sid_a, {"kind": "marker"})
+        event = json.loads((await asyncio.wait_for(first, timeout=2.0))["data"])
+        assert event == {"kind": "marker"}, "B's prompt must never reach A's stream"  # noqa: S101 pytest assertion
+
+        await stream_a.aclose()
+        channel_b.resolve("draft-of-b", approved=False)
+        await asyncio.wait_for(task, timeout=3.0)
+
+
 def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
     client, clock = _make_clocked_client(tmp_path)
     sid = _mint(client)

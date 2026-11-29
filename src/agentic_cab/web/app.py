@@ -309,8 +309,15 @@ async def _event_stream(
     The subscription is registered before the first await and closed when the
     generator ends — sse-starlette cancels it on client disconnect — so the bus
     entry lives exactly as long as the stream.
+
+    Prompts still pending on this session's own channel are replayed first, so
+    one published while no stream was open (reconnect gap, new tab) is not
+    lost. Open and snapshot happen with no await between them: a prompt is
+    either in the snapshot or queued on the subscription, never both or neither.
     """
     with bus.open(session_id) as sub:
+        for event in channel.pending_events():
+            yield {"data": json.dumps(event, default=str)}
         async for row in sub:
             yield {"data": json.dumps(row, default=str)}
 

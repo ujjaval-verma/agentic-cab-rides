@@ -19,6 +19,8 @@ Lifecycle:
   matching pending request exists (idempotent — safe to call twice).
 - The future is always cleaned up via try/finally so a closed tab (timeout) never
   leaks a pending entry.
+- The published event is kept alongside the future (popped at the same points)
+  so `pending_events()` can replay it to an SSE stream opened later.
 
 Invariant 2: the agent never sees confirmed=True without this channel resolving it.
 """
@@ -65,6 +67,10 @@ class WebConfirmationChannel:
         self._store = store
         self._clock = clock
         self._pending: dict[str, asyncio.Future[ConfirmationResult]] = {}
+        # The pending_confirmation event published for each pending subject_id,
+        # kept so a stream that opens later (second tab, reconnect) can be shown
+        # the prompt. Delivery only: the decision path never reads it.
+        self._events: dict[str, dict[str, Any]] = {}
 
     async def request(self: Self, req: ConfirmationRequest) -> ConfirmationResult:
         loop = asyncio.get_running_loop()
@@ -89,6 +95,7 @@ class WebConfirmationChannel:
             "fingerprint": req.fingerprint,
             "expires_at": req.expires_at.isoformat(),
         }
+        self._events[req.subject_id] = event
         self._bus.publish(self._session_id, event)
 
         now = datetime.now(UTC)
@@ -107,6 +114,7 @@ class WebConfirmationChannel:
             )
         finally:
             self._pending.pop(req.subject_id, None)
+            self._events.pop(req.subject_id, None)
             # Clear durable state regardless of how the future resolved.
             if self._store is not None:
                 self._store.pop_pending_confirmation(req.subject_id)
@@ -121,6 +129,15 @@ class WebConfirmationChannel:
         """
         return bool(self._pending)
 
+    def pending_events(self: Self) -> list[dict[str, Any]]:
+        """Copies of the pending_confirmation events still awaiting a decision.
+
+        Replayed by the `/events` stream to a subscriber that opened after the
+        prompt was published. Seeing a prompt grants nothing: `resolve()` still
+        decides, once, with this channel's own principal.
+        """
+        return [dict(event) for event in self._events.values()]
+
     def resolve(self: Self, subject_id: str, *, approved: bool) -> bool:
         """Resolve a pending confirmation request from the browser.
 
@@ -131,6 +148,7 @@ class WebConfirmationChannel:
         False if no pending request exists for subject_id (safe to call multiple times).
         """
         future = self._pending.pop(subject_id, None)
+        self._events.pop(subject_id, None)
         if future is None or future.done():
             return False
 
