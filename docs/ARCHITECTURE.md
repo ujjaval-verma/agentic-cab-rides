@@ -197,7 +197,11 @@ that the architecture leans on:
 - **`Draft`** carries `option_snapshot: Option` (frozen at prepare-time) and
   `fingerprint: str` (`sha256(canonical_json(option_snapshot))`). The
   fingerprint is the structural guard against mutation between prepare and
-  confirm.
+  confirm. A ride option carries its route in `RideOptionDetails.route`
+  (`RideRoute`: pickup and dropoff as `RouteStop{formatted, lat, lng}`, `when`,
+  `party_size`), copied from the intent by the provider at discover time, so
+  the route is covered by the fingerprint. `Draft.intent_snapshot` is not
+  fingerprinted; it feeds only re-quote and the intent hash.
 - **`Booking`** carries `summary: Option`, `events: list[BookingEvent]`, and
   an optional `cancellation: CancellationInfo`. The booking's `intent_hash`
   is not a field on the `Booking` model — it is persisted in SQLite against
@@ -234,7 +238,14 @@ The gated tool is where most invariants compose. The algorithm
 6. **`store.claim_or_recall(key, "confirm")`.** If recalled, short-circuit
    with a `replayed=true` executed row and return the recalled booking — the
    original channel approval is canonical for this key (no re-prompt).
-7. **`await channel.request(ConfirmationRequest(...))`.** If approved →
+7. **`await channel.request(ConfirmationRequest(...))`.** The `summary` the
+   human approves on is rendered by `confirm_summary(draft.option_snapshot)`
+   from the fingerprinted snapshot only — never from `intent_snapshot`, tool
+   args or the `prepare_booking` result. It is a `Confirm {title}?` header plus
+   fixed labelled lines: `Pickup:` and `Dropoff:` (formatted text and
+   coordinates), `Pickup time:`, `Party size:`, `Price:`. Control and
+   line-separator characters in interpolated text become spaces, so injected
+   text cannot forge a labelled line. If approved →
    `provider.confirm(draft_id, idempotency_key)`; persist the Booking and
    `store.finalize_idempotency(key, booking)`. A user-decline calls
    `release_claim` so a retry with identical intent re-derives the same key

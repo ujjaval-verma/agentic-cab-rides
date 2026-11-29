@@ -11,6 +11,8 @@ from agentic_cab.core.types import (
     Money,
     RideIntent,
     RideOptionDetails,
+    RideRoute,
+    RouteStop,
 )
 
 
@@ -34,6 +36,23 @@ def test_ride_intent_defaults():
 def test_option_details_discriminated():
     details = RideOptionDetails(vehicle_class="uberx", capacity=4)
     assert details.kind == "ride"  # noqa: S101 pytest assertion
+
+
+def test_ride_route_has_no_raw_field():
+    """RouteStop is the log-safe {formatted, lat, lng} shape — invariant 8."""
+    assert set(RouteStop.model_fields) == {"formatted", "lat", "lng"}  # noqa: S101 pytest assertion
+    with pytest.raises(ValidationError):
+        RouteStop(formatted="A", lat=0.0, lng=0.0, raw="secret")  # type: ignore[call-arg]
+
+
+def test_ride_route_is_frozen_and_optional_on_details():
+    stop = RouteStop(formatted="A", lat=1.0, lng=2.0)
+    route = RideRoute(pickup=stop, dropoff=stop, when="now", party_size=2)
+    with pytest.raises(ValidationError):
+        route.party_size = 3  # type: ignore[misc]
+    assert RideOptionDetails(vehicle_class="uberx", capacity=4).route is None  # noqa: S101 pytest assertion
+    details = RideOptionDetails(vehicle_class="uberx", capacity=4, route=route)
+    assert details.route == route  # noqa: S101 pytest assertion
 
 
 def _location() -> AddressRef:

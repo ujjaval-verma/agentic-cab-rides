@@ -71,10 +71,36 @@ Intent = Annotated[
 ]
 
 
+class RouteStop(BaseModel):
+    """Log-safe stop: {formatted, lat, lng} only, never `raw` (invariant 8)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    formatted: str
+    lat: float
+    lng: float
+
+
+class RideRoute(BaseModel):
+    """Route copied into the fingerprinted option snapshot.
+
+    The confirmation summary is rendered from this, so what the human approves is
+    covered by the fingerprint check (invariant 3).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    pickup: RouteStop
+    dropoff: RouteStop
+    when: Literal["now"] | datetime
+    party_size: int
+
+
 class RideOptionDetails(BaseModel):
     kind: Literal["ride"] = "ride"
     vehicle_class: str  # "uberx" | "comfort" | "uberxl" | "black" — P1 only ships uberx
     capacity: int
+    # None keeps legacy construction sites and stored Booking.summary rows loadable;
+    # confirm_booking fails closed on a ride draft without a route.
+    route: RideRoute | None = None
 
 
 class AppointmentOptionDetails(BaseModel):

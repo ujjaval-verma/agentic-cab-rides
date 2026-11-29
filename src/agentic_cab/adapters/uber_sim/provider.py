@@ -25,6 +25,7 @@ from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id
 from agentic_cab.core.ports import Clock
 from agentic_cab.core.types import (
+    AddressRef,
     Booking,
     CancellationInfo,
     Draft,
@@ -33,6 +34,8 @@ from agentic_cab.core.types import (
     Option,
     RideIntent,
     RideOptionDetails,
+    RideRoute,
+    RouteStop,
     VehicleClass,
 )
 
@@ -59,6 +62,21 @@ def _km(a_lat: float, a_lng: float, b_lat: float, b_lng: float) -> float:
     dlambda = math.radians(b_lng - a_lng)
     h = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return 2 * earth_radius_km * math.asin(math.sqrt(h))
+
+
+def _stop(ref: AddressRef) -> RouteStop:
+    """Log-safe projection of an AddressRef — no `raw` (invariant 8)."""
+    return RouteStop(formatted=ref.formatted, lat=ref.lat, lng=ref.lng)
+
+
+def _route_from_intent(intent: RideIntent) -> RideRoute:
+    """Copy the route into the option so the fingerprint covers what the human approves."""
+    return RideRoute(
+        pickup=_stop(intent.pickup),
+        dropoff=_stop(intent.dropoff),
+        when=intent.when,
+        party_size=intent.party_size,
+    )
 
 
 def _apply_surge(price: Money, multiplier: Decimal) -> Money:
@@ -113,6 +131,7 @@ class UberSimAdapter:
             else Decimal("1")
         )
 
+        route = _route_from_intent(intent)
         options: list[Option] = []
         for vc in _VEHICLE_CLASSES:
             base = base_price(vc, km, float(est_min))
@@ -124,7 +143,7 @@ class UberSimAdapter:
                 price=surged,
                 eta_seconds=180,
                 when=None,
-                details=RideOptionDetails(vehicle_class=vc, capacity=_CAPACITY[vc]),
+                details=RideOptionDetails(vehicle_class=vc, capacity=_CAPACITY[vc], route=route),
                 provider_metadata={"distance_km": round(km, 3)},
                 expires_at=now + timedelta(minutes=5),
             )

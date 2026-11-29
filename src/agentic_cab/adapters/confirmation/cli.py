@@ -43,9 +43,11 @@ class CLIConfirmationChannel:
 
     async def request(self: Self, req: ConfirmationRequest) -> ConfirmationResult:
         fingerprint_prefix = req.fingerprint[:12]
+        # The summary is multi-line (header + labelled route/time/party/price lines);
+        # indent every line so the block reads as one prompt.
         prompt_lines = [
             "",
-            f"  {req.summary}",
+            *(f"  {line}" for line in req.summary.split("\n")),
             f"  Fingerprint: {fingerprint_prefix}...",
             "",
         ]

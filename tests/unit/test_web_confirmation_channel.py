@@ -105,6 +105,32 @@ async def test_request_publishes_pending_confirmation_event() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pending_confirmation_summary_is_passed_through_verbatim() -> None:
+    """The modal renders the multi-line route summary exactly as the tool built it."""
+    bus = SessionEventBus()
+    channel = _channel(bus)
+    summary = (
+        "Confirm UberX — ~5 min?\n"
+        "Pickup: 1 Market St (37.79000, -122.39000)\n"
+        "Dropoff: SFO Terminal 2 (37.61640, -122.38530)\n"
+        "Pickup time: now\n"
+        "Party size: 2\n"
+        "Price: $15.05 USD"
+    )
+    req = _make_req(subject_id="draft-multiline").model_copy(update={"summary": summary})
+
+    with bus.open(_SESSION) as tab:
+        task = asyncio.ensure_future(channel.request(req))
+        await await_pending(channel)
+        event = await asyncio.wait_for(anext(tab), timeout=2.0)
+        assert event["kind"] == "pending_confirmation"  # noqa: S101 pytest assertion
+        assert event["summary"] == summary  # noqa: S101 pytest assertion
+        assert channel.pending_events()[0]["summary"] == summary  # noqa: S101 pytest assertion
+        channel.resolve(req.subject_id, approved=False)
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_request_returns_declined_on_resolve_false() -> None:
     bus = SessionEventBus()
     channel = _channel(bus)

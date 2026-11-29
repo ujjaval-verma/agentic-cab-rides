@@ -4,7 +4,8 @@ Algorithm:
   1. Load draft; reject if missing / expired / already consumed.
   2. Fingerprint check — abort on mismatch (invariant 3).
   3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
-  3a. Intent guard — must be a RideIntent with RideOptionDetails.
+  3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
+      (the confirmation summary renders only from that fingerprinted route).
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
@@ -22,9 +23,10 @@ Four-row log pattern (invariant 6):
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Callable
-from datetime import datetime
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -40,7 +42,14 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
-from agentic_cab.core.types import Draft, RideIntent, RideOptionDetails
+from agentic_cab.core.types import (
+    Draft,
+    Money,
+    Option,
+    RideIntent,
+    RideOptionDetails,
+    RouteStop,
+)
 
 
 class ConfirmArgs(BaseModel):
@@ -48,9 +57,62 @@ class ConfirmArgs(BaseModel):
     intent_override_nonce: str | None = None
 
 
+def _one_line(text: str) -> str:
+    """Collapse control and line/paragraph-separator characters to spaces.
+
+    Titles and addresses are provider/geocoder/model-reachable text; without this an
+    embedded newline could forge a second labelled line in the confirmation prompt.
+    """
+    return "".join(" " if _breaks_line(ch) else ch for ch in text)
+
+
+def _breaks_line(ch: str) -> bool:
+    category = unicodedata.category(ch)
+    return category.startswith("C") or category in ("Zl", "Zp")
+
+
+def _stop_line(label: str, stop: RouteStop) -> str:
+    return f"{label}: {_one_line(stop.formatted)} ({stop.lat:.5f}, {stop.lng:.5f})"
+
+
+def _when_text(when: Literal["now"] | datetime) -> str:
+    if when == "now":
+        return "now"
+    aware = when if when.tzinfo is not None else when.replace(tzinfo=UTC)
+    return aware.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _price_text(price: Money) -> str:
+    # Integer arithmetic only (invariant 10).
+    cents = price.amount_cents
+    return f"${cents // 100}.{cents % 100:02d} {_one_line(price.currency)}"
+
+
+def confirm_summary(option: Option) -> str:
+    """Render the text the human approves on, from the fingerprinted option only.
+
+    Never reads intent_snapshot, tool args or anything model-authored beyond what the
+    fingerprint already covers. Raises ValueError for an option without a ride route;
+    confirm_booking rejects such drafts before reaching the gate.
+    """
+    details = option.details
+    if not isinstance(details, RideOptionDetails) or details.route is None:
+        raise ValueError("confirm_summary needs a ride option with a route")
+    route = details.route
+    return "\n".join(
+        [
+            f"Confirm {_one_line(option.title)}?",
+            _stop_line("Pickup", route.pickup),
+            _stop_line("Dropoff", route.dropoff),
+            f"Pickup time: {_when_text(route.when)}",
+            f"Party size: {route.party_size}",
+            f"Price: {_price_text(option.price)}",
+        ]
+    )
+
+
 def _summary(draft: Draft) -> str:
-    snap = draft.option_snapshot
-    return f"Confirm {snap.title} for ${snap.price.amount_cents / 100:.2f} {snap.price.currency}?"
+    return confirm_summary(draft.option_snapshot)
 
 
 def _validate_draft(
@@ -127,6 +189,17 @@ def _compute_intent_context(
             "option_details_unsupported",
         )
         return "", 0, ("rejected", {"reason": "option_details_unsupported"})
+
+    # Fail closed: the confirmation summary renders only from the fingerprinted route,
+    # so a ride snapshot without one has nothing trustworthy to show the human.
+    # Rejected here, before the idempotency claim, so no release_claim is needed.
+    if draft.option_snapshot.details.route is None:
+        emit_verified(
+            {**base_checks, "option_route_missing": True},
+            "rejected",
+            "option_route_missing",
+        )
+        return "", 0, ("rejected", {"reason": "option_route_missing"})
 
     ih = intent_hash(
         draft.intent_snapshot,
@@ -447,4 +520,4 @@ async def confirm_booking(
     return _emit_outcome("confirmed", {"booking_id": booking.booking_id})
 
 
-__all__ = ["ConfirmArgs", "confirm_booking"]
+__all__ = ["ConfirmArgs", "confirm_booking", "confirm_summary"]
