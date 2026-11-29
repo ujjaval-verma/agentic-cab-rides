@@ -28,6 +28,8 @@ from agentic_cab.core.types import (
     Option,
     RideIntent,
     RideOptionDetails,
+    RideRoute,
+    RouteStop,
 )
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 
@@ -44,7 +46,16 @@ def _opt() -> Option:
         price=Money(amount_cents=1500, currency="USD"),
         eta_seconds=180,
         when=None,
-        details=RideOptionDetails(vehicle_class="uberx", capacity=4),
+        details=RideOptionDetails(
+            vehicle_class="uberx",
+            capacity=4,
+            route=RideRoute(
+                pickup=RouteStop(formatted="A", lat=37.0, lng=-122.0),
+                dropoff=RouteStop(formatted="B", lat=37.1, lng=-122.1),
+                when="now",
+                party_size=1,
+            ),
+        ),
         expires_at=datetime(2026, 5, 20, 13, 0, tzinfo=UTC),
     )
 

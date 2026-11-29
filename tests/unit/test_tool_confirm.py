@@ -435,6 +435,53 @@ async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, me
 
 
 @pytest.mark.asyncio
+async def test_ride_draft_without_route_fails_closed(harness, meter, monkeypatch) -> None:
+    """No route in the fingerprinted snapshot → nothing trustworthy to show → reject
+    before the idempotency claim and the gate (invariants 2, 5, 6)."""
+    store, log, clock, sim = harness
+    draft = store.get_draft(await _prepare(sim, log, clock))
+    assert draft is not None  # noqa: S101 pytest assertion
+    assert isinstance(draft.option_snapshot.details, RideOptionDetails)  # noqa: S101 pytest assertion
+    routeless = draft.option_snapshot.model_copy(
+        update={"details": draft.option_snapshot.details.model_copy(update={"route": None})}
+    )
+    legacy = draft.model_copy(
+        update={
+            "draft_id": new_draft_id(),
+            "option_snapshot": routeless,
+            "fingerprint": fingerprint(routeless),
+        }
+    )
+    assert isinstance(legacy.intent_snapshot, RideIntent)  # noqa: S101 pytest assertion
+    store.put_draft(legacy)
+
+    def _no_claim(*_a: object, **_k: object) -> None:
+        raise AssertionError("claim_or_recall must not run for a route-less draft")
+
+    monkeypatch.setattr(store, "claim_or_recall", _no_claim)
+    ch = _CapturingChannel(clock)
+    result = await confirm_booking(
+        ConfirmArgs(draft_id=legacy.draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "option_route_missing"  # noqa: S101 pytest assertion
+    assert ch.captured == []  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    verified = rows[1]
+    assert verified["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert verified["reason"] == "option_route_missing"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_retry_after_synthetic_failure_reuses_idempotency_key(
     harness, monkeypatch: pytest.MonkeyPatch, meter
 ) -> None:

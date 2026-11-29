@@ -4,7 +4,8 @@ Algorithm:
   1. Load draft; reject if missing / expired / already consumed.
   2. Fingerprint check — abort on mismatch (invariant 3).
   3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
-  3a. Intent guard — must be a RideIntent with RideOptionDetails.
+  3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
+      (the confirmation summary renders only from that fingerprinted route).
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
@@ -188,6 +189,17 @@ def _compute_intent_context(
             "option_details_unsupported",
         )
         return "", 0, ("rejected", {"reason": "option_details_unsupported"})
+
+    # Fail closed: the confirmation summary renders only from the fingerprinted route,
+    # so a ride snapshot without one has nothing trustworthy to show the human.
+    # Rejected here, before the idempotency claim, so no release_claim is needed.
+    if draft.option_snapshot.details.route is None:
+        emit_verified(
+            {**base_checks, "option_route_missing": True},
+            "rejected",
+            "option_route_missing",
+        )
+        return "", 0, ("rejected", {"reason": "option_route_missing"})
 
     ih = intent_hash(
         draft.intent_snapshot,
