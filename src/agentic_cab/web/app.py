@@ -24,6 +24,10 @@ Origin: `SameOriginMiddleware` (web/origin.py) refuses (403) any POST/PUT/
 PATCH/DELETE whose `Origin` is present and not this server's own origin, so a
 page on another localhost port cannot drive /chat or approve a confirmation.
 
+Errors: a failed chat turn (SSE `error` event) and any unhandled route
+exception (500) carry only `"internal error"` plus a ULID `correlation_id`; the
+exception detail is logged to structlog under that id and never sent.
+
 Layer: web/* may import from agent/, tools/, adapters/. Nothing in tools/ or
 adapters/ may import from here (invariant 1).
 """
@@ -36,7 +40,7 @@ import hmac
 import json
 import os
 import secrets
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -62,7 +66,13 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.chat import _TOOL_DEFS as _AGENT_TOOL_DEFS
 from agentic_cab.agent.chat import build_handlers
 from agentic_cab.agent.loop import run_turn
-from agentic_cab.core.ids import SessionId, new_principal_id, new_session_id, new_turn_id
+from agentic_cab.core.ids import (
+    SessionId,
+    new_correlation_id,
+    new_principal_id,
+    new_session_id,
+    new_turn_id,
+)
 from agentic_cab.core.ports import Clock
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.web.channel import WebConfirmationChannel
@@ -239,6 +249,10 @@ def _create_session(
 
 
 _FORBIDDEN = "forbidden"
+# The only error text the browser ever sees for a server-side failure; the
+# detail is logged under the correlation id returned alongside it.
+_INTERNAL_ERROR = "internal error"
+_NO_PENDING_CONFIRMATION = "no pending confirmation"
 
 
 def _authorize(
@@ -279,6 +293,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
     ]
     for sid in idle_ids:
         del _sessions[sid]
+        _bus.close_session(sid)
         _log.info("web.session.evicted", session_id=sid, reason="idle")
 
     overflow = len(_sessions) - _MAX_SESSIONS
@@ -289,6 +304,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
         )
         for sid, _state in evictable[:overflow]:
             del _sessions[sid]
+            _bus.close_session(sid)
             _log.info("web.session.evicted", session_id=sid, reason="lru")
 
         remaining_overflow = len(_sessions) - _MAX_SESSIONS
@@ -297,6 +313,27 @@ def _evict_stale_sessions(clock: Clock) -> None:
                 "web.session.cap_exceeded_pinned",
                 overflow=remaining_overflow,
             )
+
+
+async def _event_stream(
+    bus: SessionEventBus, channel: WebConfirmationChannel, session_id: str
+) -> AsyncGenerator[dict[str, str], None]:
+    """Body of `GET /events` for an already-authorized session.
+
+    The subscription is registered before the first await and closed when the
+    generator ends — sse-starlette cancels it on client disconnect — so the bus
+    entry lives exactly as long as the stream.
+
+    Prompts still pending on this session's own channel are replayed first, so
+    one published while no stream was open (reconnect gap, new tab) is not
+    lost. Open and snapshot happen with no await between them: a prompt is
+    either in the snapshot or queued on the subscription, never both or neither.
+    """
+    with bus.open(session_id) as sub:
+        for event in channel.pending_events():
+            yield {"data": json.dumps(event, default=str)}
+        async for row in sub:
+            yield {"data": json.dumps(row, default=str)}
 
 
 # ---------- App factory ----------
@@ -319,6 +356,7 @@ def create_app(
     clock: Clock | None = None,
     bind_host: str | None = None,
     settings: RuntimeSettings | None = None,
+    correlation_ids: Callable[[], str] = new_correlation_id,
 ) -> FastAPI:
     """Create and return the FastAPI application.
 
@@ -329,6 +367,8 @@ def create_app(
     session-eviction timing without sleeping (CLAUDE.md invariant 9).
     `bind_host` (else `AGENTIC_CAB_WEB_HOST`) joins loopback on the Host
     allowlist; all-interfaces addresses add nothing and `"*"` raises `ValueError`.
+    `correlation_ids` mints the id returned with every generic error (and logged
+    with its detail); tests inject a constant.
     """
     _hosts = _allowed_hosts(bind_host)
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
@@ -384,6 +424,22 @@ def create_app(
         www_redirect=False,
     )
 
+    async def _unhandled_error(request: Request, exc: Exception) -> JSONResponse:
+        """Any exception a route did not handle: generic 500 body, detail to structlog."""
+        cid = correlation_ids()
+        _log.error(
+            "web.unhandled_error",
+            path=request.url.path,
+            method=request.method,
+            correlation_id=cid,
+            exc_info=exc,
+        )
+        return JSONResponse(
+            status_code=500, content={"detail": _INTERNAL_ERROR, "correlation_id": cid}
+        )
+
+    app.add_exception_handler(Exception, _unhandled_error)
+
     # Mount static files (CSS, JS) — served under /static/
     if _STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -404,17 +460,12 @@ def create_app(
         Authorized before any stream opens; EventSource sends the same-origin
         session cookie automatically, so the token never rides in the URL.
         """
-        _auth(request, session_id)
+        state = _auth(request, session_id)
         _log.info("web.events.subscribe", session_id=session_id)
-
-        async def _generator() -> AsyncGenerator[dict[str, str], None]:
-            async for row in _bus.subscribe(session_id):
-                yield {"data": json.dumps(row, default=str)}
-
         # ping=15 sends a `: ping` comment every 15s so browsers / proxies / OS
         # idle timers don't kill the stream when the agent is quiet. ping=0
         # disabled this and surfaced as spurious "connection lost" banners.
-        return EventSourceResponse(_generator(), ping=15)
+        return EventSourceResponse(_event_stream(_bus, state.channel, session_id), ping=15)
 
     @app.post("/sessions")
     async def create_session(request: Request) -> JSONResponse:
@@ -514,9 +565,15 @@ def create_app(
                 state.history = new_history
                 # Publish the final agent reply as an SSE event.
                 _bus.publish(session_id, {"kind": "agent_reply", "text": text})
-            except Exception as exc:
-                _log.exception("web.chat.error", session_id=session_id, exc=str(exc))
-                _bus.publish(session_id, {"kind": "error", "message": str(exc)})
+            except Exception:
+                # The browser gets a fixed message plus an opaque id; the
+                # exception detail and traceback go to structlog only.
+                cid = correlation_ids()
+                _log.exception("web.chat.error", session_id=session_id, correlation_id=cid)
+                _bus.publish(
+                    session_id,
+                    {"kind": "error", "message": _INTERNAL_ERROR, "correlation_id": cid},
+                )
 
         # Keep a reference so the task isn't garbage-collected before it completes.
         _task = asyncio.create_task(_run_turn())
@@ -539,9 +596,8 @@ def create_app(
         """
         state = _auth(request, session_id)
         if not state.channel.resolve(subject_id, approved=body.approved):
-            raise HTTPException(
-                status_code=404, detail=f"No pending confirmation for {subject_id!r}"
-            )
+            # Constant detail: the response never echoes request-supplied text.
+            raise HTTPException(status_code=404, detail=_NO_PENDING_CONFIRMATION)
         _log.info(
             "web.confirmation.resolved",
             session_id=session_id,

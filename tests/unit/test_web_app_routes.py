@@ -9,6 +9,7 @@ request on its channel, and calling POST /sessions/{sid}/confirmations/{subject_
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,9 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
+import agentic_cab.web.app as app_module
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.web.app import (
@@ -27,11 +30,14 @@ from agentic_cab.web.app import (
     _SESSION_COOKIE_MAX_AGE,
     _SESSION_IDLE_TTL,
     _create_session,
+    _event_stream,
     _evict_stale_sessions,
     _sessions,
     create_app,
 )
-from agentic_cab.web.channel import WebConfirmationChannel
+from agentic_cab.web.sse import SessionEventBus
+from tests.unit._web_helpers import await_pending as _await_pending
+from tests.unit._web_helpers import await_subscribers
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +52,14 @@ def _isolated_sessions() -> Iterator[None]:
     _sessions.clear()
     yield
     _sessions.clear()
+
+
+@pytest.fixture(autouse=True)
+def bus(monkeypatch: pytest.MonkeyPatch) -> SessionEventBus:
+    """A fresh module-level SSE bus per test, so bus state never leaks across tests."""
+    fresh = SessionEventBus()
+    monkeypatch.setattr(app_module, "_bus", fresh)
+    return fresh
 
 
 # Loopback base URL for every web test client. Starlette's default Host
@@ -469,6 +483,13 @@ def test_architecture_doc_names_host_and_origin_checks() -> None:
     assert "Origin" in doc  # noqa: S101 pytest assertion
 
 
+def test_architecture_doc_describes_sse_fanout_and_error_contract() -> None:
+    doc = (Path(__file__).resolve().parents[2] / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    assert "per-subscriber" in doc  # noqa: S101 pytest assertion
+    assert "correlation_id" in doc  # noqa: S101 pytest assertion
+    assert "close_session" in doc  # noqa: S101 pytest assertion
+
+
 def test_get_index_serves_html(app: TestClient) -> None:
     """GET / returns 200 with HTML content (or 404 if static not built yet)."""
     response = app.get("/")
@@ -502,14 +523,6 @@ def _confirmation_req(subject_id: str) -> ConfirmationRequest:
         details={},
         expires_at=datetime.now(UTC) + timedelta(seconds=30),
     )
-
-
-async def _await_pending(channel: WebConfirmationChannel) -> None:
-    for _ in range(200):
-        if channel.has_pending():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("confirmation never became pending")
 
 
 def _new_app(tmp_path: Path) -> FastAPI:
@@ -755,7 +768,7 @@ def test_get_session_log_returns_empty_for_fresh_session(tmp_path: Path) -> None
     assert data["rows"] == []  # noqa: S101 pytest assertion
 
 
-def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
+def test_startup_flushes_pending_confirmations(tmp_path: Path, bus: SessionEventBus) -> None:
     """On startup, pending_confirmations rows are re-published to the SSE bus.
 
     We seed the pending_confirmations table directly (bypassing the channel)
@@ -806,6 +819,9 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
     pending = store.list_pending_confirmations(now=datetime.now(UTC))
     ids = {r.request.subject_id for r in pending}
     assert "draft-startup-test" in ids  # noqa: S101 pytest assertion
+    # Nobody is subscribed at startup: the flush publishes into an empty bus and
+    # must not create an entry for the pre-restart session.
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
 def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> None:
@@ -1237,3 +1253,200 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
     response = client.post("/chat", json={"session_id": sid, "message": "hi again"})
     assert response.status_code == 403  # noqa: S101 pytest assertion
     assert sid not in _sessions  # noqa: S101 pytest assertion
+
+
+# ---------- SSE stream lifecycle and bus cleanup ----------
+#
+# `_event_stream` is driven directly with anext/aclose: TestClient and httpx's
+# ASGI transport deadlock on an infinite SSE body (see
+# test_get_events_route_is_registered).
+
+
+async def test_event_stream_close_removes_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        stream = _event_stream(bus, _sessions[sid].channel, sid)
+        first = asyncio.ensure_future(anext(stream))
+        await await_subscribers(bus, sid, 1)
+
+        bus.publish(sid, {"kind": "action_log", "seq": 1})
+        event = await asyncio.wait_for(first, timeout=2.0)
+        assert json.loads(event["data"]) == {"kind": "action_log", "seq": 1}  # noqa: S101 pytest assertion
+
+        await stream.aclose()
+        assert bus.session_count() == 0  # noqa: S101 pytest assertion
+
+
+async def test_event_stream_replays_pending_confirmation_to_late_subscriber(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    """A prompt published while no stream was open still reaches the next stream."""
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        channel = _sessions[sid].channel
+        task = asyncio.ensure_future(channel.request(_confirmation_req("draft-late")))
+        await _await_pending(channel)
+        assert bus.session_count() == 0, "published into an empty bus"  # noqa: S101 pytest assertion
+
+        stream = _event_stream(bus, channel, sid)
+        event = json.loads((await asyncio.wait_for(anext(stream), timeout=2.0))["data"])
+        assert event["kind"] == "pending_confirmation"  # noqa: S101 pytest assertion
+        assert event["subject_id"] == "draft-late"  # noqa: S101 pytest assertion
+
+        # Live rows follow the replay on the same stream.
+        bus.publish(sid, {"kind": "action_log"})
+        live = json.loads((await asyncio.wait_for(anext(stream), timeout=2.0))["data"])
+        assert live == {"kind": "action_log"}  # noqa: S101 pytest assertion
+
+        await stream.aclose()
+        channel.resolve("draft-late", approved=False)
+        await asyncio.wait_for(task, timeout=3.0)
+
+
+async def test_event_stream_never_replays_another_sessions_prompt(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+        sid_a = await _amint(client_a)
+        sid_b = await _amint(client_b)
+        channel_b = _sessions[sid_b].channel
+        task = asyncio.ensure_future(channel_b.request(_confirmation_req("draft-of-b")))
+        await _await_pending(channel_b)
+
+        stream_a = _event_stream(bus, _sessions[sid_a].channel, sid_a)
+        first = asyncio.ensure_future(anext(stream_a))
+        await await_subscribers(bus, sid_a, 1)
+        bus.publish(sid_a, {"kind": "marker"})
+        event = json.loads((await asyncio.wait_for(first, timeout=2.0))["data"])
+        assert event == {"kind": "marker"}, "B's prompt must never reach A's stream"  # noqa: S101 pytest assertion
+
+        await stream_a.aclose()
+        channel_b.resolve("draft-of-b", approved=False)
+        await asyncio.wait_for(task, timeout=3.0)
+
+
+# ---------- Error contract: generic message + correlation id ----------
+
+_CID = _ulid(99)
+
+
+def _app_with_fixed_cid(tmp_path: Path) -> FastAPI:
+    return _app_with(tmp_path, correlation_ids=lambda: _CID)
+
+
+async def test_chat_turn_failure_publishes_generic_error_with_correlation_id(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    async def _failing_run_turn(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("internal-detail-x")
+
+    with (
+        patch("agentic_cab.web.app.run_turn", new=_failing_run_turn),
+        patch("agentic_cab.web.app.Anthropic"),
+        capture_logs() as logs,
+    ):
+        async with _async_client(_app_with_fixed_cid(tmp_path)) as client:
+            sid = await _amint(client)
+            with bus.open(sid) as sub:
+                response = await client.post("/chat", json={"session_id": sid, "message": "hi"})
+                assert response.status_code == 200  # noqa: S101 pytest assertion
+                row = await asyncio.wait_for(anext(sub), timeout=2.0)
+
+    assert row == {"kind": "error", "message": "internal error", "correlation_id": _CID}  # noqa: S101 pytest assertion
+    assert "internal-detail" not in json.dumps(row)  # noqa: S101 pytest assertion
+    errors = [e for e in logs if e["event"] == "web.chat.error"]
+    assert len(errors) == 1  # noqa: S101 pytest assertion
+    assert errors[0]["correlation_id"] == _CID  # noqa: S101 pytest assertion
+    assert errors[0]["session_id"] == sid  # noqa: S101 pytest assertion
+    assert errors[0]["exc_info"] is True  # traceback goes to structlog only  # noqa: S101 pytest assertion
+
+
+def test_app_js_error_branch_renders_correlation_id() -> None:
+    js = (Path(__file__).resolve().parents[2] / "src/agentic_cab/web/static/app.js").read_text(
+        encoding="utf-8"
+    )
+    branch = js[js.index('row.kind === "error"') :]
+    branch = branch[: branch.index("} else")]
+    assert "row.correlation_id" in branch  # noqa: S101 pytest assertion
+    assert '"[error] internal error (ref "' in branch  # noqa: S101 pytest assertion
+    assert "row.message" not in branch, "server text is never rendered"  # noqa: S101 pytest assertion
+    assert "innerHTML =" not in js  # noqa: S101 pytest assertion
+
+
+def test_unhandled_route_error_returns_generic_500_with_correlation_id(tmp_path: Path) -> None:
+    client = _client(_app_with_fixed_cid(tmp_path), raise_server_exceptions=False)
+    sid = _mint(client)
+    with (
+        patch(
+            "agentic_cab.web.app.JSONLActionLog.read",
+            side_effect=RuntimeError("internal-detail-x"),
+        ),
+        capture_logs() as logs,
+    ):
+        response = client.get(f"/sessions/{sid}/log")
+
+    assert response.status_code == 500  # noqa: S101 pytest assertion
+    assert response.json() == {"detail": "internal error", "correlation_id": _CID}  # noqa: S101 pytest assertion
+    assert "internal-detail" not in response.text  # noqa: S101 pytest assertion
+    errors = [e for e in logs if e["event"] == "web.unhandled_error"]
+    assert len(errors) == 1  # noqa: S101 pytest assertion
+    assert errors[0]["correlation_id"] == _CID  # noqa: S101 pytest assertion
+    assert errors[0]["method"] == "GET"  # noqa: S101 pytest assertion
+    assert errors[0]["path"] == f"/sessions/{sid}/log"  # noqa: S101 pytest assertion
+    assert errors[0]["exc_info"]  # noqa: S101 pytest assertion
+
+
+async def test_confirmation_404_does_not_echo_subject_id(tmp_path: Path) -> None:
+    async with _async_client(_new_app(tmp_path)) as client:
+        sid = await _amint(client)
+        response = await client.post(
+            f"/sessions/{sid}/confirmations/probe-subject-123", json={"approved": True}
+        )
+    assert response.status_code == 404  # noqa: S101 pytest assertion
+    assert response.json() == {"detail": "no pending confirmation"}  # noqa: S101 pytest assertion
+    assert "probe-subject-123" not in response.text  # noqa: S101 pytest assertion
+
+
+def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    client, clock = _make_clocked_client(tmp_path)
+    sid = _mint(client)
+    bus.open(sid)
+    bus.open(sid)
+
+    clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
+    _mint(client)  # runs the eviction sweep
+
+    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sid) == 0  # noqa: S101 pytest assertion
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
+
+
+def test_lru_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
+    store.apply_schema()
+    sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
+    for sid in sids:
+        _create_session(sid, store=store, clock=clock)
+        clock.tick(timedelta(seconds=1))
+    bus.open(sids[0])  # least recently used: evicted
+    bus.open(sids[1])  # survives
+
+    _evict_stale_sessions(clock)
+
+    assert sids[0] not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sids[0]) == 0  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(sids[1]) == 1  # noqa: S101 pytest assertion
+    assert bus.session_count() == 1  # noqa: S101 pytest assertion
+
+
+def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient, bus: SessionEventBus) -> None:
+    unknown = [_ulid(1000 + i) for i in range(50)]
+    for sid in unknown:
+        assert app.get("/events", params={"session_id": sid}).status_code == 403  # noqa: S101 pytest assertion
+        bus.publish(sid, {"kind": "action_log"})
+    assert bus.session_count() == 0  # noqa: S101 pytest assertion
+    assert not _sessions  # noqa: S101 pytest assertion

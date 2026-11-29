@@ -7,6 +7,7 @@ import pytest
 from agentic_cab.core.ids import (
     cancel_idempotency_key,
     new_action_id,
+    new_correlation_id,
     new_draft_id,
     new_idempotency_key,
     new_principal_id,
@@ -73,6 +74,15 @@ def test_ids_are_ulids():
         value = factory()
         assert isinstance(value, str)  # noqa: S101 pytest assertion
         assert len(value) == 26  # ULID canonical length  # noqa: S101 pytest assertion
+
+
+def test_new_correlation_id_is_ulid() -> None:
+    cid = new_correlation_id()
+    assert parse_session_id(cid) == cid  # same canonical ULID pattern  # noqa: S101 pytest assertion
+
+
+def test_new_correlation_ids_are_distinct() -> None:
+    assert len({new_correlation_id() for _ in range(100)}) == 100  # noqa: S101 pytest assertion
 
 
 def test_ids_are_sortable_by_creation():
