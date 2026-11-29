@@ -141,6 +141,34 @@ class TestCLIConfirmationChannel:
         assert result.approver is None  # noqa: S101 pytest assertion
 
     @pytest.mark.asyncio
+    async def test_multiline_summary_is_written_indented_before_fingerprint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every line of the route-bearing summary reaches the terminal, indented."""
+        fake_tty = tmp_path / "fake_tty"
+        fake_tty.write_text("n\n")
+        stderr = io.StringIO()
+        monkeypatch.setattr(sys, "stderr", stderr)
+        summary_lines = [
+            "Confirm UberX — ~5 min?",
+            "Pickup: 1 Market St (37.79000, -122.39000)",
+            "Dropoff: SFO Terminal 2 (37.61640, -122.38530)",
+            "Pickup time: now",
+            "Party size: 2",
+            "Price: $15.05 USD",
+        ]
+        req = _make_request().model_copy(update={"summary": "\n".join(summary_lines)})
+        channel = CLIConfirmationChannel(
+            clock=_make_clock(), principal_id=_PRINCIPAL_ID, tty_path=str(fake_tty)
+        )
+        await channel.request(req)
+        written = stderr.getvalue().split("\n")
+        start = written.index(f"  {summary_lines[0]}")
+        expected = [f"  {line}" for line in summary_lines]
+        assert written[start : start + len(expected)] == expected  # noqa: S101 pytest assertion
+        assert written[start + len(expected)] == f"  Fingerprint: {_FAKE_FINGERPRINT[:12]}..."  # noqa: S101 pytest assertion
+
+    @pytest.mark.asyncio
     async def test_raises_when_tty_unopenable(self) -> None:
         """Channel must raise OSError when tty_path cannot be opened — no silent fallback."""
         channel = CLIConfirmationChannel(
