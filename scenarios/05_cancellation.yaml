@@ -15,7 +15,7 @@ sim:
 confirmation:
   channel: scripted
   script:
-    - match: "Confirm UberX"
+    - match: ["Confirm UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:"]
       action: approve
     - match: "Cancel UberX"
       action: approve

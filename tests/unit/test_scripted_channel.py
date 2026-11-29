@@ -54,6 +54,48 @@ async def test_match_decline() -> None:
     assert res.channel == "scripted"  # noqa: S101 pytest assertion
 
 
+def _req(summary: str) -> ConfirmationRequest:
+    return ConfirmationRequest(
+        subject_id="D",
+        subject_kind="draft",
+        summary=summary,
+        fingerprint="f",
+        details={},
+        expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
+    )
+
+
+_ROUTE_SUMMARY = (
+    "Confirm UberX?\nPickup: A (1.00000, 2.00000)\nDropoff: B (3.00000, 4.00000)\n"
+    "Pickup time: now\nParty size: 1\nPrice: $15.00 USD"
+)
+
+
+@pytest.mark.asyncio
+async def test_list_match_approves_only_when_every_substring_present() -> None:
+    clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    rule = {"match": ["UberX", "Pickup:", "Dropoff:"], "action": "approve"}
+    ch = ScriptedConfirmationChannel(script=[rule], clock=clock)
+    res = await ch.request(_req(_ROUTE_SUMMARY))
+    assert res.approved is True  # noqa: S101 pytest assertion
+    with pytest.raises(AssertionError):
+        await ch.request(_req("Confirm UberX for $15"))  # no route labels → no match
+
+
+@pytest.mark.asyncio
+async def test_list_match_falls_through_to_next_rule() -> None:
+    clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    ch = ScriptedConfirmationChannel(
+        script=[
+            {"match": ["UberX", "Pickup:"], "action": "approve"},
+            {"match": "Cancel UberX", "action": "decline"},
+        ],
+        clock=clock,
+    )
+    res = await ch.request(_req("Cancel UberX? Fee: $0.00 USD"))
+    assert res.approved is False  # noqa: S101 pytest assertion
+
+
 @pytest.mark.asyncio
 async def test_no_match_raises() -> None:
     ch = ScriptedConfirmationChannel(

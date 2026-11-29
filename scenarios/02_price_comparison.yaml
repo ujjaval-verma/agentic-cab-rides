@@ -9,7 +9,7 @@ sim:
 confirmation:
   channel: scripted
   script:
-    - match: "UberX"
+    - match: ["UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:"]
       action: approve
 user_turns:
   - "What are the cheapest options from 37.7749,-122.4194 (Market & Powell) to 37.7849,-122.4094 (Union Square)?"

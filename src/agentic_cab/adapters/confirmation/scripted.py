@@ -11,6 +11,13 @@ from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
 _SCRIPTED_PRINCIPAL_ID = "scripted"
 
 
+def _matches(pattern: str | list[str], summary: str) -> bool:
+    """A string rule is a substring test; a list rule needs every substring present."""
+    if isinstance(pattern, str):
+        return pattern in summary
+    return all(part in summary for part in pattern)
+
+
 class ScriptedConfirmationChannel:
     def __init__(self: Self, script: list[dict[str, Any]], clock: FrozenClock) -> None:
         self._script = script
@@ -18,7 +25,7 @@ class ScriptedConfirmationChannel:
 
     async def request(self: Self, req: ConfirmationRequest) -> ConfirmationResult:
         for rule in self._script:
-            if rule["match"] in req.summary:
+            if _matches(rule["match"], req.summary):
                 approved = rule["action"] == "approve"
                 return ConfirmationResult(
                     approved=approved,

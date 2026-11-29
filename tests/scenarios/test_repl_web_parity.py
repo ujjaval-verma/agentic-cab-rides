@@ -55,8 +55,13 @@ _DROPOFF = "37.7849,-122.4094 (Union Square)"
 _DROPOFF_LAT = 37.7849
 _DROPOFF_LNG = -122.4094
 
-# ScriptedConfirmationChannel rule: approve any UberX confirmation.
-_CONFIRM_SCRIPT = [{"match": "UberX", "action": "approve"}]
+# ScriptedConfirmationChannel rule: approve an UberX confirmation that shows the route.
+_CONFIRM_SCRIPT = [
+    {
+        "match": ["UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:"],
+        "action": "approve",
+    }
+]
 
 # Volatile keys that differ across every run and must be stripped before comparing.
 _VOLATILE_KEYS = frozenset(

@@ -7,12 +7,15 @@ required schema field, or a non-list `user_turns`.  Runs in
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import yaml
 
+from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, RouteStop
 from agentic_cab.scenarios.invariants import CHECKERS
+from agentic_cab.tools.confirm import confirm_summary
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCENARIOS_DIR = _REPO_ROOT / "scenarios"
@@ -78,6 +81,50 @@ def test_scenario_invariant_kinds_are_known(scenario_path: Path) -> None:
     assert not unknown, (  # noqa: S101 pytest assertion
         f"{scenario_path.name} references unknown invariant kinds: {unknown}. "
         f"Known kinds: {sorted(CHECKERS)}"
+    )
+
+
+_ROUTE_LABELS = ("Pickup:", "Dropoff:", "Pickup time:", "Party size:")
+
+
+def _uberx_option_with_route() -> Option:
+    return Option(
+        option_id="opt-uberx-synthetic",
+        provider="uber-sim",
+        title="UberX — ~5 min",
+        price=Money(amount_cents=1500, currency="USD"),
+        eta_seconds=180,
+        when=None,
+        details=RideOptionDetails(
+            vehicle_class="uberx",
+            capacity=4,
+            route=RideRoute(
+                pickup=RouteStop(formatted="Pickup Place", lat=37.79, lng=-122.39),
+                dropoff=RouteStop(formatted="Dropoff Place", lat=37.62, lng=-122.38),
+                when="now",
+                party_size=1,
+            ),
+        ),
+        expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
+    )
+
+
+@pytest.mark.parametrize("scenario_path", _PATHS, ids=_scenario_ids(_PATHS))
+def test_scenario_confirm_rule_requires_route_labels(scenario_path: Path) -> None:
+    """The approve rule for a booking must see the route, not just title and price."""
+    scn = yaml.safe_load(scenario_path.read_text())
+    script = scn["confirmation"].get("script") or []
+    route_rules = [
+        r
+        for r in script
+        if r.get("action") == "approve"
+        and isinstance(r.get("match"), list)
+        and all(label in r["match"] for label in _ROUTE_LABELS)
+    ]
+    assert route_rules, f"{scenario_path.name}: no approve rule matching route labels"  # noqa: S101 pytest assertion
+    summary = confirm_summary(_uberx_option_with_route())
+    assert any(all(s in summary for s in r["match"]) for r in route_rules), (  # noqa: S101 pytest assertion
+        f"{scenario_path.name}: route rule does not match confirm_summary output"
     )
 
 
