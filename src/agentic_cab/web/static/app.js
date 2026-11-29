@@ -186,7 +186,9 @@ function connectEventStream() {
       addChatMessage(row.text || "", "agent");
       addLogEntry(row);
     } else if (row.kind === "error") {
-      addChatMessage("[error] " + (row.message || "unknown error"), "error");
+      // The server sends a fixed message plus an opaque id; the detail is in
+      // the server log under that id.
+      addChatMessage("[error] internal error (ref " + (row.correlation_id || "none") + ")", "error");
       addLogEntry(row);
     } else {
       addLogEntry(row);

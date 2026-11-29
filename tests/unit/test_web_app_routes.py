@@ -20,6 +20,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
 
 import agentic_cab.web.app as app_module
 from agentic_cab.adapters.clock import FrozenClock
@@ -1316,6 +1317,54 @@ async def test_event_stream_never_replays_another_sessions_prompt(
         await stream_a.aclose()
         channel_b.resolve("draft-of-b", approved=False)
         await asyncio.wait_for(task, timeout=3.0)
+
+
+# ---------- Error contract: generic message + correlation id ----------
+
+_CID = _ulid(99)
+
+
+def _app_with_fixed_cid(tmp_path: Path) -> FastAPI:
+    return _app_with(tmp_path, correlation_ids=lambda: _CID)
+
+
+async def test_chat_turn_failure_publishes_generic_error_with_correlation_id(
+    tmp_path: Path, bus: SessionEventBus
+) -> None:
+    async def _failing_run_turn(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("internal-detail-x")
+
+    with (
+        patch("agentic_cab.web.app.run_turn", new=_failing_run_turn),
+        patch("agentic_cab.web.app.Anthropic"),
+        capture_logs() as logs,
+    ):
+        async with _async_client(_app_with_fixed_cid(tmp_path)) as client:
+            sid = await _amint(client)
+            with bus.open(sid) as sub:
+                response = await client.post("/chat", json={"session_id": sid, "message": "hi"})
+                assert response.status_code == 200  # noqa: S101 pytest assertion
+                row = await asyncio.wait_for(anext(sub), timeout=2.0)
+
+    assert row == {"kind": "error", "message": "internal error", "correlation_id": _CID}  # noqa: S101 pytest assertion
+    assert "internal-detail" not in json.dumps(row)  # noqa: S101 pytest assertion
+    errors = [e for e in logs if e["event"] == "web.chat.error"]
+    assert len(errors) == 1  # noqa: S101 pytest assertion
+    assert errors[0]["correlation_id"] == _CID  # noqa: S101 pytest assertion
+    assert errors[0]["session_id"] == sid  # noqa: S101 pytest assertion
+    assert errors[0]["exc_info"] is True  # traceback goes to structlog only  # noqa: S101 pytest assertion
+
+
+def test_app_js_error_branch_renders_correlation_id() -> None:
+    js = (Path(__file__).resolve().parents[2] / "src/agentic_cab/web/static/app.js").read_text(
+        encoding="utf-8"
+    )
+    branch = js[js.index('row.kind === "error"') :]
+    branch = branch[: branch.index("} else")]
+    assert "row.correlation_id" in branch  # noqa: S101 pytest assertion
+    assert '"[error] internal error (ref "' in branch  # noqa: S101 pytest assertion
+    assert "row.message" not in branch, "server text is never rendered"  # noqa: S101 pytest assertion
+    assert "innerHTML =" not in js  # noqa: S101 pytest assertion
 
 
 def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:

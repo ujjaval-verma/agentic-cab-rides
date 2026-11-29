@@ -245,6 +245,9 @@ def _create_session(
 
 
 _FORBIDDEN = "forbidden"
+# The only error text the browser ever sees for a server-side failure; the
+# detail is logged under the correlation id returned alongside it.
+_INTERNAL_ERROR = "internal error"
 
 
 def _authorize(
@@ -541,9 +544,15 @@ def create_app(
                 state.history = new_history
                 # Publish the final agent reply as an SSE event.
                 _bus.publish(session_id, {"kind": "agent_reply", "text": text})
-            except Exception as exc:
-                _log.exception("web.chat.error", session_id=session_id, exc=str(exc))
-                _bus.publish(session_id, {"kind": "error", "message": str(exc)})
+            except Exception:
+                # The browser gets a fixed message plus an opaque id; the
+                # exception detail and traceback go to structlog only.
+                cid = correlation_ids()
+                _log.exception("web.chat.error", session_id=session_id, correlation_id=cid)
+                _bus.publish(
+                    session_id,
+                    {"kind": "error", "message": _INTERNAL_ERROR, "correlation_id": cid},
+                )
 
         # Keep a reference so the task isn't garbage-collected before it completes.
         _task = asyncio.create_task(_run_turn())
