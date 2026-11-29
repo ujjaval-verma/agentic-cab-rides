@@ -16,6 +16,8 @@ from agentic_cab.core.types import (
     Option,
     RideIntent,
     RideOptionDetails,
+    RideRoute,
+    RouteStop,
 )
 
 
@@ -42,6 +44,47 @@ async def test_discover_returns_uberx_option(sim: UberSimAdapter) -> None:
     }
     assert "uberx" in vehicle_classes  # noqa: S101 pytest assertion
     assert all(o.price.amount_cents > 0 for o in options)  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_discover_copies_route_into_every_option(sim: UberSimAdapter) -> None:
+    when = datetime(2026, 5, 19, 13, 0, tzinfo=UTC)
+    intent = RideIntent(
+        pickup=AddressRef(
+            raw="a raw", formatted="A St", lat=37.7749, lng=-122.4194, confidence=1.0
+        ),
+        dropoff=AddressRef(
+            raw="b raw", formatted="B St", lat=37.7849, lng=-122.4094, confidence=1.0
+        ),
+        when=when,
+        party_size=3,
+    )
+    expected = RideRoute(
+        pickup=RouteStop(formatted="A St", lat=37.7749, lng=-122.4194),
+        dropoff=RouteStop(formatted="B St", lat=37.7849, lng=-122.4094),
+        when=when,
+        party_size=3,
+    )
+    options = await sim.discover(intent)
+    for o in options:
+        assert isinstance(o.details, RideOptionDetails)  # noqa: S101 pytest assertion
+        assert o.details.route == expected  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_prepare_fingerprint_covers_route(sim: UberSimAdapter) -> None:
+    intent = RideIntent(
+        pickup=AddressRef(raw="A", formatted="A", lat=37.7749, lng=-122.4194, confidence=1.0),
+        dropoff=AddressRef(raw="B", formatted="B", lat=37.7849, lng=-122.4094, confidence=1.0),
+        when="now",
+    )
+    opt = (await sim.discover(intent))[0]
+    draft = await sim.prepare(opt.option_id)
+    assert isinstance(draft.option_snapshot.details, RideOptionDetails)  # noqa: S101 pytest assertion
+    assert draft.option_snapshot.details.route is not None  # noqa: S101 pytest assertion
+    assert draft.fingerprint == fingerprint(opt)  # noqa: S101 pytest assertion
+    no_route = opt.model_copy(update={"details": opt.details.model_copy(update={"route": None})})
+    assert draft.fingerprint != fingerprint(no_route)  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
