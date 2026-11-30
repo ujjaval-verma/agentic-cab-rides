@@ -40,18 +40,19 @@ def _redact_address(addr: dict[str, Any]) -> dict[str, Any]:
 
 
 def _redact_route(route: dict[str, Any]) -> dict[str, Any]:
-    """Keep a route's coordinates, time and party size; drop each stop's text.
+    """Keep each stop as exactly {formatted, lat, lng}; drop every other stop key.
 
-    A RideRoute stop has no `raw`, but its `formatted` may still be the model's raw
-    address text (discover_options builds it from the tool args), so the log cannot
-    tell geocoder output from user text and keeps only lat/lng (inv. 8).
+    This is safe because discover_options sources `formatted` from the geocoder,
+    never from the model's tool args, so it is geocoder output, not user-typed text
+    (inv. 8). Any other key (e.g. `raw`) could carry user text and is dropped. The
+    phone rule still runs over `formatted` as a backstop.
     """
     out: dict[str, Any] = {}
     for k, v in route.items():
         if k in ("pickup", "dropoff") and isinstance(v, dict):
             stop = cast(dict[str, Any], v)
             out[k] = {
-                "formatted": "[redacted-address]",
+                "formatted": redact(stop.get("formatted", "")),
                 "lat": stop.get("lat"),
                 "lng": stop.get("lng"),
             }
