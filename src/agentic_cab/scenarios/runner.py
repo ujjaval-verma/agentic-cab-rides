@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +12,7 @@ import yaml
 from anthropic import Anthropic
 
 from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -233,7 +233,6 @@ async def run_scenario(
     finally:
         await http_client.aclose()
 
-    # Persist chat for transcript renderer (one JSON object per line)
-    chat_path = session_chat_path(log_dir, session_id)
-    chat_path.write_text("\n".join(json.dumps(m, default=str) for m in history) + "\n")
+    # Persist chat for transcript renderer (one redacted JSON object per line)
+    write_chat_history(session_chat_path(log_dir, session_id), history)
     return session_id

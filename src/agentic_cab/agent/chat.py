@@ -10,7 +10,6 @@ Invariants: 9 (interactive uses SystemClock + os.urandom), 11 (ULIDs),
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +22,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import SystemClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -285,8 +285,9 @@ async def _repl_loop(
         console.print(Panel(text, title="[cyan]agent[/cyan]", border_style="cyan"))
 
         # Persist chat history after each turn so a crash mid-session
-        # preserves everything up to the last completed turn.
-        chat_log_path.write_text("\n".join(json.dumps(m, default=str) for m in history) + "\n")
+        # preserves everything up to the last completed turn. Redacted on the
+        # way to disk only; `history` (sent back to the model) stays intact.
+        write_chat_history(chat_log_path, history)
 
 
 async def run_repl(
