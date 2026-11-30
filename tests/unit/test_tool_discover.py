@@ -9,6 +9,7 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from tests.unit._fakes import StubGeocoder
 
 
 @pytest.mark.asyncio
@@ -29,6 +30,7 @@ async def test_discover_emits_requested_and_outcome(tmp_path: Path) -> None:
     result = await discover_options(
         args,
         provider=sim,
+        geocoder=StubGeocoder(),
         log=log,
         clock=clock,
         session_id="S",
@@ -68,7 +70,15 @@ async def test_discover_outcome_route_is_log_safe(tmp_path: Path) -> None:
         dropoff_lat=37.7849,
         dropoff_lng=-122.4094,
     )
-    await discover_options(args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T")
+    await discover_options(
+        args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
+    )
     outcome = next(r for r in log.read("S") if r["kind"] == "outcome")
     for opt in outcome["result"]["options"]:
         route = opt["details"]["route"]

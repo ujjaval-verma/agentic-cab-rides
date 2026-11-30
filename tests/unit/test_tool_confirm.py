@@ -27,6 +27,7 @@ from agentic_cab.core.types import (
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking, confirm_summary
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests.unit._fakes import StubGeocoder
 
 
 @pytest.fixture
@@ -51,6 +52,7 @@ async def _prepare(sim, log, clock) -> str:
     d_result = await discover_options(
         d_args,
         provider=sim,
+        geocoder=StubGeocoder(),
         log=log,
         clock=clock,
         session_id="S",
@@ -389,8 +391,8 @@ async def test_confirm_request_summary_shows_route_time_party_and_price(harness,
     cents = draft.option_snapshot.price.amount_cents
     lines = summary.splitlines()
     assert lines[0].startswith("Confirm UberX")  # noqa: S101 pytest assertion
-    assert "Pickup: A (37.77490, -122.41940)" in lines  # noqa: S101 pytest assertion
-    assert "Dropoff: B (37.78490, -122.40940)" in lines  # noqa: S101 pytest assertion
+    assert "Pickup: Geocoded #1, Testville (37.77490, -122.41940)" in lines  # noqa: S101 pytest assertion
+    assert "Dropoff: Geocoded #2, Testville (37.78490, -122.40940)" in lines  # noqa: S101 pytest assertion
     assert "Pickup time: now" in lines  # noqa: S101 pytest assertion
     assert "Party size: 1" in lines  # noqa: S101 pytest assertion
     assert f"Price: ${cents // 100}.{cents % 100:02d} USD" in lines  # noqa: S101 pytest assertion
@@ -430,7 +432,7 @@ async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, me
     )
     assert len(ch.captured) == 1  # noqa: S101 pytest assertion
     summary = ch.captured[0].summary
-    assert "Dropoff: B (37.78490, -122.40940)" in summary.splitlines()  # noqa: S101 pytest assertion
+    assert "Dropoff: Geocoded #2, Testville (37.78490, -122.40940)" in summary.splitlines()  # noqa: S101 pytest assertion
     assert "INTENT-ONLY" not in summary  # noqa: S101 pytest assertion
 
 

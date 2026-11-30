@@ -35,6 +35,7 @@ from agentic_cab.core.types import Booking, Money, Option, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests.unit._fakes import StubGeocoder
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -210,7 +211,13 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
 
     # --- First confirm via Instance A ---
     d1 = await discover_options(
-        d_args, provider=sim_a, log=log, clock=clock, session_id="S", turn_id="T1"
+        d_args,
+        provider=sim_a,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T1",
     )
     p1 = await prepare_booking(
         PrepareArgs(option_id=d1["options"][0]["option_id"]),

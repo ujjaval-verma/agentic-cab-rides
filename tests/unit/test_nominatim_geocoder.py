@@ -233,6 +233,44 @@ def test_result_is_written_to_cache_after_http_call(tmp_path: Path) -> None:
     http.get.assert_not_called()
 
 
+def test_formatted_string_is_cached_as_alias_after_http_call(tmp_path: Path) -> None:
+    """discover_options re-geocodes the formatted string; that lookup must stay offline."""
+    http = _make_http_mock(_SINGLE_RESULT)
+    g = _make_geocoder(tmp_path, http)
+
+    first = asyncio.run(g.geocode("Market & Powell, San Francisco"))
+
+    http.get.reset_mock()
+    again = asyncio.run(g.geocode(first.formatted))
+    http.get.assert_not_called()
+    assert again.formatted == first.formatted  # noqa: S101 pytest assertion
+
+
+def test_formatted_string_is_cached_as_alias_after_seed_hit(tmp_path: Path) -> None:
+    """A read-only fixture hit also aliases its formatted string in the writable layer."""
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    seed = GeocodeCache(cache_dir=seed_dir)
+    ref = AddressRef(
+        raw="Market & Powell",
+        formatted="Market St & Powell St, San Francisco, CA 94102, USA",
+        lat=37.7836,
+        lng=-122.4088,
+        confidence=0.87,
+        provider_metadata={"alternates": []},
+    )
+    seed.put("Market & Powell", ref)
+    http = _make_http_mock(_SINGLE_RESULT)
+    g = NominatimGeocoder(
+        cache=GeocodeCache(cache_dir=tmp_path / "rw", read_only_dirs=(seed_dir,)), http=http
+    )
+
+    asyncio.run(g.geocode("Market & Powell"))
+    asyncio.run(g.geocode(ref.formatted))
+
+    http.get.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Throttle — sleep is called AFTER the network call, first call is immediate
 # ---------------------------------------------------------------------------

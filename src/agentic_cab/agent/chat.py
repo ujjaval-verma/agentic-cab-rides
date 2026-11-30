@@ -138,6 +138,7 @@ def build_handlers(
         return await discover_options(
             DiscoverArgs(**a),
             provider=sim,
+            geocoder=geocoder,
             log=log,
             clock=clock,
             session_id=session_id,

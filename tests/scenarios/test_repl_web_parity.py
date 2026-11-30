@@ -235,6 +235,7 @@ async def _run_happy_path_sequence(
             dropoff_lng=dropoff_lng,
         ),
         provider=store._sim,  # type: ignore[attr-defined]
+        geocoder=geocoder,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,

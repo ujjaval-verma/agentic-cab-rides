@@ -11,6 +11,7 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests.unit._fakes import StubGeocoder
 
 
 @pytest.mark.asyncio
@@ -30,7 +31,13 @@ async def test_prepare_persists_draft_and_emits_2_rows(tmp_path: Path) -> None:
         dropoff_lng=-122.4094,
     )
     d_result = await discover_options(
-        d_args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T"
+        d_args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
     )
     option_id = d_result["options"][0]["option_id"]
     # Now prepare

@@ -24,6 +24,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
 from agentic_cab.tools.track import TrackArgs, track_booking
+from tests.unit._fakes import StubGeocoder
 
 # ---------------------------------------------------------------------------
 # Stub provider for track_booking test
@@ -103,6 +104,7 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
             dropoff_lng=-122.4094,
         ),
         provider=sim,
+        geocoder=StubGeocoder(),
         log=log,
         clock=clock,
         session_id="S",
