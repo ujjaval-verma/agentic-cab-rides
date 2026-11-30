@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import pytest
 
@@ -156,9 +157,34 @@ async def test_geocoder_error_emits_outcome_error(tmp_path: Path) -> None:
     assert requested["kind"] == "requested"  # noqa: S101 pytest assertion
     assert outcome["kind"] == "outcome"  # noqa: S101 pytest assertion
     assert outcome["status"] == "error"  # noqa: S101 pytest assertion
-    assert outcome["error"] == "nominatim down"  # noqa: S101 pytest assertion
+    assert outcome["error"] == "ValueError"  # noqa: S101 pytest assertion
     assert outcome["result"] is None  # noqa: S101 pytest assertion
     # Return value matches
     assert result["status"] == "error"  # noqa: S101 pytest assertion
-    assert result["error"] == "nominatim down"  # noqa: S101 pytest assertion
+    assert result["error"] == "ValueError"  # noqa: S101 pytest assertion
     assert result["result"] is None  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_geocode_error_does_not_leak_query(tmp_path: Path) -> None:
+    """An HTTP error message embeds the request URL with the encoded raw query (inv. 8)."""
+    raw = "742 Evergreen Terrace, Springfield"
+    encoded = quote_plus(raw)
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    leaky = RuntimeError(
+        f"Server error '503' for url 'https://nominatim.example/search?q={encoded}' ({raw})"
+    )
+
+    result = await geocode_address(
+        GeocodeArgs(query=raw),
+        geocoder=_StubGeocoder(leaky),
+        log=log,
+        clock=_FROZEN_CLOCK,
+        session_id="S5",
+        turn_id="T5",
+    )
+
+    contents = (tmp_path / "logs" / "S5.jsonl").read_text()
+    assert encoded not in contents  # noqa: S101 pytest assertion
+    assert raw not in contents  # noqa: S101 pytest assertion
+    assert result["error"] == "RuntimeError"  # noqa: S101 pytest assertion

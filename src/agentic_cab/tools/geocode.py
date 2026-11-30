@@ -47,10 +47,13 @@ async def geocode_address(
     try:
         ref = await geocoder.geocode(args.query)
     except Exception as exc:
+        # str(exc) can carry the request URL with the URL-encoded raw query, which
+        # no redaction rule matches; only the exception type is safe (inv. 8).
+        error = type(exc).__name__
         error_payload: dict[str, Any] = {
             "status": "error",
             "result": None,
-            "error": str(exc),
+            "error": error,
         }
         log.emit(
             {
@@ -61,7 +64,7 @@ async def geocode_address(
                 "tool": "geocode_address",
                 "status": "error",
                 "result": None,
-                "error": str(exc),
+                "error": error,
             }
         )
         return error_payload
