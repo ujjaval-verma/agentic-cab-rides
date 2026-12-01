@@ -60,6 +60,11 @@ def new_idempotency_key() -> str:
     return _new()
 
 
+def new_geocode_id() -> str:
+    """Opaque handle for one geocoder result recorded in the session's geocode ledger."""
+    return _new()
+
+
 def new_principal_id() -> str:
     """Opaque server-issued approver identity. An identifier, not a credential."""
     return _new()
