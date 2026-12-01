@@ -17,6 +17,7 @@ from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id
 from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import (
+    AddressRef,
     Money,
     Option,
     RideIntent,
@@ -24,7 +25,12 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
-from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking, confirm_summary
+from agentic_cab.tools.confirm import (
+    ConfirmArgs,
+    _intent_route_mismatches,
+    confirm_booking,
+    confirm_summary,
+)
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
@@ -382,8 +388,9 @@ async def test_confirm_request_summary_shows_route_time_party_and_price(harness,
 
 
 @pytest.mark.asyncio
-async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, meter) -> None:
-    """The intent snapshot is not fingerprinted; the summary must never render from it."""
+async def test_forged_intent_draft_never_reaches_gate(harness, meter) -> None:
+    """A draft built in memory with an intent that disagrees with the fingerprinted route
+    is rejected before the gate (the intent snapshot is not fingerprinted)."""
     store, log, clock, sim = harness
     draft = store.get_draft(await _prepare(sim, log, clock))
     assert draft is not None  # noqa: S101 pytest assertion
@@ -401,7 +408,7 @@ async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, me
     assert forged.fingerprint == fingerprint(forged.option_snapshot)  # noqa: S101 pytest assertion
     store.put_draft(forged)
     ch = CapturingChannel(clock)
-    await confirm_booking(
+    result = await confirm_booking(
         ConfirmArgs(draft_id=forged.draft_id),
         provider=sim,
         store=store,
@@ -412,10 +419,12 @@ async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, me
         session_id="S",
         turn_id="T",
     )
-    assert len(ch.captured) == 1  # noqa: S101 pytest assertion
-    summary = ch.captured[0].summary
-    assert "Dropoff: Geocoded #2, Testville (37.78490, -122.40940)" in summary.splitlines()  # noqa: S101 pytest assertion
-    assert "INTENT-ONLY" not in summary  # noqa: S101 pytest assertion
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "intent_route_mismatch"  # noqa: S101 pytest assertion
+    assert ch.captured == []  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["intent_route_mismatches"] == ["dropoff.formatted"]  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
@@ -621,3 +630,142 @@ async def test_price_drift_is_zero_with_no_surge(harness, meter) -> None:
     rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
     verified = next(r for r in rows if r["kind"] == "verified")
     assert verified["checks"]["requote_price_drift_cents"] == 0  # noqa: S101 pytest assertion
+
+
+_ROUTE_WHEN = datetime(2026, 5, 19, 12, 30, tzinfo=UTC)
+_OTHER_WHEN = datetime(2026, 5, 19, 13, 30, tzinfo=UTC)
+
+
+def _matching_pair(when: str | datetime = "now") -> tuple[RideIntent, RideRoute]:
+    route = RideRoute(
+        pickup=RouteStop(formatted="1 Market St", lat=37.79, lng=-122.39),
+        dropoff=RouteStop(formatted="SFO Terminal 2", lat=37.6164, lng=-122.3853),
+        when=when,  # type: ignore[arg-type]
+        party_size=2,
+    )
+
+    def _ref(stop: RouteStop) -> AddressRef:
+        return AddressRef(
+            raw="raw text", formatted=stop.formatted, lat=stop.lat, lng=stop.lng, confidence=0.9
+        )
+
+    intent = RideIntent(
+        pickup=_ref(route.pickup),
+        dropoff=_ref(route.dropoff),
+        when=route.when,
+        party_size=route.party_size,
+    )
+    return intent, route
+
+
+def _tamper_intent(intent: RideIntent, field: str) -> RideIntent:
+    if field == "party_size":
+        return intent.model_copy(update={"party_size": intent.party_size + 1})
+    if field == "when":
+        return intent.model_copy(update={"when": _OTHER_WHEN})
+    stop_name, attr = field.split(".")
+    stop: AddressRef = getattr(intent, stop_name)
+    value: object = "Elsewhere" if attr == "formatted" else getattr(stop, attr) + 0.001
+    return intent.model_copy(update={stop_name: stop.model_copy(update={attr: value})})
+
+
+_ROUTE_FIELDS = (
+    "pickup.formatted",
+    "pickup.lat",
+    "pickup.lng",
+    "dropoff.formatted",
+    "dropoff.lat",
+    "dropoff.lng",
+    "party_size",
+    "when",
+)
+
+
+@pytest.mark.parametrize("when", ["now", _ROUTE_WHEN])
+def test_intent_route_mismatches_empty_when_matching(when: str | datetime) -> None:
+    intent, route = _matching_pair(when)
+    assert _intent_route_mismatches(intent, route) == []  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("field", _ROUTE_FIELDS)
+def test_intent_route_mismatches_names_changed_field(field: str) -> None:
+    intent, route = _matching_pair(_ROUTE_WHEN)
+    assert _intent_route_mismatches(_tamper_intent(intent, field), route) == [field]  # noqa: S101 pytest assertion
+
+
+def test_intent_route_mismatches_now_vs_datetime() -> None:
+    intent, route = _matching_pair("now")
+    tampered = intent.model_copy(update={"when": _ROUTE_WHEN})
+    assert _intent_route_mismatches(tampered, route) == ["when"]  # noqa: S101 pytest assertion
+
+
+def test_intent_route_mismatches_ignores_fields_outside_route() -> None:
+    intent, route = _matching_pair()
+    pickup = intent.pickup.model_copy(update={"raw": "other raw", "confidence": 0.1})
+    tampered = intent.model_copy(update={"pickup": pickup, "vehicle_class_preference": ["black"]})
+    assert _intent_route_mismatches(tampered, route) == []  # noqa: S101 pytest assertion
+
+
+_SQL_TAMPER: dict[str, object] = {
+    "pickup.formatted": "Elsewhere",
+    "pickup.lat": 1.5,
+    "pickup.lng": 2.5,
+    "dropoff.formatted": "Elsewhere",
+    "dropoff.lat": 1.5,
+    "dropoff.lng": 2.5,
+    "party_size": 3,
+    "when": "2026-05-19T13:30:00+00:00",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", _ROUTE_FIELDS)
+async def test_tampered_intent_row_rejected_before_claim_and_gate(
+    harness, meter, field: str
+) -> None:
+    """Editing the stored (unfingerprinted) intent row must never reach re-quote, claim or
+    gate: requested → verified(rejected) → outcome, no executed row (invariants 2, 5, 6)."""
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, log, clock)
+    conn = sqlite3.connect(str(store._db_path))
+    conn.execute(
+        "UPDATE drafts SET intent_snapshot = json_set(intent_snapshot, ?, ?) WHERE draft_id = ?",
+        (f"$.{field}", _SQL_TAMPER[field], draft_id),
+    )
+    conn.commit()
+    conn.close()
+
+    ch = CapturingChannel(clock)
+    with patch.object(sim, "discover", wraps=sim.discover) as discover_spy:
+        result = await confirm_booking(
+            ConfirmArgs(draft_id=draft_id),
+            provider=sim,
+            store=store,
+            log=log,
+            channel=ch,
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T",
+        )
+
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "intent_route_mismatch"  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    verified = rows[1]
+    assert verified["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert verified["checks"]["intent_route_match"] is False  # noqa: S101 pytest assertion
+    assert verified["checks"]["intent_route_mismatches"] == [field]  # noqa: S101 pytest assertion
+    assert ch.captured == []  # noqa: S101 pytest assertion
+    assert discover_spy.call_count == 0  # noqa: S101 pytest assertion
+    conn = sqlite3.connect(str(store._db_path))
+    try:
+        claims = conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone()[0]
+        bookings = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    finally:
+        conn.close()
+    assert claims == 0  # noqa: S101 pytest assertion
+    assert bookings == 0  # noqa: S101 pytest assertion
