@@ -9,9 +9,10 @@ from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 
 @pytest.mark.asyncio
@@ -22,18 +23,11 @@ async def test_prepare_persists_draft_and_emits_2_rows(tmp_path: Path) -> None:
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
     sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
     # Run discover to populate option cache
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
     d_result = await discover_options(
-        d_args,
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",

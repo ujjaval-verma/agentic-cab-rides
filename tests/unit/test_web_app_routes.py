@@ -652,9 +652,10 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
     from agentic_cab.adapters.clock import SystemClock
     from agentic_cab.adapters.state_store import SqliteStateStore
     from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-    from agentic_cab.tools.discover import DiscoverArgs, discover_options
+    from agentic_cab.tools.discover import discover_options
+    from agentic_cab.tools.geocode_ledger import GeocodeLedger
     from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-    from tests._fakes import StubGeocoder
+    from tests._fakes import seed_stops
 
     async with _async_client(_new_app(tmp_path)) as client:
         sid = await _amint(client)
@@ -665,17 +666,11 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
         log = JSONLActionLog(log_dir=tmp_path / "logs")
         clock = SystemClock()
 
+        geocodes = GeocodeLedger()
         discovered = await discover_options(
-            DiscoverArgs(
-                pickup_address="A",
-                pickup_lat=37.7749,
-                pickup_lng=-122.4194,
-                dropoff_address="B",
-                dropoff_lat=37.7849,
-                dropoff_lng=-122.4094,
-            ),
+            seed_stops(geocodes),
             provider=state.sim,
-            geocoder=StubGeocoder(),
+            ledger=geocodes,
             log=log,
             clock=clock,
             session_id=sid,

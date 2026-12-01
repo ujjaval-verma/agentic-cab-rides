@@ -227,23 +227,14 @@ async def _run_happy_path_sequence(
         turn_id=turn_id,
     )
 
-    pickup_lat = float(geo_pickup.get("lat", _PICKUP_LAT))
-    pickup_lng = float(geo_pickup.get("lng", _PICKUP_LNG))
-    dropoff_lat = float(geo_dropoff.get("lat", _DROPOFF_LAT))
-    dropoff_lng = float(geo_dropoff.get("lng", _DROPOFF_LNG))
-
     # --- discover options ---
     discover_result = await discover_options(
         DiscoverArgs(
-            pickup_address=_PICKUP,
-            pickup_lat=pickup_lat,
-            pickup_lng=pickup_lng,
-            dropoff_address=_DROPOFF,
-            dropoff_lat=dropoff_lat,
-            dropoff_lng=dropoff_lng,
+            pickup_geocode_id=geo_pickup["geocode_id"],
+            dropoff_geocode_id=geo_dropoff["geocode_id"],
         ),
         provider=store._sim,  # type: ignore[attr-defined]
-        geocoder=geocoder,
+        ledger=geocodes,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,

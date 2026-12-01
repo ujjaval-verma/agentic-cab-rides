@@ -25,9 +25,10 @@ from agentic_cab.core.types import (
     RouteStop,
 )
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking, confirm_summary
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 
 @pytest.fixture
@@ -41,18 +42,11 @@ def harness(tmp_path: Path):
 
 
 async def _prepare(sim, log, clock) -> str:
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
     d_result = await discover_options(
-        d_args,
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",

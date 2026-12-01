@@ -170,7 +170,7 @@ async def run_scenario(
         )
 
     async def _discover(a: dict[str, Any]) -> dict[str, Any]:
-        return await discover_options(DiscoverArgs(**a), geocoder=geocoder, **common)
+        return await discover_options(DiscoverArgs(**a), ledger=geocodes, **common)
 
     async def _prepare(a: dict[str, Any]) -> dict[str, Any]:
         return await prepare_booking(PrepareArgs(**a), **common)

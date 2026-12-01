@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from agentic_cab.core.types import AddressRef
+from agentic_cab.tools.discover import DiscoverArgs
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
 # Coordinates the shared discover fixtures pass for the "A" -> "B" route.
 DEFAULT_COORDS: Mapping[str, tuple[float, float]] = {
@@ -44,3 +46,27 @@ class StubGeocoder:
             confidence=0.95,
             provider_metadata={"alternates": []},
         )
+
+
+def seed_stops(ledger: GeocodeLedger, *, party_size: int = 1) -> DiscoverArgs:
+    """Record the default "A" -> "B" geocoder refs and return DiscoverArgs naming them.
+
+    The refs match what `StubGeocoder` returns for "A" then "B", so summaries read
+    `Geocoded #1, Testville` / `Geocoded #2, Testville` at DEFAULT_COORDS.
+    """
+    ids: list[str] = []
+    for n, query in enumerate(("A", "B"), start=1):
+        lat, lng = DEFAULT_COORDS[query]
+        ids.append(
+            ledger.record(
+                AddressRef(
+                    raw=query,
+                    formatted=f"Geocoded #{n}, Testville",
+                    lat=lat,
+                    lng=lng,
+                    confidence=0.95,
+                    provider_metadata={"alternates": []},
+                )
+            )
+        )
+    return DiscoverArgs(pickup_geocode_id=ids[0], dropoff_geocode_id=ids[1], party_size=party_size)

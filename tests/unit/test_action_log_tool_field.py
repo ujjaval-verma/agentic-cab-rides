@@ -21,10 +21,11 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import Booking, Draft, Intent, Money, Option, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
 from agentic_cab.tools.track import TrackArgs, track_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 # ---------------------------------------------------------------------------
 # Stub provider for track_booking test
@@ -94,17 +95,11 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
     sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
 
     # discover → prepare to get a valid draft_id
+    geocodes = GeocodeLedger()
     d_result = await discover_options(
-        DiscoverArgs(
-            pickup_address="A",
-            pickup_lat=37.7749,
-            pickup_lng=-122.4194,
-            dropoff_address="B",
-            dropoff_lat=37.7849,
-            dropoff_lng=-122.4094,
-        ),
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",
