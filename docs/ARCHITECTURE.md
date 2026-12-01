@@ -201,7 +201,8 @@ that the architecture leans on:
   (`RideRoute`: pickup and dropoff as `RouteStop{formatted, lat, lng}`, `when`,
   `party_size`), copied from the intent by the provider at discover time, so
   the route is covered by the fingerprint. `Draft.intent_snapshot` is not
-  fingerprinted; it feeds only re-quote and the intent hash.
+  fingerprinted; confirm rejects it unless it equals the route, then it feeds
+  re-quote and the intent hash.
 - **`Booking`** carries `summary: Option`, `events: list[BookingEvent]`, and
   an optional `cancellation: CancellationInfo`. The booking's `intent_hash`
   is not a field on the `Booking` model — it is persisted in SQLite against
@@ -220,6 +221,12 @@ The gated tool is where most invariants compose. The algorithm
    idempotency key is the durable double-booking barrier.
 2. **Recompute fingerprint** over `draft.option_snapshot`. Reject on mismatch
    (invariant 3).
+   2a. **Intent/route agreement.** For a ride draft with a route, compare
+   `intent_snapshot` pickup and dropoff (`formatted`, `lat`, `lng`), party size
+   and `when` with `option_snapshot.details.route` by exact equality. On any
+   mismatch reject with `intent_route_mismatch` before the re-quote, the
+   idempotency claim and the gate; the `verified` row lists only the
+   mismatched field names, never their values (invariants 2, 6, 8).
 3. **Re-quote** via `provider.discover()`. If price drift exceeds
    `RE_QUOTE_DRIFT_THRESHOLD_CENTS`, re-prepare and return
    `PriceChanged{new_draft_id, new_summary}` — the gate is never invoked at a

@@ -3,6 +3,9 @@
 Algorithm:
   1. Load draft; reject if missing / expired / already consumed.
   2. Fingerprint check — abort on mismatch (invariant 3).
+  2a. Intent/route agreement — for ride drafts with a route, intent_snapshot pickup and
+      dropoff (formatted, lat, lng), party_size and when must equal the fingerprinted
+      route exactly; reject before re-quote, claim and gate on any mismatch.
   3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
   3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
       (the confirmation summary renders only from that fingerprinted route).
