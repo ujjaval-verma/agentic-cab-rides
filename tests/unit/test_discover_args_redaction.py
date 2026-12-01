@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 import pytest
 
@@ -24,6 +25,8 @@ RAW_QUERY = "742 Evergreen Terrace, Springfield"
 
 
 def test_redact_strips_pickup_address_and_dropoff_address_strings() -> None:
+    """discover_options no longer takes these keys, but chat history from older
+    sessions still holds them, so the key-based redaction stays."""
     raw = {
         "args": {
             "pickup_address": RAW_PICKUP,
@@ -48,7 +51,11 @@ def test_redact_strips_pickup_address_and_dropoff_address_strings() -> None:
 async def test_discover_log_carries_geocoder_formatted_not_raw(
     tmp_path: Path,
 ) -> None:
-    """Criterion 1: route stops carry geocoder text + lat/lng; the raw address never lands."""
+    """Issue criterion 3: after geocode → discover, the log holds no raw address text.
+
+    The discover requested row carries only opaque ids + party_size, and every route
+    stop is exactly the geocoder's {formatted, lat, lng}.
+    """
     store = SqliteStateStore(db_path=tmp_path / "s.db")
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
@@ -82,10 +89,21 @@ async def test_discover_log_carries_geocoder_formatted_not_raw(
         turn_id="T",
     )
     contents = (tmp_path / "logs" / "S.jsonl").read_text()
-    assert RAW_PICKUP not in contents, "pickup_address leaked into JSONL log"  # noqa: S101 pytest assertion
-    assert RAW_DROPOFF not in contents, "dropoff_address leaked into JSONL log"  # noqa: S101 pytest assertion
+    for raw in (RAW_PICKUP, RAW_DROPOFF):
+        assert raw not in contents, "raw address leaked into JSONL log"  # noqa: S101 pytest assertion
+        assert quote_plus(raw) not in contents, "URL-encoded address leaked"  # noqa: S101 pytest assertion
+        assert quote(raw) not in contents, "URL-encoded address leaked"  # noqa: S101 pytest assertion
 
     rows = [r for r in log.read("S") if r["tool"] == "discover_options"]
+    requested = next(r for r in rows if r["kind"] == "requested")
+    assert set(requested["args"]) == {  # noqa: S101 pytest assertion
+        "pickup_geocode_id",
+        "dropoff_geocode_id",
+        "party_size",
+    }
+    assert requested["args"]["pickup_geocode_id"] == ids[0]  # noqa: S101 pytest assertion
+    assert requested["args"]["dropoff_geocode_id"] == ids[1]  # noqa: S101 pytest assertion
+
     outcome = next(r for r in rows if r["kind"] == "outcome")
     options = outcome["result"]["options"]
     assert options, "discover returned no options"  # noqa: S101 pytest assertion

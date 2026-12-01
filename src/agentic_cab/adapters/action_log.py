@@ -42,10 +42,11 @@ def _redact_address(addr: dict[str, Any]) -> dict[str, Any]:
 def _redact_route(route: dict[str, Any], *, names: bool = False) -> dict[str, Any]:
     """Keep each stop as exactly {formatted, lat, lng}; drop every other stop key.
 
-    This is safe because discover_options sources `formatted` from the geocoder,
-    never from the model's tool args, so it is geocoder output, not user-typed text
-    (inv. 8). Any other key (e.g. `raw`) could carry user text and is dropped. The
-    phone rule still runs over `formatted` as a backstop.
+    This is safe because discover_options takes each stop verbatim from the
+    session's geocode ledger (the model passes only an opaque geocode_id), so
+    `formatted`, lat and lng are geocoder output, not user-typed text (inv. 8). Any
+    other key (e.g. `raw`) could carry user text and is dropped. The phone rule
+    still runs over `formatted` as a backstop.
     """
     out: dict[str, Any] = {}
     for k, v in route.items():
