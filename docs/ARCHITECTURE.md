@@ -176,7 +176,7 @@ an invariant, read the file in the "Enforced in" column.
 | 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
 | 6 | Four-row action log per gated action | `tools/confirm.py`, `tools/cancel.py`, `adapters/action_log.py` |
 | 7 | Persistence split (SQLite vs JSONL) | `adapters/state_store.py`, `adapters/action_log.py` |
-| 8 | PII redaction at the log boundary | `adapters/action_log.py::redact`; `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` sources each stop's `formatted` from the geocoder, so logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
+| 8 | PII redaction at the log boundary | `adapters/action_log.py::redact`; `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` takes each stop (`formatted`, lat, lng) verbatim from the session geocode ledger (`tools/geocode_ledger.py`) by the `geocode_id` that `geocode_address` returned, so the discover requested row holds only ids + `party_size` and logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
 | 9 | Determinism in scenarios | `adapters/clock.py::FrozenClock`, `core/constants.py::MODEL_ID`, seeded RNGs |
 | 10 | `Money(amount_cents, currency)`, never float | `core/types.py::Money` |
 | 11 | ULIDs for all IDs | `core/ids.py` (generation and `SessionId` boundary validation), `core/paths.py` (path containment) |

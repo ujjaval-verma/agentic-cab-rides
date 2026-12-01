@@ -63,9 +63,10 @@ class NominatimGeocoder:
         Cache is checked first; on miss a Nominatim request is made,
         results are mapped to AddressRef, the result is cached, and returned.
 
-        Every result is also aliased under its own `formatted` string, so the
-        follow-up lookup discover_options makes with geocoder text stays offline
-        and deterministic (inv. 9), whether the first hit came from a fixture or HTTP.
+        Every result is also aliased under its own `formatted` string, so a later
+        lookup of geocoder text stays offline and deterministic (inv. 9), whether
+        the first hit came from a fixture or HTTP. discover_options no longer makes
+        such a lookup: it resolves stops from the session's geocode ledger.
         """
         cached = self._cache.get(query)
         if cached is None:
