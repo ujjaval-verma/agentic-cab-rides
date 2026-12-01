@@ -16,6 +16,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from tests._fakes import StubGeocoder
 
 RAW_PICKUP = "742 Evergreen Terrace, Springfield"
@@ -172,6 +173,7 @@ async def test_geocode_address_log_does_not_contain_raw_query(
     await geocode_address(
         args,
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=clock,
         session_id="G",

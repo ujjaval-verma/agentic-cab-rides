@@ -40,6 +40,7 @@ from agentic_cab.core.ports import CostMeter
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
 
 # ---------------------------------------------------------------------------
@@ -85,6 +86,10 @@ _VOLATILE_KEYS = frozenset(
 # Keys whose *presence* we care about but not their value (they reference volatile IDs).
 _VOLATILE_RESULT_KEYS = frozenset(
     {
+        # Session ledger ULIDs minted by geocode_address, passed to discover_options.
+        "geocode_id",
+        "pickup_geocode_id",
+        "dropoff_geocode_id",
         "draft_id",
         "option_id",
         "booking_id",
@@ -198,11 +203,13 @@ async def _run_happy_path_sequence(
       prepare_booking (UberX) → confirm_booking → return booking_id.
     """
     turn_id = new_turn_id()
+    geocodes = GeocodeLedger()
 
     # --- geocode pickup ---
     geo_pickup = await geocode_address(
         GeocodeArgs(query=_PICKUP),
         geocoder=geocoder,
+        ledger=geocodes,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,
@@ -213,6 +220,7 @@ async def _run_happy_path_sequence(
     geo_dropoff = await geocode_address(
         GeocodeArgs(query=_DROPOFF),
         geocoder=geocoder,
+        ledger=geocodes,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,

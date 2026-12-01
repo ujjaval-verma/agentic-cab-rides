@@ -30,6 +30,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import DESCRIPTION as GEOCODE_DESCRIPTION
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.list_active import DESCRIPTION as LIST_ACTIVE_DESCRIPTION
 from agentic_cab.tools.list_active import ListActiveArgs, list_active_bookings
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
@@ -154,10 +155,14 @@ async def run_scenario(
         turn_id=turn_id,
     )
 
+    # One geocode ledger per run: discover_options resolves stops from its ids.
+    geocodes = GeocodeLedger()
+
     async def _geocode(a: dict[str, Any]) -> dict[str, Any]:
         return await geocode_address(
             GeocodeArgs(**a),
             geocoder=geocoder,
+            ledger=geocodes,
             log=log,
             clock=clock,
             session_id=session_id,
