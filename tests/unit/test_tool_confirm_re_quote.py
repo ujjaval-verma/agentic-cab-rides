@@ -21,6 +21,7 @@ from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests._fakes import StubGeocoder
 
 _START = datetime(2026, 5, 19, 12, 0, tzinfo=UTC)
 
@@ -53,7 +54,13 @@ async def _discover_prepare(
         dropoff_lng=-122.4094,
     )
     d_result = await discover_options(
-        d_args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T"
+        d_args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
     )
     opt = next(o for o in d_result["options"] if o["details"]["vehicle_class"] == vehicle_class)
     p_result = await prepare_booking(

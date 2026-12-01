@@ -39,24 +39,25 @@ def _redact_address(addr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _redact_route(route: dict[str, Any]) -> dict[str, Any]:
-    """Keep a route's coordinates, time and party size; drop each stop's text.
+def _redact_route(route: dict[str, Any], *, names: bool = False) -> dict[str, Any]:
+    """Keep each stop as exactly {formatted, lat, lng}; drop every other stop key.
 
-    A RideRoute stop has no `raw`, but its `formatted` may still be the model's raw
-    address text (discover_options builds it from the tool args), so the log cannot
-    tell geocoder output from user text and keeps only lat/lng (inv. 8).
+    This is safe because discover_options sources `formatted` from the geocoder,
+    never from the model's tool args, so it is geocoder output, not user-typed text
+    (inv. 8). Any other key (e.g. `raw`) could carry user text and is dropped. The
+    phone rule still runs over `formatted` as a backstop.
     """
     out: dict[str, Any] = {}
     for k, v in route.items():
         if k in ("pickup", "dropoff") and isinstance(v, dict):
             stop = cast(dict[str, Any], v)
             out[k] = {
-                "formatted": "[redacted-address]",
+                "formatted": redact(stop.get("formatted", ""), names=names),
                 "lat": stop.get("lat"),
                 "lng": stop.get("lng"),
             }
         else:
-            out[k] = redact(v)
+            out[k] = redact(v, names=names)
     return out
 
 
@@ -70,8 +71,14 @@ def _redact_summary_title(value: str) -> str:
     return _PHONE.sub("[redacted-phone]", value)
 
 
-def redact(payload: Any) -> Any:
-    """Walk a JSON-shaped payload, redact PII at known address fields + phone-shaped substrings."""
+def redact(payload: Any, *, names: bool = False) -> Any:
+    """Walk a JSON-shaped payload, redact PII at known address fields + phone-shaped substrings.
+
+    With `names=True` every string leaf also goes through the proper-name rule (before
+    the phone rule). The action log keeps the default — its rows are structured and
+    name-shaped text there is confined to `summary_title`. Chat history is free text,
+    so its writer turns names on.
+    """
     if isinstance(payload, dict):
         typed = cast(dict[str, Any], payload)
         out: dict[str, Any] = {}
@@ -79,17 +86,19 @@ def redact(payload: Any) -> Any:
             if k in ("pickup", "dropoff") and isinstance(v, dict) and "raw" in v:
                 out[k] = _redact_address(cast(dict[str, Any], v))
             elif k == "route" and isinstance(v, dict):
-                out[k] = _redact_route(cast(dict[str, Any], v))
+                out[k] = _redact_route(cast(dict[str, Any], v), names=names)
             elif k == "summary_title" and isinstance(v, str):
                 out[k] = _redact_summary_title(v)
             elif k in _ADDRESS_STRING_KEYS and isinstance(v, str):
                 out[k] = "[redacted-address]"
             else:
-                out[k] = redact(v)
+                out[k] = redact(v, names=names)
         return out
     if isinstance(payload, list):
-        return [redact(x) for x in cast(list[Any], payload)]
+        return [redact(x, names=names) for x in cast(list[Any], payload)]
     if isinstance(payload, str):
+        if names:
+            payload = _NAME.sub("[redacted-name]", payload)
         return _PHONE.sub("[redacted-phone]", payload)
     return payload
 

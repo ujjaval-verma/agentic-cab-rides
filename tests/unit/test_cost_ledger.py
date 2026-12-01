@@ -24,6 +24,7 @@ from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests._fakes import StubGeocoder
 
 
 def _call(cost_microcents: int, *, input_tokens: int = 10, output_tokens: int = 5) -> LLMCall:
@@ -59,7 +60,13 @@ async def _prepare(sim, log, clock) -> str:
         dropoff_lng=-122.4094,
     )
     d_result = await discover_options(
-        d_args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T"
+        d_args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
     )
     opt_id = d_result["options"][0]["option_id"]
     p_result = await prepare_booking(
@@ -279,7 +286,15 @@ async def test_read_only_tool_outcome_row_unchanged(harness) -> None:
         dropoff_lat=37.7849,
         dropoff_lng=-122.4094,
     )
-    await discover_options(d_args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T")
+    await discover_options(
+        d_args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
+    )
 
     outcome_rows = [
         r for r in log.read("S") if r["kind"] == "outcome" and r["tool"] == "discover_options"

@@ -91,12 +91,23 @@ def test_redact_leaves_approver_id_and_channel_unchanged() -> None:
         }
 
 
-def test_redact_strips_route_stop_text_keeps_coordinates() -> None:
-    """A route stop's `formatted` may be the model's raw address text (discover_options
-    builds it from the tool args), so the log keeps only its coordinates (inv. 8)."""
+def test_redact_route_keeps_only_formatted_lat_lng_per_stop() -> None:
+    """Route stops carry geocoder-formatted text (discover_options sources it from the
+    geocoder), so the log keeps {formatted, lat, lng} and drops every other key (inv. 8)."""
     route = {
-        "pickup": {"formatted": "742 Evergreen Terrace", "lat": 1.0, "lng": 2.0},
-        "dropoff": {"formatted": "31 Spooner Street", "lat": 3.0, "lng": 4.0},
+        "pickup": {
+            "formatted": "Geocoded #1, Testville",
+            "lat": 1.0,
+            "lng": 2.0,
+            "raw": "742 Evergreen Terrace",
+            "note": "ring Jane Doe",
+        },
+        "dropoff": {
+            "formatted": "Geocoded #2, Testville",
+            "lat": 3.0,
+            "lng": 4.0,
+            "raw": "31 Spooner Street",
+        },
         "when": "now",
         "party_size": 2,
     }
@@ -105,8 +116,9 @@ def test_redact_strips_route_stop_text_keeps_coordinates() -> None:
     serialised = json.dumps(result)
     assert "742 Evergreen Terrace" not in serialised  # noqa: S101 pytest assertion
     assert "31 Spooner Street" not in serialised  # noqa: S101 pytest assertion
-    assert out["pickup"] == {"formatted": "[redacted-address]", "lat": 1.0, "lng": 2.0}  # noqa: S101 pytest assertion
-    assert out["dropoff"] == {"formatted": "[redacted-address]", "lat": 3.0, "lng": 4.0}  # noqa: S101 pytest assertion
+    assert "Jane Doe" not in serialised  # noqa: S101 pytest assertion
+    assert out["pickup"] == {"formatted": "Geocoded #1, Testville", "lat": 1.0, "lng": 2.0}  # noqa: S101 pytest assertion
+    assert out["dropoff"] == {"formatted": "Geocoded #2, Testville", "lat": 3.0, "lng": 4.0}  # noqa: S101 pytest assertion
     assert out["when"] == "now"  # noqa: S101 pytest assertion
     assert out["party_size"] == 2  # noqa: S101 pytest assertion
     assert redact({"route": None}) == {"route": None}  # noqa: S101 pytest assertion

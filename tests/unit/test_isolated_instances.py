@@ -118,8 +118,9 @@ async def test_each_geocoder_caches_only_under_its_own_data_dir(
 
     a_files = _files_under(tmp_path / "a")
     b_files = _files_under(tmp_path / "b")
-    assert len(a_files) == 1  # noqa: S101 pytest assertion
-    assert len(b_files) == 1  # noqa: S101 pytest assertion
+    # One geocode writes two cache files: the query key + its formatted-string alias.
+    assert len(a_files) == 2  # noqa: S101 pytest assertion
+    assert len(b_files) == 2  # noqa: S101 pytest assertion
     assert all(p.parent == a.geocode_cache_dir for p in a_files)  # noqa: S101 pytest assertion
     assert all(p.parent == b.geocode_cache_dir for p in b_files)  # noqa: S101 pytest assertion
     assert _snapshot(fixtures) == before  # noqa: S101 pytest assertion

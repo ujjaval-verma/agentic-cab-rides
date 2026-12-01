@@ -18,6 +18,7 @@ from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests._fakes import StubGeocoder
 
 
 @pytest.fixture
@@ -47,7 +48,13 @@ async def _book(
         dropoff_lng=-122.4094,
     )
     d_result = await discover_options(
-        d_args, provider=sim, log=log, clock=clock, session_id="S", turn_id="T"
+        d_args,
+        provider=sim,
+        geocoder=StubGeocoder(),
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
     )
     opt_id = d_result["options"][0]["option_id"]
     p_result = await prepare_booking(

@@ -70,7 +70,8 @@ async def test_build_geocoder_writes_cache_under_data_dir(tmp_path: Path) -> Non
         ref = await geocoder.geocode("somewhere new")
 
     assert ref.formatted == "1 Test St, Testville"  # noqa: S101 pytest assertion
-    assert len(list((tmp_path / "data" / "geocode").glob("*.json"))) == 1  # noqa: S101 pytest assertion
+    # The query key + its formatted-string alias, both in the writable layer.
+    assert len(list((tmp_path / "data" / "geocode").glob("*.json"))) == 2  # noqa: S101 pytest assertion
     assert _snapshot(fixtures) == before  # noqa: S101 pytest assertion
 
 
