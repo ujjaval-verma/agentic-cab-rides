@@ -8,9 +8,11 @@ from pydantic import BaseModel
 
 from agentic_cab.core.ids import new_action_id
 from agentic_cab.core.ports import ActionLog, Clock, GeocoderPort
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
 DESCRIPTION: Final[str] = (
-    "Resolve an address query to {formatted, lat, lng, confidence}. "
+    "Resolve an address query to {geocode_id, formatted, lat, lng, confidence}. "
+    "Pass each stop's geocode_id to discover_options. "
     "confidence<0.5 + non-zero alternates_count means the address is ambiguous "
     "— ask the user to clarify."
 )
@@ -24,6 +26,7 @@ async def geocode_address(
     args: GeocodeArgs,
     *,
     geocoder: GeocoderPort,
+    ledger: GeocodeLedger,
     log: ActionLog,
     clock: Clock,
     session_id: str,
@@ -70,6 +73,9 @@ async def geocode_address(
         return error_payload
 
     result: dict[str, Any] = {
+        # Opaque ULID; discover_options builds route stops from it, so the stop's
+        # text and coordinates are this geocoder result, never model arguments.
+        "geocode_id": ledger.record(ref),
         "formatted": ref.formatted,
         "lat": ref.lat,
         "lng": ref.lng,

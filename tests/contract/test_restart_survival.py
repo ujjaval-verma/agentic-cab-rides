@@ -33,9 +33,10 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import confirm_idempotency_key
 from agentic_cab.core.types import Booking, Money, Option, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -176,14 +177,8 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     sim_a = UberSimAdapter(store=store_a, clock=clock, rng_seed=42)
 
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
+    d_args = seed_stops(geocodes)
 
     # Patch store_a so consume_draft and set_booking_intent_hash are no-ops on the
     # first call — simulating a crash between finalize_idempotency and those writes.
@@ -213,7 +208,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     d1 = await discover_options(
         d_args,
         provider=sim_a,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",

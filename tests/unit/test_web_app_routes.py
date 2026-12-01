@@ -652,9 +652,10 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
     from agentic_cab.adapters.clock import SystemClock
     from agentic_cab.adapters.state_store import SqliteStateStore
     from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-    from agentic_cab.tools.discover import DiscoverArgs, discover_options
+    from agentic_cab.tools.discover import discover_options
+    from agentic_cab.tools.geocode_ledger import GeocodeLedger
     from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-    from tests._fakes import StubGeocoder
+    from tests._fakes import seed_stops
 
     async with _async_client(_new_app(tmp_path)) as client:
         sid = await _amint(client)
@@ -665,17 +666,11 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
         log = JSONLActionLog(log_dir=tmp_path / "logs")
         clock = SystemClock()
 
+        geocodes = GeocodeLedger()
         discovered = await discover_options(
-            DiscoverArgs(
-                pickup_address="A",
-                pickup_lat=37.7749,
-                pickup_lng=-122.4194,
-                dropoff_address="B",
-                dropoff_lat=37.7849,
-                dropoff_lng=-122.4094,
-            ),
+            seed_stops(geocodes),
             provider=state.sim,
-            geocoder=StubGeocoder(),
+            ledger=geocodes,
             log=log,
             clock=clock,
             session_id=sid,
@@ -1033,6 +1028,115 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
     assert captured["cancel_booking_meter"] is session_meter, (  # noqa: S101 pytest assertion
         "cancel_booking must receive the session's own CostMeter"
     )
+
+
+def _tool_use(step: int, tool_name: str, tool_input: dict) -> MagicMock:
+    response = _gated_tool_use_response(tool_name, tool_input)
+    response.content[0].id = f"tu_{step:03d}"
+    return response
+
+
+def _geocode_ids(messages: list[dict]) -> list[str]:
+    """geocode_ids from every geocode_address tool_result in the conversation."""
+    ids: list[str] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                payload = json.loads(block["content"])
+                if "geocode_id" in payload:
+                    ids.append(payload["geocode_id"])
+    return ids
+
+
+def _wait_until(predicate: object, *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not predicate():  # type: ignore[operator]
+        time.sleep(0.01)
+
+
+def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> None:
+    """POST /chat rebuilds the handlers every turn; the geocode ledger must not reset.
+
+    Turn 1 geocodes both stops; turn 2 passes the minted ids to discover_options. Both
+    builds must share the ledger on the session's state, or turn 2 gets
+    UnknownGeocodeId for ids this very session was handed.
+    """
+    from agentic_cab.adapters.geocoding.cache import GeocodeCache
+    from agentic_cab.core.types import AddressRef
+
+    fixtures = tmp_path / "fixtures"
+    cache = GeocodeCache(cache_dir=fixtures)
+    for query, (lat, lng) in {"A": (37.7749, -122.4194), "B": (37.7849, -122.4094)}.items():
+        cache.put(
+            query,
+            AddressRef(
+                raw=query,
+                formatted=f"Stop {query}, Testville",
+                lat=lat,
+                lng=lng,
+                confidence=0.95,
+                provider_metadata={"alternates": []},
+            ),
+        )
+
+    step = 0
+
+    def _create(**kwargs: object) -> MagicMock:
+        nonlocal step
+        current = step
+        step += 1
+        if current == 0:
+            return _tool_use(current, "geocode_address", {"query": "A"})
+        if current == 1:
+            return _tool_use(current, "geocode_address", {"query": "B"})
+        if current == 3:  # turn 2's first model call
+            pickup, dropoff = _geocode_ids(kwargs["messages"])  # type: ignore[arg-type]
+            return _tool_use(
+                current,
+                "discover_options",
+                {"pickup_geocode_id": pickup, "dropoff_geocode_id": dropoff},
+            )
+        return _end_turn_response()
+
+    stub_client = MagicMock()
+    stub_client.messages.create.side_effect = _create
+
+    import agentic_cab.agent.chat as chat_mod
+
+    real_discover = chat_mod.discover_options
+    discovered: list[dict] = []
+
+    async def _spy_discover(*args: object, **kwargs: object) -> dict:
+        result = await real_discover(*args, **kwargs)  # type: ignore[arg-type]
+        discovered.append(result)
+        return result
+
+    fastapi_app = create_app(
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        geocode_fixtures_dir=fixtures,
+    )
+    with (
+        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
+        patch("agentic_cab.agent.chat.discover_options", side_effect=_spy_discover),
+        _client(fastapi_app, raise_server_exceptions=True) as client,
+    ):
+        sid = _mint(client)
+        turn_1 = client.post("/chat", json={"session_id": sid, "message": "A to B"})
+        assert turn_1.status_code == 200  # noqa: S101 pytest assertion
+        _wait_until(lambda: bool(_sessions[sid].history))
+        turn_2 = client.post("/chat", json={"session_id": sid, "message": "options?"})
+        assert turn_2.status_code == 200  # noqa: S101 pytest assertion
+        _wait_until(lambda: bool(discovered))
+
+    assert len(discovered) == 1, "discover_options was not reached in turn 2"  # noqa: S101 pytest assertion
+    assert "options" in discovered[0], discovered[0]  # noqa: S101 pytest assertion
+    route = discovered[0]["options"][0]["details"]["route"]
+    assert route["pickup"]["formatted"] == "Stop A, Testville"  # noqa: S101 pytest assertion
+    assert route["dropoff"]["formatted"] == "Stop B, Testville"  # noqa: S101 pytest assertion
 
 
 def test_get_meter_is_stable_per_session_and_distinct_across_sessions(app: TestClient) -> None:

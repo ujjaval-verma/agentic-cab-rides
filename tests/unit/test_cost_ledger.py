@@ -22,9 +22,10 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import LLMCall
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 
 def _call(cost_microcents: int, *, input_tokens: int = 10, output_tokens: int = 5) -> LLMCall:
@@ -51,18 +52,11 @@ def harness(tmp_path: Path):
 
 
 async def _prepare(sim, log, clock) -> str:
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
     d_result = await discover_options(
-        d_args,
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",
@@ -278,18 +272,11 @@ async def test_read_only_tool_outcome_row_unchanged(harness) -> None:
     """discover_options is read-only and does not take a meter — its outcome row
     must gain no cost fields."""
     _store, log, clock, sim = harness
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
     await discover_options(
-        d_args,
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",

@@ -26,6 +26,7 @@ from agentic_cab.core.types import (
     RideOptionDetails,
 )
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.list_active import ListActiveArgs, list_active_bookings
 from agentic_cab.tools.track import TrackArgs, track_booking
 
@@ -197,6 +198,7 @@ async def test_geocode_address_uses_frozen_clock(tmp_path: Path) -> None:
     await geocode_address(
         GeocodeArgs(query="123 Main St"),
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=clock,
         session_id="S-GEO",

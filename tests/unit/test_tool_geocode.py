@@ -12,6 +12,7 @@ from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
 _FROZEN_CLOCK = FrozenClock(start=datetime(2026, 5, 20, 12, 0, 0, tzinfo=UTC))
 
@@ -59,6 +60,7 @@ async def test_happy_path_emits_requested_then_outcome(tmp_path: Path) -> None:
     result = await geocode_address(
         args,
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S1",
@@ -100,6 +102,7 @@ async def test_outcome_includes_alternates_count_for_ambiguous_result(tmp_path: 
     await geocode_address(
         args,
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S2",
@@ -125,6 +128,7 @@ async def test_outcome_alternates_count_zero_for_high_confidence(tmp_path: Path)
     await geocode_address(
         args,
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S3",
@@ -145,6 +149,7 @@ async def test_geocoder_error_emits_outcome_error(tmp_path: Path) -> None:
     result = await geocode_address(
         args,
         geocoder=geocoder,
+        ledger=GeocodeLedger(),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S4",
@@ -178,6 +183,7 @@ async def test_geocode_error_does_not_leak_query(tmp_path: Path) -> None:
     result = await geocode_address(
         GeocodeArgs(query=raw),
         geocoder=_StubGeocoder(leaky),
+        ledger=GeocodeLedger(),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S5",
@@ -188,3 +194,68 @@ async def test_geocode_error_does_not_leak_query(tmp_path: Path) -> None:
     assert encoded not in contents  # noqa: S101 pytest assertion
     assert raw not in contents  # noqa: S101 pytest assertion
     assert result["error"] == "RuntimeError"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_result_geocode_id_resolves_to_geocoder_ref(tmp_path: Path) -> None:
+    """discover_options builds stops from this id, so it must map to the geocoder's ref."""
+    ref = _make_ref()
+    ledger = GeocodeLedger()
+
+    result = await geocode_address(
+        GeocodeArgs(query="123 Main St"),
+        geocoder=_StubGeocoder(ref),
+        ledger=ledger,
+        log=JSONLActionLog(log_dir=tmp_path / "logs"),
+        clock=_FROZEN_CLOCK,
+        session_id="S6",
+        turn_id="T6",
+    )
+
+    assert ledger.get(result["geocode_id"]) == ref  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_error_path_records_nothing_and_returns_no_id(tmp_path: Path) -> None:
+    ledger = GeocodeLedger()
+    recorded: list[AddressRef] = []
+    original_record = ledger.record
+
+    def _spy_record(ref: AddressRef) -> str:
+        recorded.append(ref)
+        return original_record(ref)
+
+    ledger.record = _spy_record  # type: ignore[method-assign]
+
+    result = await geocode_address(
+        GeocodeArgs(query="bad address"),
+        geocoder=_StubGeocoder(ValueError("nominatim down")),
+        ledger=ledger,
+        log=JSONLActionLog(log_dir=tmp_path / "logs"),
+        clock=_FROZEN_CLOCK,
+        session_id="S7",
+        turn_id="T7",
+    )
+
+    assert recorded == []  # noqa: S101 pytest assertion
+    assert "geocode_id" not in result  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_outcome_row_carries_geocode_id_not_raw_query(tmp_path: Path) -> None:
+    raw = "742 Evergreen Terrace, Springfield"
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+
+    result = await geocode_address(
+        GeocodeArgs(query=raw),
+        geocoder=_StubGeocoder(_make_ref()),
+        ledger=GeocodeLedger(),
+        log=log,
+        clock=_FROZEN_CLOCK,
+        session_id="S8",
+        turn_id="T8",
+    )
+
+    outcome = log.read("S8")[1]
+    assert outcome["result"]["geocode_id"] == result["geocode_id"]  # noqa: S101 pytest assertion
+    assert raw not in (tmp_path / "logs" / "S8.jsonl").read_text()  # noqa: S101 pytest assertion

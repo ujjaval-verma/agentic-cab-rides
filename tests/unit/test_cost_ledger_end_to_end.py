@@ -21,6 +21,7 @@ money).
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -53,17 +54,27 @@ _SCENARIO: dict[str, Any] = {
 #   cost_microcents = input * 500 + output * 2_500   (claude-opus-4-7, core/constants.py)
 #
 #   step  tool                input  output   cost
-#   0     discover_options      100      10     75_000
-#   1     prepare_booking       200      20    150_000
-#   2     confirm_booking       300      30    225_000
-#   3     cancel_booking        400      40    300_000
-#   4     (final text)          500      50    375_000
-_USAGE_BY_STEP: list[tuple[int, int]] = [(100, 10), (200, 20), (300, 30), (400, 40), (500, 50)]
+#   0     geocode_address       100      10     75_000
+#   1     geocode_address       200      20    150_000
+#   2     discover_options      300      30    225_000
+#   3     prepare_booking       400      40    300_000
+#   4     confirm_booking       500      50    375_000
+#   5     cancel_booking        600      60    450_000
+#   6     (final text)          700      70    525_000
+_USAGE_BY_STEP: list[tuple[int, int]] = [
+    (100, 10),
+    (200, 20),
+    (300, 30),
+    (400, 40),
+    (500, 50),
+    (600, 60),
+    (700, 70),
+]
 
-# confirm_booking drains steps 0-2 (the calls that preceded its handler).
-_EXPECTED_CONFIRM_MICROCENTS = 450_000
-# cancel_booking drains step 3 only — the first drain emptied the buffer.
-_EXPECTED_CANCEL_MICROCENTS = 300_000
+# confirm_booking drains steps 0-4 (the calls that preceded its handler).
+_EXPECTED_CONFIRM_MICROCENTS = 1_125_000
+# cancel_booking drains step 5 only — the first drain emptied the buffer.
+_EXPECTED_CANCEL_MICROCENTS = 450_000
 
 
 def _usage(step: int) -> MagicMock:
@@ -103,59 +114,61 @@ def _end_turn_response(step: int) -> MagicMock:
     return response
 
 
-def _last_tool_result(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return the most recent tool_result payload the agent loop appended to history.
+def _tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every tool_result payload the agent loop appended to history, oldest first.
 
-    The scripted agent cannot hardcode `option_id` / `draft_id` / `booking_id` — they are
-    minted at runtime — so it reads them back out of the conversation, exactly as a real
-    model would.
+    The scripted agent cannot hardcode `geocode_id` / `option_id` / `draft_id` /
+    `booking_id` — they are minted at runtime — so it reads them back out of the
+    conversation, exactly as a real model would.
     """
-    for message in reversed(messages):
+    results: list[dict[str, Any]] = []
+    for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for block in content:
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                return json.loads(block["content"])  # type: ignore[no-any-return]
-    msg = "scripted agent expected a tool_result in history and found none"
-    raise AssertionError(msg)
+                results.append(json.loads(block["content"]))
+    return results
+
+
+def _last_tool_result(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the most recent tool_result payload the agent loop appended to history."""
+    results = _tool_results(messages)
+    if not results:
+        msg = "scripted agent expected a tool_result in history and found none"
+        raise AssertionError(msg)
+    return results[-1]
+
+
+def _discover_input(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    pickup, dropoff = (r["geocode_id"] for r in _tool_results(messages))
+    return {"pickup_geocode_id": pickup, "dropoff_geocode_id": dropoff}
+
+
+# One (tool, input-builder) per tool-calling step; the step after the last is end_turn.
+_STEPS: list[tuple[str, Callable[[list[dict[str, Any]]], dict[str, Any]]]] = [
+    ("geocode_address", lambda _m: {"query": "A"}),
+    ("geocode_address", lambda _m: {"query": "B"}),
+    ("discover_options", _discover_input),
+    ("prepare_booking", lambda m: {"option_id": _last_tool_result(m)["options"][0]["option_id"]}),
+    ("confirm_booking", lambda m: {"draft_id": _last_tool_result(m)["draft_id"]}),
+    ("cancel_booking", lambda m: {"booking_id": _last_tool_result(m)["booking_id"]}),
+]
 
 
 def _scripted_client() -> MagicMock:
-    """A stub Anthropic client that books then cancels a ride, in five model calls."""
+    """A stub Anthropic client that books then cancels a ride, in seven model calls."""
     step = 0
 
     def _create(**kwargs: Any) -> MagicMock:
         nonlocal step
         current = step
         step += 1
-        messages: list[dict[str, Any]] = kwargs["messages"]
-
-        if current == 0:
-            return _tool_use_response(
-                current,
-                "discover_options",
-                {
-                    "pickup_address": "A",
-                    "pickup_lat": 37.7749,
-                    "pickup_lng": -122.4194,
-                    "dropoff_address": "B",
-                    "dropoff_lat": 37.7849,
-                    "dropoff_lng": -122.4094,
-                },
-            )
-        if current == 1:
-            options = _last_tool_result(messages)["options"]
-            return _tool_use_response(
-                current, "prepare_booking", {"option_id": options[0]["option_id"]}
-            )
-        if current == 2:
-            draft_id = _last_tool_result(messages)["draft_id"]
-            return _tool_use_response(current, "confirm_booking", {"draft_id": draft_id})
-        if current == 3:
-            booking_id = _last_tool_result(messages)["booking_id"]
-            return _tool_use_response(current, "cancel_booking", {"booking_id": booking_id})
-        return _end_turn_response(current)
+        if current >= len(_STEPS):
+            return _end_turn_response(current)
+        tool, build_input = _STEPS[current]
+        return _tool_use_response(current, tool, build_input(kwargs["messages"]))
 
     client = MagicMock()
     client.messages.create.side_effect = _create
@@ -163,11 +176,7 @@ def _scripted_client() -> MagicMock:
 
 
 def _seed_geocode_fixtures(fixtures_dir: Path) -> Path:
-    """Seed the "A"/"B" stops the scripted agent discovers, at the coords it passes.
-
-    discover_options geocodes the address text and rejects coordinates that disagree,
-    so the seed keeps the run offline and consistent with the scripted tool input.
-    """
+    """Seed the "A"/"B" stops the scripted agent geocodes, keeping the run offline."""
     cache = GeocodeCache(cache_dir=fixtures_dir)
     for query, formatted, lat, lng in (
         ("A", "Stop A, Testville", 37.7749, -122.4194),
@@ -218,9 +227,9 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
     assert confirm_outcome["status"] == "confirmed"  # noqa: S101 pytest assertion
     assert confirm_outcome["cost_microcents_since_last_action"] == _EXPECTED_CONFIRM_MICROCENTS  # noqa: S101 pytest assertion
     confirm_calls = confirm_outcome["llm_calls_since_last_action"]
-    assert len(confirm_calls) == 3  # noqa: S101 pytest assertion
-    assert [c["input_tokens"] for c in confirm_calls] == [100, 200, 300]  # noqa: S101 pytest assertion
-    assert [c["output_tokens"] for c in confirm_calls] == [10, 20, 30]  # noqa: S101 pytest assertion
+    assert len(confirm_calls) == 5  # noqa: S101 pytest assertion
+    assert [c["input_tokens"] for c in confirm_calls] == [100, 200, 300, 400, 500]  # noqa: S101 pytest assertion
+    assert [c["output_tokens"] for c in confirm_calls] == [10, 20, 30, 40, 50]  # noqa: S101 pytest assertion
     assert all("latency_ms" not in c for c in confirm_calls)  # noqa: S101 pytest assertion
 
     cancel_outcome = _outcome_row(rows, "cancel_booking")
@@ -228,6 +237,6 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
     assert cancel_outcome["cost_microcents_since_last_action"] == _EXPECTED_CANCEL_MICROCENTS  # noqa: S101 pytest assertion
     cancel_calls = cancel_outcome["llm_calls_since_last_action"]
     assert len(cancel_calls) == 1  # noqa: S101 pytest assertion
-    assert cancel_calls[0]["input_tokens"] == 400  # noqa: S101 pytest assertion
-    assert cancel_calls[0]["output_tokens"] == 40  # noqa: S101 pytest assertion
+    assert cancel_calls[0]["input_tokens"] == 600  # noqa: S101 pytest assertion
+    assert cancel_calls[0]["output_tokens"] == 60  # noqa: S101 pytest assertion
     assert "latency_ms" not in cancel_calls[0]  # noqa: S101 pytest assertion

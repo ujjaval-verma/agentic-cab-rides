@@ -19,9 +19,10 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
-from agentic_cab.tools.discover import DiscoverArgs, discover_options
+from agentic_cab.tools.discover import discover_options
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import StubGeocoder
+from tests._fakes import seed_stops
 
 _START = datetime(2026, 5, 19, 12, 0, tzinfo=UTC)
 
@@ -45,18 +46,11 @@ async def _discover_prepare(
     clock: FrozenClock,
     vehicle_class: str = "uberx",
 ) -> str:
-    d_args = DiscoverArgs(
-        pickup_address="A",
-        pickup_lat=37.7749,
-        pickup_lng=-122.4194,
-        dropoff_address="B",
-        dropoff_lat=37.7849,
-        dropoff_lng=-122.4094,
-    )
+    geocodes = GeocodeLedger()
     d_result = await discover_options(
-        d_args,
+        seed_stops(geocodes),
         provider=sim,
-        geocoder=StubGeocoder(),
+        ledger=geocodes,
         log=log,
         clock=clock,
         session_id="S",
