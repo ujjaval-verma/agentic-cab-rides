@@ -45,6 +45,7 @@ from agentic_cab.core.ports import (
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
+from agentic_cab.tools.discover import DESCRIPTION as DISCOVER_DESCRIPTION
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import DESCRIPTION as GEOCODE_DESCRIPTION
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
@@ -66,7 +67,7 @@ _TOOL_DEFS = [
     ),
     pydantic_to_anthropic_tool(
         name="discover_options",
-        description="Find available ride options for a pickup→dropoff intent.",
+        description=DISCOVER_DESCRIPTION,
         args_model=DiscoverArgs,
     ),
     pydantic_to_anthropic_tool(
@@ -108,6 +109,7 @@ def build_handlers(
     clock: Clock,
     channel: ConfirmationChannel,
     geocoder: GeocoderPort,
+    geocodes: GeocodeLedger,
     meter: CostMeter,
     session_id: str,
     turn_id_ref: list[str],
@@ -120,12 +122,14 @@ def build_handlers(
 
     turn_id_ref is a mutable one-element list so handlers always use the
     *current* turn_id without rebinding the closure on every turn.
+
+    geocodes is the session's geocode ledger: geocode_address records into it and
+    discover_options resolves stops from it. It must outlive one build — the web
+    rebuilds handlers on every POST /chat — so the caller owns one per session.
     """
 
     def _turn_id() -> str:
         return turn_id_ref[0]
-
-    geocodes = GeocodeLedger()
 
     async def _geocode(a: dict[str, Any]) -> dict[str, Any]:
         return await geocode_address(
@@ -360,6 +364,8 @@ async def run_repl(
         clock=clock,
         channel=_channel,
         geocoder=geocoder,
+        # One ledger per REPL session: ids minted in one turn resolve in the next.
+        geocodes=GeocodeLedger(),
         meter=meter,
         session_id=session_id,
         turn_id_ref=turn_id_ref,

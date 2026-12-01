@@ -75,6 +75,7 @@ from agentic_cab.core.ids import (
 )
 from agentic_cab.core.ports import Clock
 from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.origin import SameOriginMiddleware
 from agentic_cab.web.sse import SessionEventBus
@@ -157,6 +158,8 @@ class _SessionState:
     otherwise a fresh adapter on every POST /chat sees an empty option cache
     and `prepare_booking(option_id=…)` raises `unknown option_id`. The meter
     must be the same instance `run_turn` fills and the gated tools drain (P8).
+    The geocode ledger likewise outlives each turn's handler rebuild, so a
+    geocode_id minted in one turn resolves in discover_options in the next.
     """
 
     channel: WebConfirmationChannel
@@ -164,6 +167,7 @@ class _SessionState:
     history: list[dict[str, Any]]
     sim: UberSimAdapter
     meter: InMemoryCostMeter
+    geocodes: GeocodeLedger
     last_used_at: datetime
     # Opaque server-issued approver identity (a ULID). Safe to log: an identifier,
     # not a credential. The channel records it as `approver_id` on approval.
@@ -240,6 +244,7 @@ def _create_session(
         history=[],
         sim=UberSimAdapter(store=store, clock=clock, rng_seed=rng_seed),
         meter=InMemoryCostMeter(),
+        geocodes=GeocodeLedger(),
         last_used_at=clock.now(),
         principal_id=principal_id,
         token=secrets.token_urlsafe(_TOKEN_BYTES),
@@ -544,6 +549,7 @@ def create_app(
             clock=clock,
             channel=channel,
             geocoder=geocoder,
+            geocodes=state.geocodes,
             meter=meter,
             session_id=session_id,
             turn_id_ref=turn_id_ref,

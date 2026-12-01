@@ -27,6 +27,7 @@ from agentic_cab.core.ids import new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
+from agentic_cab.tools.discover import DESCRIPTION as DISCOVER_DESCRIPTION
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import DESCRIPTION as GEOCODE_DESCRIPTION
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
@@ -110,7 +111,7 @@ async def run_scenario(
         ),
         pydantic_to_anthropic_tool(
             name="discover_options",
-            description="Find available ride options for a pickup→dropoff intent.",
+            description=DISCOVER_DESCRIPTION,
             args_model=DiscoverArgs,
         ),
         pydantic_to_anthropic_tool(

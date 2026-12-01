@@ -30,6 +30,7 @@ from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.chat import _TOOL_DEFS, build_handlers, run_repl
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,6 +77,7 @@ def test_build_handlers_has_all_seven_tools(tmp_path: Path, meter) -> None:
         clock=deps["clock"],
         channel=deps["channel"],
         geocoder=deps["geocoder"],
+        geocodes=GeocodeLedger(),
         meter=meter,
         session_id="S0",
         turn_id_ref=turn_id_ref,
@@ -308,14 +310,32 @@ async def test_repl_one_turn_persists_chat_log(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_repl_handler_dispatch_discover_options(tmp_path: Path) -> None:
-    """discover_options handler is reachable and returns without error when called
-    via the stub client that emits a tool_use block.
+    """discover_options dispatches through the REPL with geocode ids from a prior turn.
 
-    This test exercises the full dispatch path without a real LLM: the stub
-    client returns stop_reason='tool_use' with a discover_options call on the
-    first response, then stop_reason='end_turn' on the second.
+    Turn 1 geocodes "A" and "B"; turn 2 passes the two geocode_ids to
+    discover_options. Proves the REPL holds one geocode ledger for the session and
+    that discover builds its route from it — no LLM, no network (fixtures seeded).
     """
-    inputs = iter(["Book a ride from A to B.", "/quit"])
+    import json
+
+    from agentic_cab.core.types import AddressRef
+
+    fixtures = tmp_path / "geocode"
+    cache = GeocodeCache(cache_dir=fixtures)
+    for query, (lat, lng) in {"A": (37.7749, -122.4194), "B": (37.7849, -122.4094)}.items():
+        cache.put(
+            query,
+            AddressRef(
+                raw=query,
+                formatted=f"Stop {query}, Testville",
+                lat=lat,
+                lng=lng,
+                confidence=0.95,
+                provider_metadata={"alternates": []},
+            ),
+        )
+
+    inputs = iter(["Geocode A and B.", "Now find rides.", "/quit"])
 
     def _input_source() -> str | None:
         return next(inputs, None)
@@ -325,47 +345,70 @@ async def test_repl_handler_dispatch_discover_options(tmp_path: Path) -> None:
     console = Console(force_terminal=False, no_color=True)
     deps = _make_deps(tmp_path)
 
-    # First response: agent calls discover_options
-    tool_use_block = MagicMock()
-    tool_use_block.type = "tool_use"
-    tool_use_block.name = "list_active_bookings"
-    tool_use_block.id = "tu_001"
-    tool_use_block.input = {}  # ListActiveArgs takes no fields
+    def _tool_use(step: int, name: str, tool_input: dict[str, Any]) -> MagicMock:
+        block = MagicMock()
+        block.type = "tool_use"
+        block.name = name
+        block.id = f"tu_{step:03d}"
+        block.input = tool_input
+        response = MagicMock()
+        response.stop_reason = "tool_use"
+        response.content = [block]
+        response.usage = _stub_usage()
+        return response
 
-    tool_use_response = MagicMock()
-    tool_use_response.stop_reason = "tool_use"
-    tool_use_response.content = [tool_use_block]
-    tool_use_response.usage = _stub_usage()
+    def _geocode_ids(messages: list[dict[str, Any]]) -> list[str]:
+        return [
+            json.loads(block["content"])["geocode_id"]
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if isinstance(block, dict)
+            and block.get("type") == "tool_result"
+            and "geocode_id" in block["content"]
+        ]
 
-    # Second response: agent replies with text
-    text_block = MagicMock()
-    text_block.type = "text"
-    text_block.text = "You have no active bookings."
+    step = 0
 
-    final_response = MagicMock()
-    final_response.stop_reason = "end_turn"
-    final_response.content = [text_block]
-    final_response.usage = _stub_usage()
+    def _create(**kwargs: Any) -> MagicMock:
+        nonlocal step
+        current = step
+        step += 1
+        if current == 0:
+            return _tool_use(current, "geocode_address", {"query": "A"})
+        if current == 1:
+            return _tool_use(current, "geocode_address", {"query": "B"})
+        if current == 3:  # turn 2's first model call
+            pickup, dropoff = _geocode_ids(kwargs["messages"])
+            return _tool_use(
+                current,
+                "discover_options",
+                {"pickup_geocode_id": pickup, "dropoff_geocode_id": dropoff},
+            )
+        return _end_turn_response()
 
     stub_client = MagicMock()
-    stub_client.messages.create.side_effect = [tool_use_response, final_response]
+    stub_client.messages.create.side_effect = _create
 
     with patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "geocode",
+            geocode_fixtures_dir=fixtures,
             console=console,
             input_source=_input_source,
             channel=deps["channel"],
         )
 
-    # Verify the action log captured the list_active_bookings call
     log_files = list((tmp_path / "logs").glob("*.jsonl"))
     action_log_files = [f for f in log_files if not f.name.endswith(".chat.jsonl")]
     assert action_log_files, "Expected an action log file"  # noqa: S101 pytest assertion
-    rows_text = action_log_files[0].read_text()
-    assert "list_active_bookings" in rows_text  # noqa: S101 pytest assertion
+    rows = [json.loads(line) for line in action_log_files[0].read_text().splitlines()]
+    outcome = next(r for r in rows if r["kind"] == "outcome" and r["tool"] == "discover_options")
+    assert outcome["status"] == "ok", outcome["error"]  # noqa: S101 pytest assertion
+    route = outcome["result"]["options"][0]["details"]["route"]
+    assert route["pickup"]["formatted"] == "Stop A, Testville"  # noqa: S101 pytest assertion
+    assert route["dropoff"]["formatted"] == "Stop B, Testville"  # noqa: S101 pytest assertion
 
 
 def _end_turn_response(text: str = "Done.") -> MagicMock:
