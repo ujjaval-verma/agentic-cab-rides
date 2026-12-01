@@ -29,6 +29,8 @@ import pytest
 import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.adapters.geocoding.cache import GeocodeCache
+from agentic_cab.core.types import AddressRef
 from agentic_cab.scenarios.runner import run_scenario
 
 _SCENARIO: dict[str, Any] = {
@@ -160,6 +162,31 @@ def _scripted_client() -> MagicMock:
     return client
 
 
+def _seed_geocode_fixtures(fixtures_dir: Path) -> Path:
+    """Seed the "A"/"B" stops the scripted agent discovers, at the coords it passes.
+
+    discover_options geocodes the address text and rejects coordinates that disagree,
+    so the seed keeps the run offline and consistent with the scripted tool input.
+    """
+    cache = GeocodeCache(cache_dir=fixtures_dir)
+    for query, formatted, lat, lng in (
+        ("A", "Stop A, Testville", 37.7749, -122.4194),
+        ("B", "Stop B, Testville", 37.7849, -122.4094),
+    ):
+        cache.put(
+            query,
+            AddressRef(
+                raw=query,
+                formatted=formatted,
+                lat=lat,
+                lng=lng,
+                confidence=0.95,
+                provider_metadata={"alternates": []},
+            ),
+        )
+    return fixtures_dir
+
+
 def _outcome_row(rows: list[dict[str, Any]], tool: str) -> dict[str, Any]:
     matches = [r for r in rows if r["kind"] == "outcome" and r.get("tool") == tool]
     assert len(matches) == 1, f"expected exactly one {tool} outcome row, got {len(matches)}"  # noqa: S101 pytest assertion
@@ -182,6 +209,7 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
             scenario_path,
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
+            geocode_fixtures_dir=_seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
         )
 
     rows = JSONLActionLog(log_dir=tmp_path / "logs").read(session_id)

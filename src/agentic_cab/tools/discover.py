@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from pydantic import BaseModel
@@ -9,6 +10,18 @@ from pydantic import BaseModel
 from agentic_cab.core.ids import new_action_id
 from agentic_cab.core.ports import ActionLog, BookingProvider, Clock, GeocoderPort
 from agentic_cab.core.types import AddressRef, RideIntent
+
+# Max distance between where the address text geocodes and the coordinates the model
+# supplied. Beyond this the summary would name one place while another is priced.
+GEOCODE_MATCH_TOLERANCE_M = 300.0
+_EARTH_RADIUS_M = 6_371_000.0
+
+
+class GeocodeMismatchError(ValueError):
+    """Address text geocodes too far from the supplied lat/lng.
+
+    The message carries only the distance, never the address text (invariant 8).
+    """
 
 
 class DiscoverArgs(BaseModel):
@@ -21,13 +34,28 @@ class DiscoverArgs(BaseModel):
     party_size: int = 1
 
 
+def _distance_m(a_lat: float, a_lng: float, b_lat: float, b_lng: float) -> float:
+    """Great-circle (haversine) distance in metres."""
+    phi1 = math.radians(a_lat)
+    phi2 = math.radians(b_lat)
+    dphi = math.radians(b_lat - a_lat)
+    dlambda = math.radians(b_lng - a_lng)
+    h = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    return 2 * _EARTH_RADIUS_M * math.asin(math.sqrt(h))
+
+
 async def _stop(geocoder: GeocoderPort, raw: str, lat: float, lng: float) -> AddressRef:
     """Build an AddressRef whose `formatted` is geocoder output, never the model's text.
 
     lat/lng stay as the model supplied them (they came from an earlier geocode call),
-    so the route the user sees and the one the provider prices are the same.
+    so the route the user sees and the one the provider prices are the same. If the
+    text geocodes further than GEOCODE_MATCH_TOLERANCE_M from them, raise
+    GeocodeMismatchError rather than pair one place's name with another's coordinates.
     """
     ref = await geocoder.geocode(raw)
+    distance = _distance_m(ref.lat, ref.lng, lat, lng)
+    if distance > GEOCODE_MATCH_TOLERANCE_M:
+        raise GeocodeMismatchError(f"geocoded point is {distance:.0f} m from supplied lat/lng")
     return AddressRef(
         raw=raw,
         formatted=ref.formatted,

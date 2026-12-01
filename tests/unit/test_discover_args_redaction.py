@@ -68,7 +68,9 @@ async def test_discover_log_carries_geocoder_formatted_not_raw(
     await discover_options(
         _discover_args(),
         provider=sim,
-        geocoder=StubGeocoder(),
+        geocoder=StubGeocoder(
+            coords={RAW_PICKUP: (37.7749, -122.4194), RAW_DROPOFF: (37.7849, -122.4094)}
+        ),
         log=log,
         clock=clock,
         session_id="S",
