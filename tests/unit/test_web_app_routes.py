@@ -654,7 +654,7 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
     from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
     from agentic_cab.tools.discover import DiscoverArgs, discover_options
     from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-    from tests.unit._fakes import StubGeocoder
+    from tests._fakes import StubGeocoder
 
     async with _async_client(_new_app(tmp_path)) as client:
         sid = await _amint(client)

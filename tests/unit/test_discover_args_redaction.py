@@ -16,7 +16,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
-from tests.unit._fakes import StubGeocoder
+from tests._fakes import StubGeocoder
 
 RAW_PICKUP = "742 Evergreen Terrace, Springfield"
 RAW_DROPOFF = "31 Spooner Street, Quahog"

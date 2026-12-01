@@ -24,7 +24,7 @@ from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests.unit._fakes import StubGeocoder
+from tests._fakes import StubGeocoder
 
 
 def _call(cost_microcents: int, *, input_tokens: int = 10, output_tokens: int = 5) -> LLMCall:

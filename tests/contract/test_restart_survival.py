@@ -35,7 +35,7 @@ from agentic_cab.core.types import Booking, Money, Option, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests.unit._fakes import StubGeocoder
+from tests._fakes import StubGeocoder
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -21,7 +21,7 @@ from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests.unit._fakes import StubGeocoder
+from tests._fakes import StubGeocoder
 
 _START = datetime(2026, 5, 19, 12, 0, tzinfo=UTC)
 

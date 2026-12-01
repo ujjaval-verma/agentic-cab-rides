@@ -11,7 +11,7 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests.unit._fakes import StubGeocoder
+from tests._fakes import StubGeocoder
 
 
 @pytest.mark.asyncio
