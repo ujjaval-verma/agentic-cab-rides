@@ -3,6 +3,9 @@
 Algorithm:
   1. Load draft; reject if missing / expired / already consumed.
   2. Fingerprint check — abort on mismatch (invariant 3).
+  2a. Intent/route agreement — for ride drafts with a route, intent_snapshot pickup and
+      dropoff (formatted, lat, lng), party_size and when must equal the fingerprinted
+      route exactly; reject before re-quote, claim and gate on any mismatch.
   3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
   3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
       (the confirmation summary renders only from that fingerprinted route).
@@ -43,11 +46,13 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.types import (
+    AddressRef,
     Draft,
     Money,
     Option,
     RideIntent,
     RideOptionDetails,
+    RideRoute,
     RouteStop,
 )
 
@@ -115,6 +120,32 @@ def _summary(draft: Draft) -> str:
     return confirm_summary(draft.option_snapshot)
 
 
+def _intent_route_mismatches(intent: RideIntent, route: RideRoute) -> list[str]:
+    """Names of route fields where the (unfingerprinted) intent disagrees with the route.
+
+    Exact equality on purpose: the provider copies these values straight from the intent,
+    so any difference means the stored intent was altered. Only field names are returned,
+    never values (invariant 8).
+    """
+    mismatches: list[str] = []
+    stops: tuple[tuple[str, AddressRef, RouteStop], ...] = (
+        ("pickup", intent.pickup, route.pickup),
+        ("dropoff", intent.dropoff, route.dropoff),
+    )
+    for name, ref, stop in stops:
+        if ref.formatted != stop.formatted:
+            mismatches.append(f"{name}.formatted")
+        if ref.lat != stop.lat:
+            mismatches.append(f"{name}.lat")
+        if ref.lng != stop.lng:
+            mismatches.append(f"{name}.lng")
+    if intent.party_size != route.party_size:
+        mismatches.append("party_size")
+    if intent.when != route.when:
+        mismatches.append("when")
+    return mismatches
+
+
 def _validate_draft(
     draft_id: str,
     store: StateStore,
@@ -142,6 +173,31 @@ def _validate_draft(
             {"draft_found": True, "draft_expired": False, "fingerprint_match": False},
             "fingerprint mismatch",
         )
+
+    # 2a. Intent/route agreement: intent_snapshot is not fingerprinted but feeds the
+    # re-quote and intent_hash, so it must equal the fingerprinted route. Rejected before
+    # the re-quote, claim and gate, so no release_claim is needed. Other shapes fall
+    # through to the 3a guards in confirm_booking.
+    details = draft.option_snapshot.details
+    if (
+        isinstance(draft.intent_snapshot, RideIntent)
+        and isinstance(details, RideOptionDetails)
+        and details.route is not None
+    ):
+        mismatches = _intent_route_mismatches(draft.intent_snapshot, details.route)
+        if mismatches:
+            return (
+                None,
+                {
+                    "draft_found": True,
+                    "draft_expired": False,
+                    "already_consumed": False,
+                    "fingerprint_match": True,
+                    "intent_route_match": False,
+                    "intent_route_mismatches": mismatches,
+                },
+                "intent_route_mismatch",
+            )
 
     return (
         draft,
@@ -377,7 +433,7 @@ async def confirm_booking(
             out.update(result)
         return out
 
-    # Steps 1 + 2: validate draft + fingerprint in a single helper
+    # Steps 1, 2 + 2a: validate draft, fingerprint and intent/route agreement
     draft_or_none, checks, rejection = _validate_draft(args.draft_id, store, clock.now())
     if rejection is not None:
         _emit_verified(checks, "rejected", rejection)
