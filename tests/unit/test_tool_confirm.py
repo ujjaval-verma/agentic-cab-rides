@@ -28,7 +28,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking, confirm_summ
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import CapturingChannel, seed_stops
 
 
 @pytest.fixture
@@ -350,25 +350,13 @@ def test_confirm_summary_cannot_be_split_by_injected_text(sep: str) -> None:
     assert lines[-1] == "Price: $15.05 USD"  # noqa: S101 pytest assertion
 
 
-class _CapturingChannel:
-    def __init__(self, clock: FrozenClock) -> None:
-        self.captured: list[ConfirmationRequest] = []
-        self._clock = clock
-
-    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
-        self.captured.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
-
-
 @pytest.mark.asyncio
 async def test_confirm_request_summary_shows_route_time_party_and_price(harness, meter) -> None:
     store, log, clock, sim = harness
     draft_id = await _prepare(sim, log, clock)
     draft = store.get_draft(draft_id)
     assert draft is not None  # noqa: S101 pytest assertion
-    ch = _CapturingChannel(clock)
+    ch = CapturingChannel(clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
         provider=sim,
@@ -412,7 +400,7 @@ async def test_confirm_summary_reads_only_the_fingerprinted_snapshot(harness, me
     )
     assert forged.fingerprint == fingerprint(forged.option_snapshot)  # noqa: S101 pytest assertion
     store.put_draft(forged)
-    ch = _CapturingChannel(clock)
+    ch = CapturingChannel(clock)
     await confirm_booking(
         ConfirmArgs(draft_id=forged.draft_id),
         provider=sim,
@@ -455,7 +443,7 @@ async def test_ride_draft_without_route_fails_closed(harness, meter, monkeypatch
         raise AssertionError("claim_or_recall must not run for a route-less draft")
 
     monkeypatch.setattr(store, "claim_or_recall", _no_claim)
-    ch = _CapturingChannel(clock)
+    ch = CapturingChannel(clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=legacy.draft_id),
         provider=sim,

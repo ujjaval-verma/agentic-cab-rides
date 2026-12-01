@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from agentic_cab.core.ports import Clock, ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -45,6 +46,20 @@ class StubGeocoder:
             lng=lng,
             confidence=0.95,
             provider_metadata={"alternates": []},
+        )
+
+
+class CapturingChannel:
+    """ConfirmationChannel fake: approves every request and keeps it in `captured`."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.captured: list[ConfirmationRequest] = []
+        self._clock = clock
+
+    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+        self.captured.append(req)
+        return ConfirmationResult(
+            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
         )
 
 
