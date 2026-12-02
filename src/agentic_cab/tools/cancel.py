@@ -59,21 +59,23 @@ def cancel_summary(option: Option, fee: Money) -> str:
     Built only from the stored booking snapshot (the fingerprinted option copied at
     confirm time) and the quoted fee, in the same labelled-line style as
     :func:`~agentic_cab.tools.confirm.confirm_summary`.
+
+    A snapshot without a ride route (legacy ``route=None`` rows, non-ride details) still
+    renders, with a single ``Route: unavailable`` line: cancelling only reduces exposure,
+    and rejecting would leave a real booking the user could never cancel.
     """
     details = option.details
-    if not isinstance(details, RideOptionDetails) or details.route is None:
-        raise ValueError("cancel_summary needs a ride option with a route")
-    route = details.route
-    return "\n".join(
-        [
-            f"Cancel {one_line(option.title)}?",
+    if isinstance(details, RideOptionDetails) and details.route is not None:
+        route = details.route
+        route_lines = [
             stop_line("Pickup", route.pickup),
             stop_line("Dropoff", route.dropoff),
             f"Pickup time: {when_text(route.when)}",
             f"Party size: {route.party_size}",
-            f"Fee: {money_text(fee)}",
         ]
-    )
+    else:
+        route_lines = ["Route: unavailable"]
+    return "\n".join([f"Cancel {one_line(option.title)}?", *route_lines, f"Fee: {money_text(fee)}"])
 
 
 def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
