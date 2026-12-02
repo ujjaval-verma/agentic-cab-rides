@@ -2,6 +2,9 @@
 
 The REPL, the web app and the scenario runner all get their adapters and their
 tool handlers here, so each surface wires the same seven tools the same way.
+The REPL entry point `run_repl` lives here too; it drives `agent/chat.py`'s
+loop and owns the `repl_exit` session-cost emission.
+
 This module sits at the shell level beside `__main__.py`, `web/` and
 `scenarios/`: it imports adapters, tools and agent, and nothing below it imports
 it (invariant 1).

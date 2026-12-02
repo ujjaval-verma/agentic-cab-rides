@@ -28,8 +28,11 @@ Errors: a failed chat turn (SSE `error` event) and any unhandled route
 exception (500) carry only `"internal error"` plus a ULID `correlation_id`; the
 exception detail is logged to structlog under that id and never sent.
 
-Layer: web/* may import from agent/, tools/, adapters/. Nothing in tools/ or
-adapters/ may import from here (invariant 1).
+Layer: web/* may import from composition, agent/, tools/, adapters/. Nothing in
+agent/, tools/ or adapters/ may import from here (invariant 1). Per-session sim,
+meter and geocode ledger come from `composition.new_web_session_adapters`, the
+geocoder from `composition.build_geocoder`, and the tool definitions and handlers
+from `tools/catalog.py`; each session's `WebConfirmationChannel` is built here.
 """
 
 from __future__ import annotations
