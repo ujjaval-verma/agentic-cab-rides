@@ -13,8 +13,14 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
-from agentic_cab.core.types import Money
-from agentic_cab.tools.cancel import CancelArgs, cancel_booking
+from agentic_cab.core.types import (
+    Money,
+    Option,
+    RideOptionDetails,
+    RideRoute,
+    RouteStop,
+)
+from agentic_cab.tools.cancel import CancelArgs, cancel_booking, cancel_summary
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -456,3 +462,52 @@ async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
     fee_str = f"${expected_fee.amount_cents / 100:.2f}"
     summary = captured_summary[0]
     assert fee_str in summary, f"Expected fee {fee_str!r} in summary {summary!r}"  # noqa: S101 pytest assertion
+
+
+_FEE = Money(amount_cents=1505, currency="USD")
+
+
+def _cancel_option(
+    *,
+    title: str = "UberX — ~5 min",
+    pickup: str = "1 Market St, San Francisco",
+    dropoff: str = "SFO Terminal 2",
+    when: str | datetime = "now",
+) -> Option:
+    return Option(
+        option_id="opt-cancel-golden",
+        provider="uber-sim",
+        title=title,
+        price=Money(amount_cents=2000, currency="USD"),
+        eta_seconds=180,
+        when=None,
+        details=RideOptionDetails(
+            vehicle_class="uberx",
+            capacity=4,
+            route=RideRoute(
+                pickup=RouteStop(formatted=pickup, lat=37.79, lng=-122.39),
+                dropoff=RouteStop(formatted=dropoff, lat=37.6164, lng=-122.3853),
+                when=when,  # type: ignore[arg-type]
+                party_size=2,
+            ),
+        ),
+        expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
+    )
+
+
+def test_cancel_summary_golden_with_route() -> None:
+    """Snapshot of the exact text the human approves a cancel on."""
+    assert cancel_summary(_cancel_option(), _FEE) == (  # noqa: S101 pytest assertion
+        "Cancel UberX — ~5 min?\n"
+        "Pickup: 1 Market St, San Francisco (37.79000, -122.39000)\n"
+        "Dropoff: SFO Terminal 2 (37.61640, -122.38530)\n"
+        "Pickup time: now\n"
+        "Party size: 2\n"
+        "Fee: $15.05 USD"
+    )
+
+
+def test_cancel_summary_scheduled_pickup_time() -> None:
+    opt = _cancel_option(when=datetime(2026, 5, 19, 12, 30, tzinfo=UTC))
+    lines = cancel_summary(opt, _FEE).splitlines()
+    assert lines[3] == "Pickup time: 2026-05-19 12:30 UTC"  # noqa: S101 pytest assertion

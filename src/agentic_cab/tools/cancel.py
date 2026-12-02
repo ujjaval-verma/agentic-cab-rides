@@ -40,6 +40,8 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
+from agentic_cab.core.types import Money, Option, RideOptionDetails
+from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 # Statuses that are already terminal and need no gate (no-op cancel path).
 _ALREADY_TERMINAL = {"cancelled", "failed"}
@@ -49,6 +51,29 @@ _NOT_CANCELLABLE = {"in_progress", "completed"}
 
 class CancelArgs(BaseModel):
     booking_id: str
+
+
+def cancel_summary(option: Option, fee: Money) -> str:
+    """Render the text the human approves a cancel on.
+
+    Built only from the stored booking snapshot (the fingerprinted option copied at
+    confirm time) and the quoted fee, in the same labelled-line style as
+    :func:`~agentic_cab.tools.confirm.confirm_summary`.
+    """
+    details = option.details
+    if not isinstance(details, RideOptionDetails) or details.route is None:
+        raise ValueError("cancel_summary needs a ride option with a route")
+    route = details.route
+    return "\n".join(
+        [
+            f"Cancel {one_line(option.title)}?",
+            stop_line("Pickup", route.pickup),
+            stop_line("Dropoff", route.dropoff),
+            f"Pickup time: {when_text(route.when)}",
+            f"Party size: {route.party_size}",
+            f"Fee: {money_text(fee)}",
+        ]
+    )
 
 
 def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
@@ -269,4 +294,4 @@ async def cancel_booking(
     return _emit_outcome("cancelled", {"booking_id": updated_booking.booking_id})
 
 
-__all__ = ["CancelArgs", "cancel_booking"]
+__all__ = ["CancelArgs", "cancel_booking", "cancel_summary"]
