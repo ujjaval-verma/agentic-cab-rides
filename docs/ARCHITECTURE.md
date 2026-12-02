@@ -169,7 +169,7 @@ an invariant, read the file in the "Enforced in" column.
 
 | # | Invariant (abbrev.) | Enforced in |
 |---|---------------------|-------------|
-| 1 | Strict layer dependency direction | This document + code review; no import lint today |
+| 1 | Strict layer dependency direction | This document + code review; no import lint today. Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
 | 2 | Structural confirmation gate | `tools/confirm.py`, `tools/cancel.py`, `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
