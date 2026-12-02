@@ -59,12 +59,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import SystemClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
-from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.composition import build_geocoder, new_web_session_adapters
 from agentic_cab.core.ids import (
     SessionId,
     new_correlation_id,
@@ -231,7 +231,7 @@ def _create_session(
     approver principal; both are server-issued, never client-supplied.
     """
     principal_id = new_principal_id()
-    rng_seed = int.from_bytes(os.urandom(4), "big")
+    adapters = new_web_session_adapters(store=store, clock=clock)
     state = _SessionState(
         channel=WebConfirmationChannel(
             bus=_bus,
@@ -242,9 +242,9 @@ def _create_session(
         ),
         turn_id_ref=[new_turn_id()],
         history=[],
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=rng_seed),
-        meter=InMemoryCostMeter(),
-        geocodes=GeocodeLedger(),
+        sim=adapters.sim,
+        meter=adapters.meter,
+        geocodes=adapters.geocodes,
         last_used_at=clock.now(),
         principal_id=principal_id,
         token=secrets.token_urlsafe(_TOKEN_BYTES),
@@ -365,11 +365,11 @@ async def _event_stream(
 
 def _build_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
     """Geocoder whose live cache is writable under the data dir; fixtures are read-only."""
-    cache = GeocodeCache(
+    return build_geocoder(
         cache_dir=settings.geocode_cache_dir,
         read_only_dirs=(settings.geocode_fixtures_dir,),
+        http=http,
     )
-    return NominatimGeocoder(cache=cache, http=http)
 
 
 def create_app(

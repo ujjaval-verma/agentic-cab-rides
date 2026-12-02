@@ -93,6 +93,31 @@ def test_tools_are_declared_only_in_the_catalog() -> None:
     assert violations == []  # noqa: S101 pytest assertion
 
 
+# Session adapters only the composition root constructs. (web/app.py still builds
+# its per-request store, its action logs and its clock; see the plan's out-of-scope list.)
+_COMPOSED_ADAPTERS = (
+    "UberSimAdapter",
+    "InMemoryCostMeter",
+    "GeocodeCache",
+    "NominatimGeocoder",
+    "CLIConfirmationChannel",
+    "ScriptedConfirmationChannel",
+    "FrozenClock",
+)
+
+
+def test_session_adapters_are_built_only_in_the_composition_root() -> None:
+    composition = _SRC / "composition.py"
+    violations = [
+        f"{path.relative_to(_SRC)}:{lineno} constructs {name}"
+        for path in sorted(_SRC.rglob("*.py"))
+        if path != composition and (_SRC / "adapters") not in path.parents
+        for lineno, name in _calls(path)
+        if name in _COMPOSED_ADAPTERS
+    ]
+    assert violations == []  # noqa: S101 pytest assertion
+
+
 def test_no_private_names_imported_from_agent() -> None:
     """Outside `agent/`, nothing reaches into the agent's `_`-prefixed internals."""
     violations = [
