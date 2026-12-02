@@ -52,6 +52,47 @@ def test_layer_imports_point_down(layer: str) -> None:
     assert violations == []  # noqa: S101 pytest assertion
 
 
+_TOOL_FUNCTIONS = (
+    "geocode_address",
+    "discover_options",
+    "prepare_booking",
+    "confirm_booking",
+    "cancel_booking",
+    "track_booking",
+    "list_active_bookings",
+)
+
+
+def _calls(path: Path) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                found.append((node.lineno, func.id))
+            elif isinstance(func, ast.Attribute):
+                found.append((node.lineno, func.attr))
+    return found
+
+
+def test_tools_are_declared_only_in_the_catalog() -> None:
+    """Criterion: each tool is declared once, in tools/catalog.py.
+
+    Only the catalog turns an args model into a tool definition, and no module
+    outside `tools/` calls a tool function directly — every surface goes
+    through the catalog's handlers.
+    """
+    catalog = _SRC / "tools" / "catalog.py"
+    violations = [
+        f"{path.relative_to(_SRC)}:{lineno} calls {name}"
+        for path in sorted(_SRC.rglob("*.py"))
+        for lineno, name in _calls(path)
+        if (name == "pydantic_to_anthropic_tool" and path != catalog)
+        or (name in _TOOL_FUNCTIONS and (_SRC / "tools") not in path.parents)
+    ]
+    assert violations == []  # noqa: S101 pytest assertion
+
+
 def test_no_private_names_imported_from_agent() -> None:
     """Outside `agent/`, nothing reaches into the agent's `_`-prefixed internals."""
     violations = [
