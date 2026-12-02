@@ -1,0 +1,75 @@
+"""A failing session-close `session_cost` emit must not break the runner's cleanup.
+
+`run_scenario` emits the meter tail in the same `finally` that closes its geocoder
+http client. If that emit raises, the client must still close and the run's own
+exception — not the logging failure — must reach the caller.
+
+No real API call: `Anthropic` is a stub whose second model call raises.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import yaml
+
+from agentic_cab.scenarios.runner import run_scenario
+from tests.unit._cost_helpers import SessionCostFailingLog
+
+_SCENARIO: dict[str, Any] = {
+    "name": "unit_session_cost_failure",
+    "clock": {"start": "2026-05-19T12:00:00+00:00", "mode": "frozen"},
+    "sim": {"rng_seed": 1},
+    "confirmation": {"channel": "scripted", "script": []},
+    "user_turns": ["What's active?"],
+}
+
+_RUN_ERROR = "model unavailable mid-run"
+
+
+def _list_active_response() -> MagicMock:
+    """One read-only tool call, so the meter holds a call when the run fails."""
+    block = MagicMock()
+    block.type = "tool_use"
+    block.name = "list_active_bookings"
+    block.id = "tu_list"
+    block.input = {}
+    usage = MagicMock()
+    usage.input_tokens = 100
+    usage.output_tokens = 10
+    usage.cache_read_input_tokens = 0
+    usage.cache_creation_input_tokens = 0
+    response = MagicMock()
+    response.stop_reason = "tool_use"
+    response.content = [block]
+    response.usage = usage
+    return response
+
+
+@pytest.mark.asyncio
+async def test_failing_session_cost_emit_still_closes_client_and_keeps_run_error(
+    tmp_path: Path,
+) -> None:
+    scenario_path = tmp_path / "unit_session_cost_failure.yaml"
+    scenario_path.write_text(yaml.safe_dump(_SCENARIO))
+
+    stub_client = MagicMock()
+    stub_client.messages.create.side_effect = [
+        _list_active_response(),
+        RuntimeError(_RUN_ERROR),
+    ]
+    http_client = MagicMock()
+    http_client.aclose = AsyncMock()
+
+    with (
+        patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client),
+        patch("agentic_cab.scenarios.runner.JSONLActionLog", SessionCostFailingLog),
+        patch("agentic_cab.scenarios.runner.httpx.AsyncClient", return_value=http_client),
+        pytest.raises(RuntimeError, match=_RUN_ERROR),
+    ):
+        await run_scenario(scenario_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
+
+    http_client.aclose.assert_awaited_once()

@@ -392,7 +392,8 @@ async def run_repl(
         )
     finally:
         # /exit, /quit, EOF, or a crash out of the loop: record the calls made
-        # after the last gated drain, so the session tail is never lost.
+        # after the last gated drain, so the session tail is never lost. It never
+        # raises, so a crash out of the loop still reaches the caller unmasked.
         emit_session_cost(
             meter=meter, log=action_log, clock=clock, session_id=session_id, reason="repl_exit"
         )

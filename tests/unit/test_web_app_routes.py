@@ -1662,6 +1662,38 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
     await asyncio.wait_for(task, timeout=2.0)
 
 
+@pytest.mark.parametrize("route", ["sessions", "chat"])
+def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
+    tmp_path: Path, bus: SessionEventBus, route: str
+) -> None:
+    """Eviction runs inside another user's request; a broken log must not 500 it.
+
+    The stale session is still fully evicted (state and bus entry), and the
+    request that triggered the sweep succeeds.
+    """
+    from tests.unit._cost_helpers import SessionCostFailingLog
+
+    client, clock = _make_clocked_client(tmp_path)
+    stale_sid = _mint(client)
+    _record_tail(_sessions[stale_sid])
+    bus.open(stale_sid)
+    clock.tick(_SESSION_IDLE_TTL)
+    caller_sid = _mint(client)  # stale_sid is exactly at the TTL: not yet evicted
+    clock.tick(timedelta(seconds=1))
+    assert stale_sid in _sessions  # noqa: S101 pytest assertion
+
+    with patch("agentic_cab.web.app.JSONLActionLog", SessionCostFailingLog):
+        if route == "sessions":
+            response = client.post("/sessions")
+        else:
+            response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
+
+    assert response.status_code == 200  # noqa: S101 pytest assertion
+    assert stale_sid not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(stale_sid) == 0  # noqa: S101 pytest assertion
+    assert caller_sid in _sessions  # noqa: S101 pytest assertion
+
+
 def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient, bus: SessionEventBus) -> None:
     unknown = [_ulid(1000 + i) for i in range(50)]
     for sid in unknown:

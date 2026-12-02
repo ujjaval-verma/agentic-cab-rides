@@ -470,6 +470,61 @@ async def test_repl_exit_records_the_session_tail_as_session_cost(
     assert [r["kind"] for r in rows].count("session_cost") == 1  # noqa: S101 pytest assertion
 
 
+_REPL_ERROR = "terminal went away"
+
+
+def _input_after_one_turn(last: str | Exception | None) -> Any:
+    """Input source: one chat turn, then `last` — returned, or raised if an exception."""
+    inputs = iter(["What's active?"])
+
+    def _input_source() -> str | None:
+        nxt = next(inputs, None)
+        if nxt is not None:
+            return nxt
+        if isinstance(last, Exception):
+            raise last
+        return last
+
+    return _input_source
+
+
+async def _run_repl_with_failing_session_cost_log(tmp_path: Path, input_source: Any) -> None:
+    from rich.console import Console
+
+    from tests.unit._cost_helpers import SessionCostFailingLog
+
+    with (
+        patch("agentic_cab.agent.chat.Anthropic", return_value=_stub_client_end_message()),
+        patch("agentic_cab.agent.chat.JSONLActionLog", SessionCostFailingLog),
+    ):
+        await run_repl(
+            data_dir=tmp_path / "data",
+            log_dir=tmp_path / "logs",
+            geocode_fixtures_dir=tmp_path / "geocode",
+            console=Console(force_terminal=False, no_color=True),
+            input_source=input_source,
+            channel=_make_deps(tmp_path)["channel"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_failing_session_cost_emit_does_not_mask_the_repl_error(tmp_path: Path) -> None:
+    """A crash out of the REPL loop reaches the caller, not the exit-time log failure."""
+    with pytest.raises(RuntimeError, match=_REPL_ERROR):
+        await _run_repl_with_failing_session_cost_log(
+            tmp_path, _input_after_one_turn(RuntimeError(_REPL_ERROR))
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_input", ["/exit", None], ids=["slash-exit", "eof"])
+async def test_failing_session_cost_emit_does_not_break_a_clean_repl_exit(
+    tmp_path: Path, exit_input: str | None
+) -> None:
+    """/exit and EOF still return normally when the session_cost emit fails."""
+    await _run_repl_with_failing_session_cost_log(tmp_path, _input_after_one_turn(exit_input))
+
+
 def _end_turn_response(text: str = "Done.") -> MagicMock:
     content_block = MagicMock()
     content_block.type = "text"

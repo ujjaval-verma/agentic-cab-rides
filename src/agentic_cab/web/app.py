@@ -289,7 +289,9 @@ def _evict_session(
 
     The `session_cost` row is emitted first, while the session's meter is still
     reachable — eviction is the web's session end, so calls made after the last
-    gated drain would otherwise be lost with the record.
+    gated drain would otherwise be lost with the record. The emit never raises, so a
+    broken log can neither leave the session half-evicted nor fail the unrelated
+    request whose sweep triggered this.
     """
     emit_session_cost(
         meter=_sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"

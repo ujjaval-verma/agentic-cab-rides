@@ -240,7 +240,8 @@ async def run_scenario(
             )
     finally:
         # Record calls made after the last gated drain (the final reply, read-only
-        # turns). Inside `finally` so a run that raises still logs what it spent.
+        # turns). Inside `finally` so a run that raises still logs what it spent;
+        # it never raises, so the client always closes and the run's error stands.
         emit_session_cost(
             meter=meter, log=log, clock=clock, session_id=session_id, reason="scenario_end"
         )

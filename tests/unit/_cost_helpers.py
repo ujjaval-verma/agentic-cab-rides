@@ -11,8 +11,24 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.core.types import AddressRef
+
+SESSION_COST_EMIT_ERROR = "disk full at session close"
+
+
+class SessionCostFailingLog(JSONLActionLog):
+    """A JSONL action log whose `emit` raises for `session_cost` rows only.
+
+    Every other row is written normally, so the session runs as usual up to the
+    session-close emit. Patch it over a wiring site's `JSONLActionLog` name.
+    """
+
+    def emit(self, row: dict[str, Any]) -> None:
+        if row.get("kind") == "session_cost":
+            raise OSError(SESSION_COST_EMIT_ERROR)
+        super().emit(row)
 
 
 def tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

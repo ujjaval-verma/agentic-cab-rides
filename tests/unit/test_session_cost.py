@@ -11,6 +11,8 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+from structlog.testing import capture_logs
+
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -19,6 +21,7 @@ from agentic_cab.core.constants import MODEL_ID
 from agentic_cab.core.ids import SESSION_ID_PATTERN
 from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import LLMCall
+from tests.unit._cost_helpers import SessionCostFailingLog
 
 _START = datetime(2026, 5, 19, 12, 0, tzinfo=UTC)
 _SESSION_ID = "01KS5HMK9QJZ8PCJ92B9VM7BRA"
@@ -94,3 +97,33 @@ def test_empty_meter_emits_nothing(tmp_path: Path) -> None:
 
     assert row is None  # noqa: S101 pytest assertion
     assert log.read(_SESSION_ID) == []  # noqa: S101 pytest assertion
+
+
+def test_failing_emit_is_logged_via_structlog_and_never_raised(tmp_path: Path) -> None:
+    """Session close is cleanup: a broken log must not mask the caller's own error.
+
+    The drained calls' total still reaches structlog, so the lost row is visible.
+    """
+    meter = InMemoryCostMeter()
+    meter.record(_call(100, 10, 75_000))
+    meter.record(_call(200, 20, 150_000))
+
+    with capture_logs() as logs:
+        row = emit_session_cost(
+            meter=meter,
+            log=SessionCostFailingLog(log_dir=tmp_path),
+            clock=FrozenClock(start=_START),
+            session_id=_SESSION_ID,
+            reason="web_evicted",
+        )
+
+    assert row is None  # noqa: S101 pytest assertion
+    failures = [e for e in logs if e["event"] == "session_cost.emit_failed"]
+    assert len(failures) == 1  # noqa: S101 pytest assertion
+    failure = failures[0]
+    assert failure["log_level"] == "error"  # noqa: S101 pytest assertion
+    assert failure["exc_info"] is True  # noqa: S101 pytest assertion
+    assert failure["session_id"] == _SESSION_ID  # noqa: S101 pytest assertion
+    assert failure["reason"] == "web_evicted"  # noqa: S101 pytest assertion
+    assert failure["cost_microcents"] == 225_000  # noqa: S101 pytest assertion
+    assert failure["llm_calls"] == 2  # noqa: S101 pytest assertion
