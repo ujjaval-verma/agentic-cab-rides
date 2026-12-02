@@ -156,7 +156,7 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 |------|------|----------------|----------------------|
 | `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `cancel`. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
 | `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
-| `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action. PII redacted at the boundary. | `JSONLActionLog` |
+| `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row per session close (outside the per-action contract). PII redacted at the boundary. | `JSONLActionLog` |
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. | `SqliteStateStore` |
 | `Clock` | `core/ports.py` | Now-source plus a monotonic counter (`monotonic_ns`) for call-latency timing. Real time in interactive mode, frozen/deterministic in scenario mode. | `SystemClock`, `FrozenClock` |
 | `GeocoderPort` | `core/ports.py` | Address → `{formatted, lat, lng, confidence}`. Cached. | `InMemoryGeocoder`, `MapboxGeocoderAdapter` |
@@ -174,7 +174,7 @@ an invariant, read the file in the "Enforced in" column.
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
 | 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
-| 6 | Four-row action log per gated action | `tools/confirm.py`, `tools/cancel.py`, `adapters/action_log.py` |
+| 6 | Four-row action log per gated action | `tools/confirm.py`, `tools/cancel.py`, `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action |
 | 7 | Persistence split (SQLite vs JSONL) | `adapters/state_store.py`, `adapters/action_log.py` |
 | 8 | PII redaction at the log boundary | `adapters/action_log.py::redact`; `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` takes each stop (`formatted`, lat, lng) verbatim from the session geocode ledger (`tools/geocode_ledger.py`) by the `geocode_id` that `geocode_address` returned, so the discover requested row holds only ids + `party_size` and logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
 | 9 | Determinism in scenarios | `adapters/clock.py::FrozenClock`, `core/constants.py::MODEL_ID`, seeded RNGs |
@@ -301,26 +301,65 @@ identity.
 
 // outcome
 {"ts":"...","action_id":"...","tool":"confirm_booking","kind":"outcome",
- "status":"confirmed","result":{"booking_id":"..."},"error":null}
+ "status":"confirmed","result":{"booking_id":"..."},"error":null,
+ "llm_calls_since_last_action":[{...}],"cost_microcents_since_last_action":1125000}
 ```
 
 `verified.result == "rejected"` short-circuits — no `executed` row follows
 (invariant 6). PII redaction (raw address text, phone, names) happens at the
 log boundary in `adapters/action_log.py::redact` (invariant 8).
 
+### `session_cost`: the session-level cost row (outside the four-row contract)
+
+One more row kind exists, and it is **not** part of any gated action:
+
+```json
+// session_cost: at most one per session close
+{"ts":"...","session_id":"...","action_id":"<fresh ULID>","kind":"session_cost",
+ "reason":"repl_exit",   // or "scenario_end" / "web_evicted"
+ "llm_calls_since_last_action":[{"provider":"anthropic","model":"...",
+   "input_tokens":700,"output_tokens":70,"cache_read_input_tokens":0,
+   "cache_creation_input_tokens":0,"cost_microcents":525000}],
+ "cost_microcents_since_last_action":525000}
+```
+
+- **When.** `agent/session_cost.py::emit_session_cost` drains the session's
+  `CostMeter` at each of the three places a session ends: REPL exit
+  (`agent/chat.py::run_repl`, in a `finally`, so `/exit`, `/quit`, EOF and a
+  crash all flush), scenario end (`scenarios/runner.py`, in the existing
+  `finally`), and web session eviction (`web/app.py::_evict_stale_sessions`,
+  idle and LRU paths, before the session record is dropped).
+- **Empty meter, no row.** If nothing was recorded since the last gated drain,
+  no row is written.
+- **Unlinked `action_id`.** The row's `action_id` is a fresh ULID that no
+  `requested` / `verified` / `executed` / `outcome` row ever shares, so every
+  per-action reader (`scenarios/invariants.py`, the transcript renderer, replay,
+  the web log pane) groups it alone and ignores it. Invariant 6 is unchanged:
+  gated tools still emit exactly four rows and read-only tools two.
+- **Same field names.** It reuses the outcome rows' cost field names, so summing
+  `cost_microcents_since_last_action` over every row that has the field gives
+  the session's total recorded spend.
+  `tests/unit/test_cost_conservation.py` pins that the sum equals every call
+  recorded and that no call appears on two rows.
+
+### What the cost fields mean
+
 Cost fields on gated `outcome` rows (`llm_calls_since_last_action`,
 `cost_microcents_since_last_action`, P8) do **not** report the cost of the
-action they're attached to. The `CostMeter` is one per session, and the only
-drain point is inside the gated tool's `_emit_outcome`. So the value emitted is
-the cost of every Anthropic call recorded on this session's meter since the
-previous drain — not "this action's cost" and not "this turn's cost". It is
-wrong in two directions: it **over-counts** by including every conversational
-turn since the last gated action (discovery chit-chat, re-quotes, clarifying
-questions), and it **under-counts** by excluding the current turn's wrap-up
-call — the model call made after the tool returns, which is structurally
-unattributable because it happens after `_emit_outcome` has already drained
-the meter. A reader must not treat this number as the booking's cost; treat it
-as a rolling session-cost checkpoint that resets on every gated action.
+action they're attached to. The `CostMeter` is one per session, drained by the
+gated tool's `_emit_outcome` and, at session close, by `session_cost`. So the
+value on an outcome row is the cost of every Anthropic call recorded on this
+session's meter since the previous drain — not "this action's cost" and not
+"this turn's cost". It **over-counts** by including every conversational turn
+since the last gated action (discovery chit-chat, re-quotes, clarifying
+questions). And it **under-counts** by excluding the current turn's wrap-up
+call — the model call made after the tool returns, which happens after
+`_emit_outcome` has already drained the meter. That wrap-up call is no longer
+lost: it is recorded on the next gated action's outcome row or, if none
+follows, on the `session_cost` row at session close. It is still not
+attributed to the action it wraps up. A reader must not treat this number as
+the booking's cost; treat it as a rolling session-cost checkpoint that resets
+on every gated action, with `session_cost` as the final checkpoint.
 
 These fields carry token counts and integer microcents only —
 `LLMCall.latency_ms` is kept in memory on the meter and deliberately never
