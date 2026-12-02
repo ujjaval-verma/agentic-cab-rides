@@ -24,7 +24,7 @@ from structlog.testing import capture_logs
 
 import agentic_cab.web.app as app_module
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.core.ports import ConfirmationRequest
+from agentic_cab.core.ports import ActionLog, ConfirmationRequest
 from agentic_cab.web.app import (
     _MAX_SESSIONS,
     _SESSION_COOKIE_MAX_AGE,
@@ -33,6 +33,7 @@ from agentic_cab.web.app import (
     _event_stream,
     _evict_stale_sessions,
     _sessions,
+    _SessionState,
     create_app,
 )
 from agentic_cab.web.sse import SessionEventBus
@@ -1291,6 +1292,7 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
     """
     from datetime import UTC, datetime
 
+    from agentic_cab.adapters.action_log import JSONLActionLog
     from agentic_cab.adapters.clock import FrozenClock
     from agentic_cab.adapters.state_store import SqliteStateStore
     from agentic_cab.core.ports import ConfirmationRequest
@@ -1313,7 +1315,8 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
 
     # Push well past the idle TTL — the pinned session must survive.
     clock.tick(_SESSION_IDLE_TTL + timedelta(hours=1))
-    _evict_stale_sessions(clock)
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    _evict_stale_sessions(clock, log=log)
     assert "sess-pinned" in _sessions  # noqa: S101 pytest assertion
 
     # It must also survive an LRU sweep even once the cap is exceeded — the
@@ -1321,7 +1324,7 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
     # the first LRU candidate if it weren't filtered out.
     for i in range(_MAX_SESSIONS + 5):
         _create_session(f"sess-filler-{i}", store=store, clock=clock)
-    _evict_stale_sessions(clock)
+    _evict_stale_sessions(clock, log=log)
     assert "sess-pinned" in _sessions  # noqa: S101 pytest assertion
     assert len(_sessions) <= _MAX_SESSIONS + 1  # +1 for the pinned session itself  # noqa: S101 pytest assertion
 
@@ -1529,6 +1532,7 @@ def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEven
 
 
 def test_lru_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+    from agentic_cab.adapters.action_log import JSONLActionLog
     from agentic_cab.adapters.state_store import SqliteStateStore
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
@@ -1541,12 +1545,153 @@ def test_lru_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEvent
     bus.open(sids[0])  # least recently used: evicted
     bus.open(sids[1])  # survives
 
-    _evict_stale_sessions(clock)
+    _evict_stale_sessions(clock, log=JSONLActionLog(log_dir=tmp_path / "logs"))
 
     assert sids[0] not in _sessions  # noqa: S101 pytest assertion
     assert bus.subscriber_count(sids[0]) == 0  # noqa: S101 pytest assertion
     assert bus.subscriber_count(sids[1]) == 1  # noqa: S101 pytest assertion
     assert bus.session_count() == 1  # noqa: S101 pytest assertion
+
+
+# ---------- Eviction records the session tail as session_cost ----------
+
+# cost = input * 500 + output * 2_500 microcents (claude-opus-4-7, core/constants.py).
+_TAIL_CALLS = ((100, 10, 75_000), (200, 20, 150_000))
+_TAIL_TOTAL_MICROCENTS = 225_000
+
+
+def _record_tail(state: _SessionState) -> None:
+    from agentic_cab.core.constants import MODEL_ID
+    from agentic_cab.core.types import LLMCall
+
+    for input_tokens, output_tokens, cost in _TAIL_CALLS:
+        state.meter.record(
+            LLMCall(
+                provider="anthropic",
+                model=MODEL_ID,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_microcents=cost,
+                latency_ms=0,
+            )
+        )
+
+
+def _assert_one_evicted_session_cost_row(log: ActionLog, sid: str) -> None:
+    rows = log.read(sid)
+    assert [r["kind"] for r in rows] == ["session_cost"]  # noqa: S101 pytest assertion
+    assert rows[0]["reason"] == "web_evicted"  # noqa: S101 pytest assertion
+    assert rows[0]["cost_microcents_since_last_action"] == _TAIL_TOTAL_MICROCENTS  # noqa: S101 pytest assertion
+    calls = rows[0]["llm_calls_since_last_action"]
+    assert [(c["input_tokens"], c["output_tokens"]) for c in calls] == [(100, 10), (200, 20)]  # noqa: S101 pytest assertion
+
+
+def test_idle_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> None:
+    from agentic_cab.adapters.action_log import JSONLActionLog
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
+    store.apply_schema()
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sid = _ulid(1)
+    _record_tail(_create_session(sid, store=store, clock=clock))
+
+    clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
+    _evict_stale_sessions(clock, log=log)
+
+    assert sid not in _sessions  # noqa: S101 pytest assertion
+    _assert_one_evicted_session_cost_row(log, sid)
+
+
+def test_lru_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> None:
+    from agentic_cab.adapters.action_log import JSONLActionLog
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
+    store.apply_schema()
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
+    for sid in sids:
+        _create_session(sid, store=store, clock=clock)
+        clock.tick(timedelta(seconds=1))
+    _record_tail(_sessions[sids[0]])  # least recently used: evicted
+
+    _evict_stale_sessions(clock, log=log)
+
+    assert sids[0] not in _sessions  # noqa: S101 pytest assertion
+    _assert_one_evicted_session_cost_row(log, sids[0])
+    # Surviving sessions are not drained, and an empty meter writes no row.
+    assert log.read(sids[1]) == []  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: Path) -> None:
+    from agentic_cab.adapters.action_log import JSONLActionLog
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
+    store.apply_schema()
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sid = _ulid(1)
+    state = _create_session(sid, store=store, clock=clock)
+    _record_tail(state)
+    req = ConfirmationRequest(
+        subject_id="draft-pinned",
+        subject_kind="draft",
+        summary="Book UberX $12.00 from A to B",
+        fingerprint="c" * 64,
+        details={},
+        expires_at=clock.now() + timedelta(hours=2),
+    )
+    task = asyncio.ensure_future(state.channel.request(req))
+    await asyncio.sleep(0)
+
+    clock.tick(_SESSION_IDLE_TTL + timedelta(hours=1))
+    for i in range(_MAX_SESSIONS + 5):
+        _create_session(_ulid(100 + i), store=store, clock=clock)
+    _evict_stale_sessions(clock, log=log)
+
+    assert sid in _sessions  # noqa: S101 pytest assertion
+    assert [r for r in log.read(sid) if r["kind"] == "session_cost"] == []  # noqa: S101 pytest assertion
+    assert len(state.meter.drain()) == len(_TAIL_CALLS), "a pinned session keeps its meter"  # noqa: S101 pytest assertion
+
+    state.channel.resolve("draft-pinned", approved=False)
+    await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.parametrize("route", ["sessions", "chat"])
+def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
+    tmp_path: Path, bus: SessionEventBus, route: str
+) -> None:
+    """Eviction runs inside another user's request; a broken log must not 500 it.
+
+    The stale session is still fully evicted (state and bus entry), and the
+    request that triggered the sweep succeeds.
+    """
+    from tests.unit._cost_helpers import SessionCostFailingLog
+
+    client, clock = _make_clocked_client(tmp_path)
+    stale_sid = _mint(client)
+    _record_tail(_sessions[stale_sid])
+    bus.open(stale_sid)
+    clock.tick(_SESSION_IDLE_TTL)
+    caller_sid = _mint(client)  # stale_sid is exactly at the TTL: not yet evicted
+    clock.tick(timedelta(seconds=1))
+    assert stale_sid in _sessions  # noqa: S101 pytest assertion
+
+    with patch("agentic_cab.web.app.JSONLActionLog", SessionCostFailingLog):
+        if route == "sessions":
+            response = client.post("/sessions")
+        else:
+            response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
+
+    assert response.status_code == 200  # noqa: S101 pytest assertion
+    assert stale_sid not in _sessions  # noqa: S101 pytest assertion
+    assert bus.subscriber_count(stale_sid) == 0  # noqa: S101 pytest assertion
+    assert caller_sid in _sessions  # noqa: S101 pytest assertion
 
 
 def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient, bus: SessionEventBus) -> None:

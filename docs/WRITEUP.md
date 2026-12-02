@@ -120,6 +120,82 @@ agent prose is not redacted today; only structured fields are.
    laptop. See [`docs/FOLLOWUPS.md`](FOLLOWUPS.md).
 5. **Payment authorization flow** — pre-confirm scope grant.
 
+## 4. The cost ledger
+
+**What it is.** Every Anthropic call the agent loop makes is priced and
+recorded on a per-session `CostMeter` (`agent/loop.py` records it before
+branching on `stop_reason`, so a turn's final call is captured too). The
+meter is only a buffer. The action log is the durable record: the meter is
+drained into log rows, and the log is the ledger.
+
+**Units and prices.** Cost is integer microcents (1 cent = 1,000,000
+microcents), never a float, following the integer-money rule of invariant 10.
+Prices come from a dated snapshot in `core/constants.py`
+(`MODEL_PRICES_MICROCENTS_PER_MTOK`, checked 2026-07-29), not a runtime
+fetch. For the pinned `claude-opus-4-7` that is $5 / $25 per million
+input / output tokens, with cache reads at 0.1x input and cache writes at
+1.25x. `price_call` raises on a model id missing from the table, because
+pricing an unknown model at zero would produce a ledger that looks complete
+but reports no spend.
+
+**Drain points.** Two kinds of row carry `llm_calls_since_last_action` and
+`cost_microcents_since_last_action`:
+
+- **Gated `outcome` rows.** `confirm_booking` and `cancel_booking` drain the
+  meter when they emit their outcome, on every path, including the one where
+  the provider raises.
+- **`session_cost`.** When a session ends (REPL exit, scenario end, web
+  session eviction), whatever is still on the meter is written as one
+  `session_cost` row with its own `action_id`, outside the four-row gated
+  contract. If the meter is empty, no row is written.
+
+Every recorded call therefore lands on exactly one row, and summing the cost
+field over the log gives the session's recorded spend.
+`tests/unit/test_cost_conservation.py` checks that over a multi-turn session
+mixing gated and read-only tools.
+
+**Tail loss, and what recovered it.** Before `session_cost`, every call
+after the last gated drain was lost: the final reply, plus any read-only
+turns after it. In the stubbed fixture
+(`tests/unit/test_cost_ledger_end_to_end.py`, book-then-cancel in seven
+calls) that was **525,000 of 2,100,000 microcents (25%)**, the final text
+reply alone. It is now recorded on the `session_cost` row. A figure from
+real scenario runs is not here: measuring it needs `make transcripts`, which
+makes paid API calls, so it is deferred to
+[`docs/FOLLOWUPS.md`](FOLLOWUPS.md).
+
+**Attribution limits.** The ledger conserves session totals. It does not
+attribute cost to actions, and a reader must not read it that way:
+
+- **Session-scoped, both over and under.** An outcome row's cost is
+  everything recorded since the previous drain, not that action's cost. It
+  over-counts by including every conversational turn since the last gated
+  action. It under-counts by leaving out the action's own wrap-up call (the
+  model call after the tool returns), which lands on the next gated row or
+  on `session_cost` instead.
+- **First taker wins.** If one model response holds two gated tool calls,
+  the first to emit its outcome drains everything and the second reports
+  zero.
+- **Billed but unrecorded.** If `client.messages.create` raises after the
+  SDK's internal retries were already billed, nothing reaches the meter. The
+  ledger under-reports spend by those calls.
+- **Web interleaving.** The web surface does not serialize turns per
+  session, so two turns on one session share a meter and can drain each
+  other's calls. A turn still running on a session that LRU eviction has
+  dropped records onto a meter nobody drains again.
+- **Shutdown loss.** Stopping the web server discards every live session's
+  undrained meter. `session_cost` covers eviction, not process exit.
+
+All of these are tracked in [`docs/FOLLOWUPS.md`](FOLLOWUPS.md).
+
+**Reproducibility caveat (invariant 9).** Token counts, and so costs, vary
+from run to run. The pinned model is an extended-thinking model that rejects
+`temperature`, so the length of its reasoning changes between runs.
+`FrozenClock` and the seeded RNG make the action-log *structure*
+reproducible, but not the numbers on it. The unit tests assert exact totals
+only because they stub the SDK with fixed token counts. A real run's ledger
+is an audit of what that run spent, not a reproducible figure.
+
 ---
 
 *See [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) for layer + port structure,

@@ -236,7 +236,7 @@ P5 (web UI) branches from P1 — the agent loop, tool surface, and one working s
 - Drain at `_emit_outcome` in `tools/confirm.py` / `tools/cancel.py`
 - Tail-loss measurement + writeup section
 
-**Invariant notes:** invariant 6 is unchanged — this adds fields to an existing row kind, it does not add a fifth kind. Invariant 7 is unchanged — cost stays in JSONL. `LLMCall.latency_ms` is held in memory for the meter but never emitted, so log rows stay reproducible; see `docs/ARCHITECTURE.md`.
+**Invariant notes:** invariant 6 is unchanged — this adds fields to an existing row kind, and the per-action contract stays at four rows per gated action. The tail after the last gated drain is recorded on a `session_cost` row at session close (REPL exit, scenario end, web eviction): a session-level row with its own `action_id`, outside the per-action contract, documented in `docs/ARCHITECTURE.md`. Invariant 7 is unchanged — cost stays in JSONL. `LLMCall.latency_ms` is held in memory for the meter but never emitted, so log rows stay reproducible; see `docs/ARCHITECTURE.md`.
 
 ---
 

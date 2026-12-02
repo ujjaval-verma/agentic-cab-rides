@@ -31,6 +31,7 @@ from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.loop import ToolHandler, run_turn
+from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import (
@@ -353,8 +354,9 @@ async def run_repl(
 
     turn_id_ref: list[str] = [new_turn_id()]
 
-    # One CostMeter per session, shared between the agent loop (which fills it)
-    # and the gated tools (which will drain it in a later slice — P8).
+    # One CostMeter per session, shared between the agent loop (which fills it),
+    # the gated tools (which drain it onto their outcome rows) and the exit-time
+    # `session_cost` row (which drains whatever is left).
     meter = InMemoryCostMeter()
 
     handlers = build_handlers(
@@ -376,17 +378,25 @@ async def run_repl(
 
     _log.info("repl.start", session_id=session_id)
 
-    await _repl_loop(
-        client=client,
-        handlers=handlers,
-        console=_console,
-        input_source=_input_source,
-        session_id=session_id,
-        turn_id_ref=turn_id_ref,
-        chat_log_path=chat_log_path,
-        meter=meter,
-        clock=clock,
-    )
+    try:
+        await _repl_loop(
+            client=client,
+            handlers=handlers,
+            console=_console,
+            input_source=_input_source,
+            session_id=session_id,
+            turn_id_ref=turn_id_ref,
+            chat_log_path=chat_log_path,
+            meter=meter,
+            clock=clock,
+        )
+    finally:
+        # /exit, /quit, EOF, or a crash out of the loop: record the calls made
+        # after the last gated drain, so the session tail is never lost. It never
+        # raises, so a crash out of the loop still reaches the caller unmasked.
+        emit_session_cost(
+            meter=meter, log=action_log, clock=clock, session_id=session_id, reason="repl_exit"
+        )
 
     _log.info("repl.end", session_id=session_id)
 

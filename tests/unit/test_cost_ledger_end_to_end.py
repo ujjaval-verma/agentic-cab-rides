@@ -9,7 +9,9 @@ hands the gated tools a *second* meter — the ledger then looks populated and r
 
 This test runs the whole path with a stubbed Anthropic client of known token usage:
 run_turn → meter.record → gated tool → meter.drain → emitted outcome row, and asserts a
-hardcoded microcent total (not a re-derivation from the row under test).
+hardcoded microcent total (not a re-derivation from the row under test). The call made
+after the last gated drain (the final text reply) is asserted on the `session_cost` row
+the scenario runner emits at scenario end.
 
 No real API call is ever made: `Anthropic` is patched with a scripted stub that reads
 the loop's own tool_result history to supply the ids it could not know in advance.
@@ -20,7 +22,6 @@ money).
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,9 +31,8 @@ import pytest
 import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
-from agentic_cab.adapters.geocoding.cache import GeocodeCache
-from agentic_cab.core.types import AddressRef
 from agentic_cab.scenarios.runner import run_scenario
+from tests.unit._cost_helpers import discover_input, last_tool_result, seed_geocode_fixtures
 
 _SCENARIO: dict[str, Any] = {
     "name": "unit_cost_ledger_e2e",
@@ -60,7 +60,7 @@ _SCENARIO: dict[str, Any] = {
 #   3     prepare_booking       400      40    300_000
 #   4     confirm_booking       500      50    375_000
 #   5     cancel_booking        600      60    450_000
-#   6     (final text)          700      70    525_000
+#   6     (final text)          700      70    525_000   (session_cost at scenario end)
 _USAGE_BY_STEP: list[tuple[int, int]] = [
     (100, 10),
     (200, 20),
@@ -75,6 +75,8 @@ _USAGE_BY_STEP: list[tuple[int, int]] = [
 _EXPECTED_CONFIRM_MICROCENTS = 1_125_000
 # cancel_booking drains step 5 only — the first drain emptied the buffer.
 _EXPECTED_CANCEL_MICROCENTS = 450_000
+# The final text reply (step 6) follows the last gated drain; scenario end records it.
+_EXPECTED_SESSION_COST_MICROCENTS = 525_000
 
 
 def _usage(step: int) -> MagicMock:
@@ -114,46 +116,14 @@ def _end_turn_response(step: int) -> MagicMock:
     return response
 
 
-def _tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every tool_result payload the agent loop appended to history, oldest first.
-
-    The scripted agent cannot hardcode `geocode_id` / `option_id` / `draft_id` /
-    `booking_id` — they are minted at runtime — so it reads them back out of the
-    conversation, exactly as a real model would.
-    """
-    results: list[dict[str, Any]] = []
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results.append(json.loads(block["content"]))
-    return results
-
-
-def _last_tool_result(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return the most recent tool_result payload the agent loop appended to history."""
-    results = _tool_results(messages)
-    if not results:
-        msg = "scripted agent expected a tool_result in history and found none"
-        raise AssertionError(msg)
-    return results[-1]
-
-
-def _discover_input(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    pickup, dropoff = (r["geocode_id"] for r in _tool_results(messages))
-    return {"pickup_geocode_id": pickup, "dropoff_geocode_id": dropoff}
-
-
 # One (tool, input-builder) per tool-calling step; the step after the last is end_turn.
 _STEPS: list[tuple[str, Callable[[list[dict[str, Any]]], dict[str, Any]]]] = [
     ("geocode_address", lambda _m: {"query": "A"}),
     ("geocode_address", lambda _m: {"query": "B"}),
-    ("discover_options", _discover_input),
-    ("prepare_booking", lambda m: {"option_id": _last_tool_result(m)["options"][0]["option_id"]}),
-    ("confirm_booking", lambda m: {"draft_id": _last_tool_result(m)["draft_id"]}),
-    ("cancel_booking", lambda m: {"booking_id": _last_tool_result(m)["booking_id"]}),
+    ("discover_options", discover_input),
+    ("prepare_booking", lambda m: {"option_id": last_tool_result(m)["options"][0]["option_id"]}),
+    ("confirm_booking", lambda m: {"draft_id": last_tool_result(m)["draft_id"]}),
+    ("cancel_booking", lambda m: {"booking_id": last_tool_result(m)["booking_id"]}),
 ]
 
 
@@ -173,27 +143,6 @@ def _scripted_client() -> MagicMock:
     client = MagicMock()
     client.messages.create.side_effect = _create
     return client
-
-
-def _seed_geocode_fixtures(fixtures_dir: Path) -> Path:
-    """Seed the "A"/"B" stops the scripted agent geocodes, keeping the run offline."""
-    cache = GeocodeCache(cache_dir=fixtures_dir)
-    for query, formatted, lat, lng in (
-        ("A", "Stop A, Testville", 37.7749, -122.4194),
-        ("B", "Stop B, Testville", 37.7849, -122.4094),
-    ):
-        cache.put(
-            query,
-            AddressRef(
-                raw=query,
-                formatted=formatted,
-                lat=lat,
-                lng=lng,
-                confidence=0.95,
-                provider_metadata={"alternates": []},
-            ),
-        )
-    return fixtures_dir
 
 
 def _outcome_row(rows: list[dict[str, Any]], tool: str) -> dict[str, Any]:
@@ -218,7 +167,7 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
             scenario_path,
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=_seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
+            geocode_fixtures_dir=seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
         )
 
     rows = JSONLActionLog(log_dir=tmp_path / "logs").read(session_id)
@@ -240,3 +189,14 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
     assert cancel_calls[0]["input_tokens"] == 600  # noqa: S101 pytest assertion
     assert cancel_calls[0]["output_tokens"] == 60  # noqa: S101 pytest assertion
     assert "latency_ms" not in cancel_calls[0]  # noqa: S101 pytest assertion
+
+    session_rows = [r for r in rows if r["kind"] == "session_cost"]
+    assert len(session_rows) == 1, "the final reply must reach a session_cost row"  # noqa: S101 pytest assertion
+    session_row = session_rows[0]
+    assert session_row["reason"] == "scenario_end"  # noqa: S101 pytest assertion
+    assert session_row["cost_microcents_since_last_action"] == _EXPECTED_SESSION_COST_MICROCENTS  # noqa: S101 pytest assertion
+    tail_calls = session_row["llm_calls_since_last_action"]
+    assert [(c["input_tokens"], c["output_tokens"]) for c in tail_calls] == [(700, 70)]  # noqa: S101 pytest assertion
+    assert session_row["action_id"] not in {  # noqa: S101 pytest assertion
+        r["action_id"] for r in rows if r["kind"] != "session_cost"
+    }

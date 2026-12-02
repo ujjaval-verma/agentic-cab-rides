@@ -44,7 +44,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
@@ -66,6 +66,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.chat import _TOOL_DEFS as _AGENT_TOOL_DEFS
 from agentic_cab.agent.chat import build_handlers
 from agentic_cab.agent.loop import run_turn
+from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.core.ids import (
     SessionId,
     new_correlation_id,
@@ -73,7 +74,7 @@ from agentic_cab.core.ids import (
     new_session_id,
     new_turn_id,
 )
-from agentic_cab.core.ports import Clock
+from agentic_cab.core.ports import ActionLog, Clock
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.web.channel import WebConfirmationChannel
@@ -281,13 +282,36 @@ def _authorize(
     return state
 
 
-def _evict_stale_sessions(clock: Clock) -> None:
+def _evict_session(
+    sid: str, *, clock: Clock, log: ActionLog, reason: Literal["idle", "lru"]
+) -> None:
+    """Drop one session: record its meter tail, then remove its state and bus entry.
+
+    The `session_cost` row is emitted first, while the session's meter is still
+    reachable — eviction is the web's session end, so calls made after the last
+    gated drain would otherwise be lost with the record. The emit never raises, so a
+    broken log can neither leave the session half-evicted nor fail the unrelated
+    request whose sweep triggered this.
+    """
+    emit_session_cost(
+        meter=_sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"
+    )
+    del _sessions[sid]
+    _bus.close_session(sid)
+    _log.info("web.session.evicted", session_id=sid, reason=reason)
+
+
+def _evict_stale_sessions(clock: Clock, *, log: ActionLog) -> None:
     """Bound `_sessions` memory: idle TTL, then a hard LRU cap.
 
     A session whose `WebConfirmationChannel` still holds an unresolved pending
     confirmation is pinned — never evicted by either rule — so a human waiting
     at the gate is never stranded. Pending confirmations carry their own
     `expires_at`, so a pinned session cannot pin memory indefinitely.
+
+    Each evicted session's remaining meter contents go to `log` as one
+    `session_cost` row (none if the meter is empty). `log` is required, not
+    defaulted, so no caller can silently skip the drain.
     """
     now = clock.now()
 
@@ -297,9 +321,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
         if now - state.last_used_at > _SESSION_IDLE_TTL and not state.channel.has_pending()
     ]
     for sid in idle_ids:
-        del _sessions[sid]
-        _bus.close_session(sid)
-        _log.info("web.session.evicted", session_id=sid, reason="idle")
+        _evict_session(sid, clock=clock, log=log, reason="idle")
 
     overflow = len(_sessions) - _MAX_SESSIONS
     if overflow > 0:
@@ -308,9 +330,7 @@ def _evict_stale_sessions(clock: Clock) -> None:
             key=lambda item: item[1].last_used_at,
         )
         for sid, _state in evictable[:overflow]:
-            del _sessions[sid]
-            _bus.close_session(sid)
-            _log.info("web.session.evicted", session_id=sid, reason="lru")
+            _evict_session(sid, clock=clock, log=log, reason="lru")
 
         remaining_overflow = len(_sessions) - _MAX_SESSIONS
         if remaining_overflow > 0:
@@ -481,7 +501,7 @@ def create_app(
         carries `session_id` alone. Cookies of sessions already evicted are
         expired in the same response.
         """
-        _evict_stale_sessions(_clock)
+        _evict_stale_sessions(_clock, log=JSONLActionLog(log_dir=_log_dir))
         store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
         store.apply_schema()
         session_id = new_session_id()
@@ -510,7 +530,7 @@ def create_app(
 
         # Bound session memory before this session's own state is touched; an
         # evicted session is then rejected by _authorize rather than revived.
-        _evict_stale_sessions(clock)
+        _evict_stale_sessions(clock, log=JSONLActionLog(log_dir=_log_dir))
         state = _auth(request, session_id)
         _log.info("web.chat", session_id=session_id)
 

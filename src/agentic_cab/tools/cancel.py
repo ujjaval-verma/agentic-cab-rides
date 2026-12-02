@@ -40,6 +40,7 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
+from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import Money, Option, RideOptionDetails
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
@@ -145,12 +146,6 @@ async def cancel_booking(
         result: dict[str, Any] | None = None,
         error: str | None = None,
     ) -> dict[str, Any]:
-        drained_calls = meter.drain()
-        llm_calls_since_last_action = [
-            {k: v for k, v in call.model_dump().items() if k != "latency_ms"}
-            for call in drained_calls
-        ]
-        cost_microcents_since_last_action = sum(call.cost_microcents for call in drained_calls)
         log.emit(
             {
                 "ts": clock.now().isoformat(),
@@ -161,8 +156,7 @@ async def cancel_booking(
                 "status": status,
                 "result": result,
                 "error": error,
-                "llm_calls_since_last_action": llm_calls_since_last_action,
-                "cost_microcents_since_last_action": cost_microcents_since_last_action,
+                **cost_fields(meter.drain()),
             }
         )
         out: dict[str, Any] = {"status": status, "action_id": action_id}
