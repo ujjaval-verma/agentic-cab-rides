@@ -25,11 +25,11 @@ import yaml
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.scenarios import invariants
 from agentic_cab.scenarios.runner import run_scenario
-from tests.unit.test_cost_ledger_end_to_end import (
-    _discover_input,
-    _last_tool_result,
-    _seed_geocode_fixtures,
-    _tool_results,
+from tests.unit._cost_helpers import (
+    discover_input,
+    last_tool_result,
+    seed_geocode_fixtures,
+    tool_results,
 )
 
 _SCENARIO: dict[str, Any] = {
@@ -76,7 +76,7 @@ _EXPECTED_SESSION_COST_MICROCENTS = 2_475_000
 
 def _booking_id(messages: list[dict[str, Any]]) -> str:
     """The booking_id confirm_booking returned, read back out of history."""
-    return next(r["booking_id"] for r in _tool_results(messages) if "booking_id" in r)
+    return next(r["booking_id"] for r in tool_results(messages) if "booking_id" in r)
 
 
 # Per step: a (tool, input-builder) pair, or None for a final text reply.
@@ -84,9 +84,9 @@ _Step = tuple[str, Callable[[list[dict[str, Any]]], dict[str, Any]]] | None
 _STEPS: list[_Step] = [
     ("geocode_address", lambda _m: {"query": "A"}),
     ("geocode_address", lambda _m: {"query": "B"}),
-    ("discover_options", _discover_input),
-    ("prepare_booking", lambda m: {"option_id": _last_tool_result(m)["options"][0]["option_id"]}),
-    ("confirm_booking", lambda m: {"draft_id": _last_tool_result(m)["draft_id"]}),
+    ("discover_options", discover_input),
+    ("prepare_booking", lambda m: {"option_id": last_tool_result(m)["options"][0]["option_id"]}),
+    ("confirm_booking", lambda m: {"draft_id": last_tool_result(m)["draft_id"]}),
     None,
     ("track_booking", lambda m: {"booking_id": _booking_id(m)}),
     ("list_active_bookings", lambda _m: {}),
@@ -149,7 +149,7 @@ async def _run(tmp_path: Path) -> list[dict[str, Any]]:
             scenario_path,
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=_seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
+            geocode_fixtures_dir=seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
         )
     return JSONLActionLog(log_dir=tmp_path / "logs").read(session_id)
 

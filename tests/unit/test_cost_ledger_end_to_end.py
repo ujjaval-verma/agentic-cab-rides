@@ -22,7 +22,6 @@ money).
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,9 +31,8 @@ import pytest
 import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
-from agentic_cab.adapters.geocoding.cache import GeocodeCache
-from agentic_cab.core.types import AddressRef
 from agentic_cab.scenarios.runner import run_scenario
+from tests.unit._cost_helpers import discover_input, last_tool_result, seed_geocode_fixtures
 
 _SCENARIO: dict[str, Any] = {
     "name": "unit_cost_ledger_e2e",
@@ -118,46 +116,14 @@ def _end_turn_response(step: int) -> MagicMock:
     return response
 
 
-def _tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Every tool_result payload the agent loop appended to history, oldest first.
-
-    The scripted agent cannot hardcode `geocode_id` / `option_id` / `draft_id` /
-    `booking_id` — they are minted at runtime — so it reads them back out of the
-    conversation, exactly as a real model would.
-    """
-    results: list[dict[str, Any]] = []
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                results.append(json.loads(block["content"]))
-    return results
-
-
-def _last_tool_result(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return the most recent tool_result payload the agent loop appended to history."""
-    results = _tool_results(messages)
-    if not results:
-        msg = "scripted agent expected a tool_result in history and found none"
-        raise AssertionError(msg)
-    return results[-1]
-
-
-def _discover_input(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    pickup, dropoff = (r["geocode_id"] for r in _tool_results(messages))
-    return {"pickup_geocode_id": pickup, "dropoff_geocode_id": dropoff}
-
-
 # One (tool, input-builder) per tool-calling step; the step after the last is end_turn.
 _STEPS: list[tuple[str, Callable[[list[dict[str, Any]]], dict[str, Any]]]] = [
     ("geocode_address", lambda _m: {"query": "A"}),
     ("geocode_address", lambda _m: {"query": "B"}),
-    ("discover_options", _discover_input),
-    ("prepare_booking", lambda m: {"option_id": _last_tool_result(m)["options"][0]["option_id"]}),
-    ("confirm_booking", lambda m: {"draft_id": _last_tool_result(m)["draft_id"]}),
-    ("cancel_booking", lambda m: {"booking_id": _last_tool_result(m)["booking_id"]}),
+    ("discover_options", discover_input),
+    ("prepare_booking", lambda m: {"option_id": last_tool_result(m)["options"][0]["option_id"]}),
+    ("confirm_booking", lambda m: {"draft_id": last_tool_result(m)["draft_id"]}),
+    ("cancel_booking", lambda m: {"booking_id": last_tool_result(m)["booking_id"]}),
 ]
 
 
@@ -177,27 +143,6 @@ def _scripted_client() -> MagicMock:
     client = MagicMock()
     client.messages.create.side_effect = _create
     return client
-
-
-def _seed_geocode_fixtures(fixtures_dir: Path) -> Path:
-    """Seed the "A"/"B" stops the scripted agent geocodes, keeping the run offline."""
-    cache = GeocodeCache(cache_dir=fixtures_dir)
-    for query, formatted, lat, lng in (
-        ("A", "Stop A, Testville", 37.7749, -122.4194),
-        ("B", "Stop B, Testville", 37.7849, -122.4094),
-    ):
-        cache.put(
-            query,
-            AddressRef(
-                raw=query,
-                formatted=formatted,
-                lat=lat,
-                lng=lng,
-                confidence=0.95,
-                provider_metadata={"alternates": []},
-            ),
-        )
-    return fixtures_dir
 
 
 def _outcome_row(rows: list[dict[str, Any]], tool: str) -> dict[str, Any]:
@@ -222,7 +167,7 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
             scenario_path,
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=_seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
+            geocode_fixtures_dir=seed_geocode_fixtures(tmp_path / "geocode-fixtures"),
         )
 
     rows = JSONLActionLog(log_dir=tmp_path / "logs").read(session_id)
