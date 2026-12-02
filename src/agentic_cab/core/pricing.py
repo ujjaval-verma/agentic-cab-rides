@@ -5,7 +5,10 @@ The price table lives in core.constants (a dated snapshot, not a runtime fetch).
 
 from __future__ import annotations
 
+from typing import Any
+
 from agentic_cab.core.constants import MODEL_PRICES_MICROCENTS_PER_MTOK
+from agentic_cab.core.types import LLMCall
 
 _TOKENS_PER_MTOK = 1_000_000
 
@@ -43,4 +46,20 @@ def price_call(
     )
 
 
-__all__ = ["price_call"]
+def cost_fields(calls: list[LLMCall]) -> dict[str, Any]:
+    """The cost fields a drained-meter log row carries: the calls and their total.
+
+    Shared by the gated `outcome` rows and the session-close `session_cost` row, so
+    summing `cost_microcents_since_last_action` over every row that has it gives the
+    session total. `latency_ms` is dropped: wall-clock latency is not reproducible
+    across runs, so it stays out of the log (CLAUDE.md invariant 9).
+    """
+    return {
+        "llm_calls_since_last_action": [
+            {k: v for k, v in call.model_dump().items() if k != "latency_ms"} for call in calls
+        ],
+        "cost_microcents_since_last_action": sum(call.cost_microcents for call in calls),
+    }
+
+
+__all__ = ["cost_fields", "price_call"]
