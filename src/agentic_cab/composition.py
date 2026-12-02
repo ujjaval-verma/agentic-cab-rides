@@ -27,8 +27,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import structlog
+from anthropic import Anthropic
+from rich.console import Console
 
 from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import FrozenClock, SystemClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
@@ -39,7 +43,10 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
+from agentic_cab.agent.chat import InputSource, repl_loop
+from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
+from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import (
     ActionLog,
     BookingProvider,
@@ -52,6 +59,8 @@ from agentic_cab.core.ports import (
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import ToolHandler, build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
+
+_log = structlog.get_logger(__name__)
 
 # Per-scenario writable geocode layers live under `<data_dir>/scenario-geocode/<name>`.
 SCENARIO_GEOCODE_SUBDIR = "scenario-geocode"
@@ -173,6 +182,56 @@ def build_repl_runtime(
         channel=channel or CLIConfirmationChannel(clock=clock, principal_id=new_principal_id()),
         geocoder=geocoder,
     )
+
+
+async def run_repl(
+    *,
+    data_dir: Path | None = None,
+    log_dir: Path | None = None,
+    geocode_fixtures_dir: Path | None = None,
+    console: Console | None = None,
+    input_source: InputSource | None = None,
+    channel: ConfirmationChannel | None = None,
+    settings: RuntimeSettings | None = None,
+) -> None:
+    """Entry point for the interactive REPL.
+
+    All parameters are dependency-injectable for testing. When omitted, production
+    defaults are used (SystemClock, /dev/tty, `RuntimeSettings.from_env(os.environ)`
+    read at call time). Explicit path kwargs win over `settings`.
+    """
+    _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
+        data_dir=data_dir, log_dir=log_dir, geocode_fixtures_dir=geocode_fixtures_dir
+    )
+    rt = build_repl_runtime(_settings, channel=channel)
+    client = Anthropic()
+    chat_log_path = session_chat_path(_settings.chat_dir, rt.session_id)
+
+    _log.info("repl.start", session_id=rt.session_id)
+
+    try:
+        await repl_loop(
+            client=client,
+            handlers=rt.handlers,
+            tools=rt.tools,
+            console=console or Console(),
+            input_source=input_source,
+            session_id=rt.session_id,
+            turn_id_ref=rt.turn_id_ref,
+            chat_log_path=chat_log_path,
+            persist_history=write_chat_history,
+            meter=rt.meter,
+            clock=rt.clock,
+        )
+    finally:
+        # /exit, /quit, EOF, or a crash out of the loop: record the calls made
+        # after the last gated drain, so the session tail is never lost. It never
+        # raises, so a crash out of the loop still reaches the caller unmasked.
+        emit_session_cost(
+            meter=rt.meter, log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="repl_exit"
+        )
+
+    _log.info("repl.end", session_id=rt.session_id)
 
 
 def build_scenario_runtime(

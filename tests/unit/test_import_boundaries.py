@@ -1,0 +1,68 @@
+"""Invariant 1, enforced on the source: layer imports point down only.
+
+Every module under `agent/` and `tools/` is parsed with `ast`, so function-local
+and `TYPE_CHECKING` imports count the same as top-level ones. The agent sees
+tools, ports and core, never an adapter; tools never see the agent or anything
+above it. The composition root (`agentic_cab.composition`) is the only place the
+shell layers meet the adapters.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+_SRC = Path(__file__).resolve().parents[2] / "src" / "agentic_cab"
+
+_SHELL = ("agentic_cab.composition", "agentic_cab.web", "agentic_cab.scenarios")
+_FORBIDDEN: dict[str, tuple[str, ...]] = {
+    "agent": ("agentic_cab.adapters", *_SHELL),
+    "tools": ("agentic_cab.adapters", "agentic_cab.agent", *_SHELL),
+}
+
+
+def _modules(subdir: str) -> list[Path]:
+    return sorted((_SRC / subdir).rglob("*.py"))
+
+
+def _imported_modules(path: Path) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            found.append((node.lineno, node.module))
+    return found
+
+
+def _is_under(module: str, prefix: str) -> bool:
+    return module == prefix or module.startswith(prefix + ".")
+
+
+@pytest.mark.parametrize("layer", sorted(_FORBIDDEN))
+def test_layer_imports_point_down(layer: str) -> None:
+    violations = [
+        f"{path.relative_to(_SRC)}:{lineno} imports {module}"
+        for path in _modules(layer)
+        for lineno, module in _imported_modules(path)
+        if any(_is_under(module, prefix) for prefix in _FORBIDDEN[layer])
+    ]
+    assert violations == []  # noqa: S101 pytest assertion
+
+
+def test_no_private_names_imported_from_agent() -> None:
+    """Outside `agent/`, nothing reaches into the agent's `_`-prefixed internals."""
+    violations = [
+        f"{path.relative_to(_SRC)}:{node.lineno} imports {node.module}.{alias.name}"
+        for path in sorted(_SRC.rglob("*.py"))
+        if (_SRC / "agent") not in path.parents
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and _is_under(node.module, "agentic_cab.agent")
+        for alias in node.names
+        if alias.name.startswith("_")
+    ]
+    assert violations == []  # noqa: S101 pytest assertion

@@ -965,12 +965,12 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
     """
     captured: dict[str, object] = {}
 
-    import agentic_cab.agent.chat as chat_mod
+    import agentic_cab.tools.catalog as catalog_mod
     import agentic_cab.web.app as app_mod
 
     real_run_turn = app_mod.run_turn
-    real_confirm_booking = chat_mod.confirm_booking
-    real_cancel_booking = chat_mod.cancel_booking
+    real_confirm_booking = catalog_mod.confirm_booking
+    real_cancel_booking = catalog_mod.cancel_booking
 
     async def _spy_run_turn(client: object, **kwargs: object) -> object:
         captured["run_turn_meter"] = kwargs["meter"]
@@ -1000,8 +1000,8 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
     with (
         patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
-        patch("agentic_cab.agent.chat.confirm_booking", side_effect=_spy_confirm_booking),
-        patch("agentic_cab.agent.chat.cancel_booking", side_effect=_spy_cancel_booking),
+        patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
+        patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
         _client(fastapi_app, raise_server_exceptions=True) as client,
     ):
         sid = _mint(client)
@@ -1105,9 +1105,9 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
     stub_client = MagicMock()
     stub_client.messages.create.side_effect = _create
 
-    import agentic_cab.agent.chat as chat_mod
+    import agentic_cab.tools.catalog as catalog_mod
 
-    real_discover = chat_mod.discover_options
+    real_discover = catalog_mod.discover_options
     discovered: list[dict] = []
 
     async def _spy_discover(*args: object, **kwargs: object) -> dict:
@@ -1122,7 +1122,7 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
     )
     with (
         patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
-        patch("agentic_cab.agent.chat.discover_options", side_effect=_spy_discover),
+        patch("agentic_cab.tools.catalog.discover_options", side_effect=_spy_discover),
         _client(fastapi_app, raise_server_exceptions=True) as client,
     ):
         sid = _mint(client)

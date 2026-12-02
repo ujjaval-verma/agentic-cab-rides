@@ -94,7 +94,7 @@ async def test_repl_turn_persists_redacted_chat(tmp_path: Path) -> None:
 
     from agentic_cab.adapters.clock import FrozenClock
     from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
-    from agentic_cab.agent.chat import run_repl
+    from agentic_cab.composition import run_repl
 
     inputs = iter([f"I'm {_NAME}, my number is {_PHONE}.", "/quit"])
 
@@ -110,7 +110,7 @@ async def test_repl_turn_persists_redacted_chat(tmp_path: Path) -> None:
     client.messages.create.return_value = response
 
     clock = FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC))
-    with patch("agentic_cab.agent.chat.Anthropic", return_value=client):
+    with patch("agentic_cab.composition.Anthropic", return_value=client):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",

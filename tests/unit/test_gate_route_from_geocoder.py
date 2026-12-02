@@ -18,7 +18,7 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.agent.chat import build_handlers
+from agentic_cab.tools.catalog import build_handlers
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from tests._fakes import DEFAULT_COORDS, CapturingChannel, StubGeocoder
 

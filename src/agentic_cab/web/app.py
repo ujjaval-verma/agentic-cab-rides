@@ -63,8 +63,6 @@ from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.agent.chat import _TOOL_DEFS as _AGENT_TOOL_DEFS
-from agentic_cab.agent.chat import build_handlers
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.core.ids import (
@@ -76,6 +74,7 @@ from agentic_cab.core.ids import (
 )
 from agentic_cab.core.ports import ActionLog, Clock
 from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.origin import SameOriginMiddleware
@@ -583,7 +582,7 @@ def create_app(
                     client,
                     user_message=body.message,
                     history=history,
-                    tools=_get_tool_defs(),
+                    tools=tool_defs(),
                     handlers=handlers,
                     meter=meter,
                     clock=clock,
@@ -641,11 +640,3 @@ def create_app(
         return JSONResponse({"session_id": session_id, "rows": rows})
 
     return app
-
-
-# ---------- Tool definitions (reuse from chat.py) ----------
-
-
-def _get_tool_defs() -> list[dict[str, Any]]:
-    """Return the seven tool definitions (same as the CLI agent)."""
-    return _AGENT_TOOL_DEFS  # type: ignore[return-value]
