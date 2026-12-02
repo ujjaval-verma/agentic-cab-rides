@@ -1,10 +1,11 @@
 """Invariant 1, enforced on the source: layer imports point down only.
 
-Every module under `agent/` and `tools/` is parsed with `ast`, so function-local
-and `TYPE_CHECKING` imports count the same as top-level ones. The agent sees
-tools, ports and core, never an adapter; tools never see the agent or anything
-above it. The composition root (`agentic_cab.composition`) is the only place the
-shell layers meet the adapters.
+Every module under `agent/`, `tools/` and `adapters/` is parsed with `ast`, so
+function-local and `TYPE_CHECKING` imports count the same as top-level ones. The
+agent sees tools, ports and core, never an adapter; tools never see the agent or
+anything above it; adapters never see the agent, the tools or the shell. The
+composition root (`agentic_cab.composition`) is the only place the shell layers
+meet the adapters.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ _SHELL = ("agentic_cab.composition", "agentic_cab.web", "agentic_cab.scenarios")
 _FORBIDDEN: dict[str, tuple[str, ...]] = {
     "agent": ("agentic_cab.adapters", *_SHELL),
     "tools": ("agentic_cab.adapters", "agentic_cab.agent", *_SHELL),
+    "adapters": ("agentic_cab.agent", "agentic_cab.tools", *_SHELL),
 }
 
 

@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import SimpleNamespace
+from typing import Any, cast
 
+from anthropic import AsyncAnthropic
+
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.core.ports import Clock, ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs
@@ -14,6 +21,23 @@ DEFAULT_COORDS: Mapping[str, tuple[float, float]] = {
     "A": (37.7749, -122.4194),
     "B": (37.7849, -122.4094),
 }
+
+
+def api_runtime(stub: Any) -> AnthropicApiRuntime:
+    """An `AnthropicApiRuntime` over a sync stub client (`stub.messages.create(...)`).
+
+    The stub is wrapped in an async client whose `messages.create` awaits nothing
+    and returns the stub's response, so existing sync `MagicMock` scripts drive
+    the async runtime unchanged.
+    """
+
+    async def _create(**kwargs: Any) -> Any:
+        return stub.messages.create(**kwargs)
+
+    client = cast(AsyncAnthropic, SimpleNamespace(messages=SimpleNamespace(create=_create)))
+    return AnthropicApiRuntime(
+        client, model=MODEL_ID, system_prompt=SYSTEM_PROMPT, max_tokens=AGENT_MAX_TOKENS
+    )
 
 
 class StubGeocoder:

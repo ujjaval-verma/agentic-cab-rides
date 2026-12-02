@@ -1,4 +1,5 @@
-"""Unit tests for the P8 cost-meter seam in agent/loop.py::run_turn.
+"""Unit tests for the P8 cost-meter seam in the API model runtime's `run_turn`
+(`adapters/model_runtime/anthropic_api.py::AnthropicApiRuntime`).
 
 Verifies:
   - run_turn records exactly one LLMCall per model call, including the final
@@ -13,17 +14,22 @@ Verifies:
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
-from typing import Any, Self
+from types import SimpleNamespace
+from typing import Any, Self, cast
 from unittest.mock import MagicMock
 
 import pytest
+from anthropic import AsyncAnthropic
 
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.agent.loop import run_turn
-from agentic_cab.core.constants import MODEL_ID
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
+from agentic_cab.core.ports import ModelRuntime
 from agentic_cab.core.pricing import price_call
 from agentic_cab.core.types import LLMCall
+from tests._fakes import api_runtime
 
 _CLOCK_START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
 
@@ -100,8 +106,7 @@ async def test_run_turn_records_one_llm_call_on_non_tool_use_final_response() ->
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -132,8 +137,7 @@ async def test_run_turn_records_one_call_per_iteration_including_tool_use() -> N
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="List my bookings",
         history=[],
         tools=[],
@@ -165,8 +169,7 @@ async def test_recorded_llm_call_forwards_usage_token_counts_into_price_call() -
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -202,8 +205,7 @@ async def test_missing_cache_fields_on_usage_yield_zero_not_a_crash() -> None:
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -233,8 +235,7 @@ async def test_null_cache_fields_on_usage_yield_zero_not_a_crash() -> None:
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -258,8 +259,7 @@ async def test_recorded_latency_ms_reflects_frozen_clock_advance() -> None:
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await api_runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -275,3 +275,47 @@ async def test_recorded_latency_ms_reflects_frozen_clock_advance() -> None:
     # exactly one step: latency_ms must be the real elapsed value (1), not a
     # hardcoded 0 — the regression this test exists to catch.
     assert call.latency_ms == 1  # noqa: S101 pytest assertion
+
+
+def test_api_runtime_satisfies_the_model_runtime_port() -> None:
+    assert isinstance(api_runtime(MagicMock()), ModelRuntime)  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_api_runtime_awaits_model_call_without_blocking() -> None:
+    """The model call is awaited, so the event loop stays free while it is pending.
+
+    The fake `create` parks on an Event that only a sibling task sets. A sync,
+    un-awaited call would get a coroutine object back and fail on `.usage`; a
+    blocking call would never let the sibling run.
+    """
+    released = asyncio.Event()
+    parked = asyncio.Event()
+
+    async def _create(**_kwargs: Any) -> MagicMock:
+        parked.set()
+        await released.wait()
+        return _end_turn_response(_Usage(input_tokens=10, output_tokens=5))
+
+    async def _release() -> None:
+        await parked.wait()
+        released.set()
+
+    client = cast(AsyncAnthropic, SimpleNamespace(messages=SimpleNamespace(create=_create)))
+    runtime = AnthropicApiRuntime(
+        client, model=MODEL_ID, system_prompt="sys", max_tokens=AGENT_MAX_TOKENS
+    )
+    sibling = asyncio.create_task(_release())
+    text, _history = await asyncio.wait_for(
+        runtime.run_turn(
+            user_message="Hi",
+            history=[],
+            tools=[],
+            handlers={},
+            meter=FakeCostMeter(),
+            clock=FrozenClock(start=_CLOCK_START),
+        ),
+        timeout=5,
+    )
+    await sibling
+    assert text == "Done."  # noqa: S101 pytest assertion

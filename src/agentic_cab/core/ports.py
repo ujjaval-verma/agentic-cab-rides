@@ -1,11 +1,12 @@
 """All port Protocols. Adapters depend on this; the agent never imports an adapter directly.
 
 See spec §3 (layers), §5 (BookingProvider), §6 (ConfirmationChannel), §10 (GeocoderPort),
-§10a (StateStore).
+§10a (StateStore). `ModelRuntime` is the model "brain" the agent drives.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
@@ -194,3 +195,34 @@ class CostMeter(Protocol):
 @runtime_checkable
 class GeocoderPort(Protocol):
     async def geocode(self: Self, query: str) -> AddressRef: ...
+
+
+# ---------- ModelRuntime ----------
+
+# One catalog tool handler: JSON-able args in, JSON-able result out. Structurally
+# identical to `tools/catalog.py::ToolHandler`, declared here so the port depends
+# on core alone (invariant 1).
+ToolCallable = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@runtime_checkable
+class ModelRuntime(Protocol):
+    """The model "brain": runs one user turn, calling catalog tools until it replies.
+
+    `tools` are Anthropic-shaped tool definitions and `handlers` the catalog's
+    handler closures keyed by tool name; a runtime calls a tool only through
+    `handlers`, so the gated tools keep their `ConfirmationChannel` (invariant 2).
+    Every model call is recorded on `meter`. Returns the final assistant text and
+    the Anthropic-shaped history `[*history, user, ...new]`.
+    """
+
+    async def run_turn(
+        self: Self,
+        *,
+        user_message: str,
+        history: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        handlers: Mapping[str, ToolCallable],
+        meter: CostMeter,
+        clock: Clock,
+    ) -> tuple[str, list[dict[str, Any]]]: ...
