@@ -1,0 +1,238 @@
+"""Composition root: builds every surface's dependencies from the one tool catalog.
+
+The REPL, the web app and the scenario runner all get their adapters and their
+tool handlers here, so each surface wires the same seven tools the same way.
+This module sits at the shell level beside `__main__.py`, `web/` and
+`scenarios/`: it imports adapters, tools and agent, and nothing below it imports
+it (invariant 1).
+
+Invariant 2: each runtime's `ConfirmationChannel` is passed to
+`catalog.build_handlers`, which hands it to `confirm_booking` and
+`cancel_booking` only. The REPL defaults to `CLIConfirmationChannel` (reads
+`/dev/tty`); scenarios use `ScriptedConfirmationChannel`; the web keeps its
+per-session `WebConfirmationChannel` in `web/app.py`.
+
+Invariant 9: interactive runs use `SystemClock` and an `os.urandom` sim seed;
+scenario runs use `FrozenClock` at `clock.start` and the scenario's `rng_seed`.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.adapters.clock import FrozenClock, SystemClock
+from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
+from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.adapters.cost_meter import InMemoryCostMeter
+from agentic_cab.adapters.geocoding.cache import GeocodeCache
+from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
+from agentic_cab.adapters.state_store import SqliteStateStore
+from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
+from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
+from agentic_cab.adapters.uber_sim.surge import SurgeCurve
+from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
+from agentic_cab.core.ports import (
+    ActionLog,
+    BookingProvider,
+    Clock,
+    ConfirmationChannel,
+    CostMeter,
+    GeocoderPort,
+    StateStore,
+)
+from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.tools.catalog import ToolHandler, build_handlers, tool_defs
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
+
+# Per-scenario writable geocode layers live under `<data_dir>/scenario-geocode/<name>`.
+SCENARIO_GEOCODE_SUBDIR = "scenario-geocode"
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """One session's wired dependencies.
+
+    `meter` is the session's only CostMeter: `run_turn` fills it, the gated
+    handlers drain it onto their outcome rows, and the session-close
+    `session_cost` row drains the rest. `turn_id_ref[0]` is the current turn's
+    id; the caller sets it before each user turn.
+    """
+
+    session_id: str
+    clock: Clock
+    store: StateStore
+    log: ActionLog
+    sim: BookingProvider
+    channel: ConfirmationChannel
+    geocoder: GeocoderPort
+    meter: CostMeter
+    geocodes: GeocodeLedger
+    turn_id_ref: list[str]
+    handlers: dict[str, ToolHandler]
+    tools: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class WebSessionAdapters:
+    """The adapters one web session keeps across turns (see `web/app.py::_SessionState`)."""
+
+    sim: UberSimAdapter
+    meter: InMemoryCostMeter
+    geocodes: GeocodeLedger
+
+
+def _urandom_seed() -> int:
+    return int.from_bytes(os.urandom(4), "big")
+
+
+def build_geocoder(
+    *, cache_dir: Path, read_only_dirs: Sequence[Path], http: httpx.AsyncClient
+) -> NominatimGeocoder:
+    """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written."""
+    cache = GeocodeCache(cache_dir=cache_dir, read_only_dirs=tuple(read_only_dirs))
+    return NominatimGeocoder(cache=cache, http=http)
+
+
+def _runtime(
+    *,
+    session_id: str,
+    clock: Clock,
+    store: StateStore,
+    log: ActionLog,
+    sim: BookingProvider,
+    channel: ConfirmationChannel,
+    geocoder: GeocoderPort,
+) -> Runtime:
+    meter = InMemoryCostMeter()
+    geocodes = GeocodeLedger()
+    turn_id_ref = [new_turn_id()]
+    handlers = build_handlers(
+        sim=sim,
+        store=store,
+        log=log,
+        clock=clock,
+        channel=channel,
+        geocoder=geocoder,
+        geocodes=geocodes,
+        meter=meter,
+        session_id=session_id,
+        turn_id_ref=turn_id_ref,
+    )
+    return Runtime(
+        session_id=session_id,
+        clock=clock,
+        store=store,
+        log=log,
+        sim=sim,
+        channel=channel,
+        geocoder=geocoder,
+        meter=meter,
+        geocodes=geocodes,
+        turn_id_ref=turn_id_ref,
+        handlers=handlers,
+        tools=tool_defs(),
+    )
+
+
+def build_repl_runtime(
+    settings: RuntimeSettings, *, channel: ConfirmationChannel | None
+) -> Runtime:
+    """Wire one interactive REPL session under `settings`' directories.
+
+    `channel=None` means the production gate: a `CLIConfirmationChannel` with a
+    fresh server-minted principal (never OS identity, invariant 8).
+    """
+    for d in (settings.data_dir, settings.log_dir, settings.chat_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    clock = SystemClock()
+    store = SqliteStateStore(db_path=settings.data_dir / "state.db")
+    store.apply_schema()
+    # Live results go to the writable cache under the data dir; the committed
+    # fixtures are a read-only seed layer.
+    geocoder = build_geocoder(
+        cache_dir=settings.geocode_cache_dir,
+        read_only_dirs=(settings.geocode_fixtures_dir,),
+        http=httpx.AsyncClient(timeout=10),
+    )
+    return _runtime(
+        session_id=new_session_id(),
+        clock=clock,
+        store=store,
+        log=JSONLActionLog(log_dir=settings.log_dir),
+        sim=UberSimAdapter(store=store, clock=clock, rng_seed=_urandom_seed()),
+        channel=channel or CLIConfirmationChannel(clock=clock, principal_id=new_principal_id()),
+        geocoder=geocoder,
+    )
+
+
+def build_scenario_runtime(
+    scn: dict[str, Any],
+    *,
+    data_dir: Path,
+    log_dir: Path,
+    geocode_fixtures_dir: Path,
+    http: httpx.AsyncClient,
+) -> Runtime:
+    """Wire one deterministic scenario run from its parsed YAML.
+
+    Each render must be reproducible from a clean slate, so the scenario's DB
+    and its writable geocode layer are deleted first. The committed fixtures
+    are the only seed and stay read-only, so neither the live web/REPL cache
+    (`<data_dir>/geocode`) nor a previous run's miss can feed a transcript.
+    """
+    clock = FrozenClock(start=datetime.fromisoformat(scn["clock"]["start"]))
+    db_path = data_dir / f"{scn['name']}.db"
+    if db_path.exists():
+        db_path.unlink()
+    store = SqliteStateStore(db_path=db_path)
+    store.apply_schema()
+
+    sim_cfg = scn.get("sim", {})
+    surge_curve: SurgeCurve | None = None
+    if "surge_curve" in sim_cfg:
+        surge_curve = SurgeCurve.model_validate(sim_cfg["surge_curve"])
+    availability: DriverAvailability | None = None
+    if "availability" in sim_cfg:
+        availability = DriverAvailability.model_validate(sim_cfg["availability"])
+    sim = UberSimAdapter(
+        store=store,
+        clock=clock,
+        rng_seed=sim_cfg.get("rng_seed", 0),
+        surge_curve=surge_curve,
+        availability=availability,
+    )
+
+    run_cache_dir = data_dir / SCENARIO_GEOCODE_SUBDIR / scn["name"]
+    if run_cache_dir.exists():
+        shutil.rmtree(run_cache_dir)
+
+    return _runtime(
+        session_id=new_session_id(),
+        clock=clock,
+        store=store,
+        log=JSONLActionLog(log_dir=log_dir),
+        sim=sim,
+        channel=ScriptedConfirmationChannel(script=scn["confirmation"]["script"], clock=clock),
+        geocoder=build_geocoder(
+            cache_dir=run_cache_dir, read_only_dirs=(geocode_fixtures_dir,), http=http
+        ),
+    )
+
+
+def new_web_session_adapters(*, store: SqliteStateStore, clock: Clock) -> WebSessionAdapters:
+    """Fresh per-session sim, meter and geocode ledger for one web session."""
+    return WebSessionAdapters(
+        sim=UberSimAdapter(store=store, clock=clock, rng_seed=_urandom_seed()),
+        meter=InMemoryCostMeter(),
+        geocodes=GeocodeLedger(),
+    )
