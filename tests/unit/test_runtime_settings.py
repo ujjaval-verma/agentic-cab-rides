@@ -98,6 +98,25 @@ def test_with_overrides_no_args_is_identity() -> None:
     assert base.with_overrides() == base  # noqa: S101 pytest assertion
 
 
+def test_model_runtime_defaults_to_sdk() -> None:
+    assert RuntimeSettings.from_env({}).model_runtime == "sdk"  # noqa: S101 pytest assertion
+
+
+def test_model_runtime_accepts_api() -> None:
+    s = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "api"})
+    assert s.model_runtime == "api"  # noqa: S101 pytest assertion
+
+
+def test_blank_model_runtime_falls_back_to_default() -> None:
+    s = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": " "})
+    assert s.model_runtime == "sdk"  # noqa: S101 pytest assertion
+
+
+def test_unknown_model_runtime_raises_naming_the_variable() -> None:
+    with pytest.raises(ValueError, match="AGENTIC_CAB_MODEL_RUNTIME"):
+        RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "gpt"})
+
+
 def test_module_reads_no_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The module never reads os.environ itself (invariant 9): only the mapping passed in."""
     monkeypatch.setenv("AGENTIC_CAB_DATA_DIR", str(tmp_path / "from-env"))

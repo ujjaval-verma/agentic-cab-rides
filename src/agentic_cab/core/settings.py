@@ -12,6 +12,7 @@ Variables (an empty value counts as unset):
   AGENTIC_CAB_CHAT_DIR           chat-history JSONL                  (default: the log dir)
   AGENTIC_CAB_GEOCODE_CACHE_DIR  writable geocode cache              (default: <data dir>/geocode)
   AGENTIC_CAB_WEB_PORT           web server port, 1-65535            (default: 8000)
+  AGENTIC_CAB_MODEL_RUNTIME      model runtime, `sdk` or `api`       (default: sdk)
 
 The committed `fixtures/geocode` is a read-only seed layer; the writable cache
 may not be it or sit inside it.
@@ -22,13 +23,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 DATA_DIR_ENV = "AGENTIC_CAB_DATA_DIR"
 LOG_DIR_ENV = "AGENTIC_CAB_LOG_DIR"
 CHAT_DIR_ENV = "AGENTIC_CAB_CHAT_DIR"
 GEOCODE_CACHE_DIR_ENV = "AGENTIC_CAB_GEOCODE_CACHE_DIR"
 WEB_PORT_ENV = "AGENTIC_CAB_WEB_PORT"
+MODEL_RUNTIME_ENV = "AGENTIC_CAB_MODEL_RUNTIME"
+
+ModelRuntimeName = Literal["sdk", "api"]
+DEFAULT_MODEL_RUNTIME: ModelRuntimeName = "sdk"
 
 DEFAULT_DATA_DIR = Path("data")
 DEFAULT_LOG_DIR = Path("logs")
@@ -56,6 +61,16 @@ def _parse_port(raw: str | None) -> int:
     return port
 
 
+def _parse_model_runtime(raw: str | None) -> ModelRuntimeName:
+    if raw is None:
+        return DEFAULT_MODEL_RUNTIME
+    if raw == "sdk":
+        return "sdk"
+    if raw == "api":
+        return "api"
+    raise ValueError(f"{MODEL_RUNTIME_ENV} must be 'sdk' or 'api', got {raw!r}")
+
+
 def _is_within(path: Path, base: Path) -> bool:
     resolved, resolved_base = path.resolve(), base.resolve()
     return resolved == resolved_base or resolved_base in resolved.parents
@@ -63,7 +78,7 @@ def _is_within(path: Path, base: Path) -> bool:
 
 @dataclass(frozen=True)
 class RuntimeSettings:
-    """Resolved per-instance paths and port."""
+    """Resolved per-instance paths, port and model runtime."""
 
     data_dir: Path
     log_dir: Path
@@ -71,6 +86,7 @@ class RuntimeSettings:
     geocode_cache_dir: Path
     geocode_fixtures_dir: Path
     web_port: int
+    model_runtime: ModelRuntimeName = DEFAULT_MODEL_RUNTIME
 
     def __post_init__(self: Self) -> None:
         if _is_within(self.geocode_cache_dir, self.geocode_fixtures_dir):
@@ -94,6 +110,7 @@ class RuntimeSettings:
             geocode_cache_dir=Path(cache_raw) if cache_raw else data_dir / _GEOCODE_SUBDIR,
             geocode_fixtures_dir=DEFAULT_GEOCODE_FIXTURES_DIR,
             web_port=_parse_port(_get(environ, WEB_PORT_ENV)),
+            model_runtime=_parse_model_runtime(_get(environ, MODEL_RUNTIME_ENV)),
         )
 
     def with_overrides(

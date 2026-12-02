@@ -15,6 +15,7 @@ _VARS = {
     "AGENTIC_CAB_CHAT_DIR": "logs",
     "AGENTIC_CAB_GEOCODE_CACHE_DIR": "data/geocode",
     "AGENTIC_CAB_WEB_PORT": "8000",
+    "AGENTIC_CAB_MODEL_RUNTIME": "sdk",
 }
 
 
