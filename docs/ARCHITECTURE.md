@@ -260,6 +260,13 @@ The gated tool is where most invariants compose. The algorithm
 
 `cancel_booking` is one tool, two-phase under the hood: quote fee → gate on
 fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quote)`.
+The gate summary (`cancel_summary`) is rendered from the stored `booking.summary`
+snapshot — `Cancel {title}?`, then `Pickup:`, `Dropoff:`, `Pickup time:` and
+`Party size:` from its route, then `Fee:` formatted with integer arithmetic only —
+in the same labelled-line style as the confirm summary, with every interpolated
+string collapsed to one line. A snapshot without a ride route (legacy rows,
+non-ride details) shows a single `Route: unavailable` line instead and still goes
+through the gate: rejecting would leave a real booking the user could never cancel.
 
 ## Action log row shapes
 

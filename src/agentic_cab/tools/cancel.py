@@ -81,9 +81,13 @@ def cancel_summary(option: Option, fee: Money) -> str:
 def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
     """Compute a gate-consent fingerprint for a cancel action.
 
-    Covers exactly what the user sees in the confirmation prompt: (booking_id, fee_cents,
-    status_at_quote).  Deliberately does NOT include an ``"op"`` discriminator — the gate
-    is already scoped to this specific tool-call, so no cross-scope collision is possible.
+    Hashes (booking_id, fee_cents, status_at_quote).  The fee and status are hashed
+    directly; the title and route lines the user sees come from the immutable stored
+    booking snapshot named by ``booking_id``, which this fingerprint already binds, so
+    they need no separate entry in the payload.
+
+    Deliberately does NOT include an ``"op"`` discriminator — the gate is already scoped
+    to this specific tool-call, so no cross-scope collision is possible.
 
     This is the *gate* fingerprint counterpart to
     :func:`~agentic_cab.core.ids.cancel_idempotency_key`, which DOES include
