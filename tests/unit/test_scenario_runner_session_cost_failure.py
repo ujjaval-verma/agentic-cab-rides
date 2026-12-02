@@ -66,7 +66,7 @@ async def test_failing_session_cost_emit_still_closes_client_and_keeps_run_error
 
     with (
         patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client),
-        patch("agentic_cab.scenarios.runner.JSONLActionLog", SessionCostFailingLog),
+        patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog),
         patch("agentic_cab.scenarios.runner.httpx.AsyncClient", return_value=http_client),
         pytest.raises(RuntimeError, match=_RUN_ERROR),
     ):

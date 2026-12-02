@@ -28,8 +28,11 @@ Errors: a failed chat turn (SSE `error` event) and any unhandled route
 exception (500) carry only `"internal error"` plus a ULID `correlation_id`; the
 exception detail is logged to structlog under that id and never sent.
 
-Layer: web/* may import from agent/, tools/, adapters/. Nothing in tools/ or
-adapters/ may import from here (invariant 1).
+Layer: web/* may import from composition, agent/, tools/, adapters/. Nothing in
+agent/, tools/ or adapters/ may import from here (invariant 1). Per-session sim,
+meter and geocode ledger come from `composition.new_web_session_adapters`, the
+geocoder from `composition.build_geocoder`, and the tool definitions and handlers
+from `tools/catalog.py`; each session's `WebConfirmationChannel` is built here.
 """
 
 from __future__ import annotations
@@ -59,14 +62,12 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import SystemClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
-from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.agent.chat import _TOOL_DEFS as _AGENT_TOOL_DEFS
-from agentic_cab.agent.chat import build_handlers
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.composition import build_geocoder, new_web_session_adapters
 from agentic_cab.core.ids import (
     SessionId,
     new_correlation_id,
@@ -76,6 +77,7 @@ from agentic_cab.core.ids import (
 )
 from agentic_cab.core.ports import ActionLog, Clock
 from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.origin import SameOriginMiddleware
@@ -232,7 +234,7 @@ def _create_session(
     approver principal; both are server-issued, never client-supplied.
     """
     principal_id = new_principal_id()
-    rng_seed = int.from_bytes(os.urandom(4), "big")
+    adapters = new_web_session_adapters(store=store, clock=clock)
     state = _SessionState(
         channel=WebConfirmationChannel(
             bus=_bus,
@@ -243,9 +245,9 @@ def _create_session(
         ),
         turn_id_ref=[new_turn_id()],
         history=[],
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=rng_seed),
-        meter=InMemoryCostMeter(),
-        geocodes=GeocodeLedger(),
+        sim=adapters.sim,
+        meter=adapters.meter,
+        geocodes=adapters.geocodes,
         last_used_at=clock.now(),
         principal_id=principal_id,
         token=secrets.token_urlsafe(_TOKEN_BYTES),
@@ -366,11 +368,11 @@ async def _event_stream(
 
 def _build_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
     """Geocoder whose live cache is writable under the data dir; fixtures are read-only."""
-    cache = GeocodeCache(
+    return build_geocoder(
         cache_dir=settings.geocode_cache_dir,
         read_only_dirs=(settings.geocode_fixtures_dir,),
+        http=http,
     )
-    return NominatimGeocoder(cache=cache, http=http)
 
 
 def create_app(
@@ -583,7 +585,7 @@ def create_app(
                     client,
                     user_message=body.message,
                     history=history,
-                    tools=_get_tool_defs(),
+                    tools=tool_defs(),
                     handlers=handlers,
                     meter=meter,
                     clock=clock,
@@ -641,11 +643,3 @@ def create_app(
         return JSONResponse({"session_id": session_id, "rows": rows})
 
     return app
-
-
-# ---------- Tool definitions (reuse from chat.py) ----------
-
-
-def _get_tool_defs() -> list[dict[str, Any]]:
-    """Return the seven tool definitions (same as the CLI agent)."""
-    return _AGENT_TOOL_DEFS  # type: ignore[return-value]

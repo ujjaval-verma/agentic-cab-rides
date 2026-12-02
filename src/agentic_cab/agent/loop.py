@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 import structlog
@@ -14,10 +13,9 @@ from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.core.ports import Clock, CostMeter
 from agentic_cab.core.pricing import price_call
 from agentic_cab.core.types import LLMCall
+from agentic_cab.tools.catalog import ToolHandler
 
 log = structlog.get_logger()
-
-ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 async def run_turn(

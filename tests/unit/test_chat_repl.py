@@ -29,7 +29,8 @@ from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.agent.chat import _TOOL_DEFS, build_handlers, run_repl
+from agentic_cab.composition import run_repl
+from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
 # ---------------------------------------------------------------------------
@@ -95,7 +96,7 @@ def test_build_handlers_has_all_seven_tools(tmp_path: Path, meter) -> None:
 
 
 def test_tool_defs_has_all_seven_tools() -> None:
-    names = {t["name"] for t in _TOOL_DEFS}
+    names = {t["name"] for t in tool_defs()}
     expected = {
         "geocode_address",
         "discover_options",
@@ -166,29 +167,29 @@ async def test_repl_exits_on_quit(tmp_path: Path, quit_cmd: str) -> None:
     deps = _make_deps(tmp_path)
 
     with (
-        patch("agentic_cab.agent.chat.Anthropic", return_value=_stub_client_end_message()),
+        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
         patch(
-            "agentic_cab.agent.chat.UberSimAdapter",
+            "agentic_cab.composition.UberSimAdapter",
             return_value=deps["sim"],
         ),
         patch(
-            "agentic_cab.agent.chat.SqliteStateStore",
+            "agentic_cab.composition.SqliteStateStore",
             return_value=deps["store"],
         ),
         patch(
-            "agentic_cab.agent.chat.JSONLActionLog",
+            "agentic_cab.composition.JSONLActionLog",
             return_value=deps["log"],
         ),
         patch(
-            "agentic_cab.agent.chat.CLIConfirmationChannel",
+            "agentic_cab.composition.CLIConfirmationChannel",
             return_value=deps["channel"],
         ),
         patch(
-            "agentic_cab.agent.chat.NominatimGeocoder",
+            "agentic_cab.composition.NominatimGeocoder",
             return_value=deps["geocoder"],
         ),
         patch(
-            "agentic_cab.agent.chat.GeocodeCache",
+            "agentic_cab.composition.GeocodeCache",
             return_value=deps["geocoder"]._cache,
         ),
     ):
@@ -251,9 +252,9 @@ async def test_repl_uses_runtime_settings_paths(tmp_path: Path) -> None:
 
     loop_spy = AsyncMock()
     with (
-        patch("agentic_cab.agent.chat.Anthropic", return_value=_stub_client_end_message()),
-        patch("agentic_cab.agent.chat.GeocodeCache", side_effect=_record_cache),
-        patch("agentic_cab.agent.chat._repl_loop", loop_spy),
+        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
+        patch("agentic_cab.composition.GeocodeCache", side_effect=_record_cache),
+        patch("agentic_cab.composition.repl_loop", loop_spy),
     ):
         await run_repl(
             settings=settings,
@@ -292,7 +293,7 @@ async def test_repl_one_turn_persists_chat_log(tmp_path: Path) -> None:
 
     stub_client = _stub_client_end_message("You have no active bookings.")
 
-    with patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client):
+    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -390,7 +391,7 @@ async def test_repl_handler_dispatch_discover_options(tmp_path: Path) -> None:
     stub_client = MagicMock()
     stub_client.messages.create.side_effect = _create
 
-    with patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client):
+    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -446,7 +447,7 @@ async def test_repl_exit_records_the_session_tail_as_session_cost(
     stub_client = MagicMock()
     stub_client.messages.create.side_effect = [list_response, final_response]
 
-    with patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client):
+    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -494,8 +495,8 @@ async def _run_repl_with_failing_session_cost_log(tmp_path: Path, input_source: 
     from tests.unit._cost_helpers import SessionCostFailingLog
 
     with (
-        patch("agentic_cab.agent.chat.Anthropic", return_value=_stub_client_end_message()),
-        patch("agentic_cab.agent.chat.JSONLActionLog", SessionCostFailingLog),
+        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
+        patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog),
     ):
         await run_repl(
             data_dir=tmp_path / "data",
@@ -586,11 +587,12 @@ async def test_repl_uses_one_meter_instance_for_run_turn_and_both_gated_tools(
     ]
 
     import agentic_cab.agent.chat as chat_mod
+    import agentic_cab.tools.catalog as catalog_mod
 
     captured: dict[str, Any] = {}
     real_run_turn = chat_mod.run_turn
-    real_confirm_booking = chat_mod.confirm_booking
-    real_cancel_booking = chat_mod.cancel_booking
+    real_confirm_booking = catalog_mod.confirm_booking
+    real_cancel_booking = catalog_mod.cancel_booking
 
     async def _spy_run_turn(client: Any, **kwargs: Any) -> Any:
         captured["run_turn_meter"] = kwargs["meter"]
@@ -605,10 +607,10 @@ async def test_repl_uses_one_meter_instance_for_run_turn_and_both_gated_tools(
         return await real_cancel_booking(*args, **kwargs)
 
     with (
-        patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client),
+        patch("agentic_cab.composition.Anthropic", return_value=stub_client),
         patch("agentic_cab.agent.chat.run_turn", side_effect=_spy_run_turn),
-        patch("agentic_cab.agent.chat.confirm_booking", side_effect=_spy_confirm_booking),
-        patch("agentic_cab.agent.chat.cancel_booking", side_effect=_spy_cancel_booking),
+        patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
+        patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
     ):
         await run_repl(
             data_dir=tmp_path / "data",

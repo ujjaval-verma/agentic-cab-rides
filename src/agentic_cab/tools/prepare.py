@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel
 
 from agentic_cab.core.ids import new_action_id
 from agentic_cab.core.ports import ActionLog, BookingProvider, Clock
+
+DESCRIPTION: Final[str] = "Create a booking draft from an option_id."
 
 
 class PrepareArgs(BaseModel):

@@ -66,6 +66,7 @@ async def test_run_scenario_cache_is_per_run_and_isolated_from_the_live_cache(
     """Committed fixtures are the only seed: no live entry, no prior-run miss leaks in."""
     from unittest.mock import MagicMock
 
+    from agentic_cab import composition
     from agentic_cab.scenarios import runner
 
     caches: list[tuple[GeocodeCache, dict[str, Any]]] = []
@@ -78,7 +79,7 @@ async def test_run_scenario_cache_is_per_run_and_isolated_from_the_live_cache(
     async def _stop(*_args: Any, **_kwargs: Any) -> Any:
         raise _StopBeforeModelError
 
-    monkeypatch.setattr(runner, "GeocodeCache", _record_cache)
+    monkeypatch.setattr(composition, "GeocodeCache", _record_cache)
     monkeypatch.setattr(runner, "Anthropic", MagicMock())
     monkeypatch.setattr(runner, "run_turn", _stop)
 

@@ -2,7 +2,7 @@
 
 `RuntimeSettings.from_env(environ)` is pure: it reads only the mapping it is
 given. Composition roots (`__main__.py`, `web/app.py::create_app`,
-`agent/chat.py::run_repl`, `scripts/replay.py`) pass `os.environ` at call time;
+`composition.py::run_repl`, `scripts/replay.py`) pass `os.environ` at call time;
 nothing here reads the process environment at import (invariant 9). Tools and
 adapters never import this module — they take plain `Path`s (invariant 1).
 

@@ -19,20 +19,32 @@ in code (`src/agentic_cab/core/types.py`, `src/agentic_cab/core/ports.py`).
 graph TD
     CLI["CLI shell<br/><code>src/agentic_cab/__main__.py</code>"]
     Web["Web shell<br/><code>src/agentic_cab/web/</code>"]
-    Agent["Agent loop<br/><code>src/agentic_cab/agent/chat.py</code>"]
-    Tools["Tools<br/><code>src/agentic_cab/tools/*</code>"]
+    Composition["Composition root<br/><code>src/agentic_cab/composition.py</code>"]
+    Agent["Agent loop<br/><code>src/agentic_cab/agent/</code>"]
+    Tools["Tools + catalog<br/><code>src/agentic_cab/tools/*</code>"]
     Ports["Ports (Protocols)<br/><code>src/agentic_cab/core/ports.py</code>"]
     Adapters["Adapters<br/><code>src/agentic_cab/adapters/*</code>"]
 
+    CLI --> Composition
+    Web --> Composition
     CLI --> Agent
     Web --> Agent
+    Composition --> Agent
+    Composition --> Tools
+    Composition --> Adapters
     Agent --> Tools
     Tools --> Ports
     Ports --> Adapters
 ```
 
 Arrows point only down. The agent never imports an adapter directly; it only
-calls tools, and tools take ports (not concrete classes) as parameters.
+calls tools, and tools take ports (not concrete classes) as parameters. Each of
+the seven tools is declared once in `tools/catalog.py` (name, description, args
+model, handler factory); every surface builds its tool definitions and handlers
+from it. `composition.py` is the one place that constructs adapters for the
+REPL, the web sessions and the scenario runner, and hands each surface's
+`ConfirmationChannel` to the catalog's gated handlers.
+`tests/unit/test_import_boundaries.py` enforces the `agent/` and `tools/` edges.
 
 ## Runtime topology
 
@@ -53,7 +65,7 @@ Shared by all three surfaces:
 - **State** — SQLite (`<data dir>/state.db` for interactive surfaces — `data/` unless `AGENTIC_CAB_DATA_DIR` is set — and a per-scenario DB). WAL journaling; same schema (`adapters/schema.sql`) regardless of surface.
 - **Action log + chat history** — per-session JSONL: the action log under `<log dir>` (`<session_id>.jsonl`, from `AGENTIC_CAB_LOG_DIR`, default `logs/`) and chat history under `<chat dir>` (`<session_id>.chat.jsonl`, from `AGENTIC_CAB_CHAT_DIR`, default: the log dir). REPL and web of one instance write to the same dirs. `session_id` is validated as a canonical ULID at every input boundary (web request models, `scripts/replay.py`, `make replay`), and path builders in `core/paths.py` resolve the final path and refuse anything outside its dir.
 - **Geocode cache** — read-only committed fixtures + writable cache under the data dir. Both layers hold one JSON per `sha1(query.strip().lower())`. Lookups try the writable cache (`<data dir>/geocode/`, or `AGENTIC_CAB_GEOCODE_CACHE_DIR`; gitignored, because entries keep the raw query) and then the committed `fixtures/geocode/`, which nothing writes at runtime. Scenario runs read the same fixtures but never the live cache: each scenario gets its own writable layer (`<data dir>/scenario-geocode/<name>/`), wiped at the start of every run, so the committed fixtures are the only seed and transcripts stay reproducible.
-- **Runtime settings** — `core/settings.py::RuntimeSettings.from_env` resolves the data, log, chat and geocode-cache dirs and the web port from `AGENTIC_CAB_*` (see `.env.example`). Only composition roots (`__main__.py`, `create_app`, `run_repl`, `scripts/replay.py`) call it. Instances with disjoint values run side by side; the action log stays under the log dir and chat history under the chat dir (default: the log dir).
+- **Runtime settings** — `core/settings.py::RuntimeSettings.from_env` resolves the data, log, chat and geocode-cache dirs and the web port from `AGENTIC_CAB_*` (see `.env.example`). Only composition roots (`__main__.py`, `create_app`, `composition.py::run_repl`, `scripts/replay.py`) call it; `composition.py` builds every surface's adapters from the resolved settings. Instances with disjoint values run side by side; the action log stays under the log dir and chat history under the chat dir (default: the log dir).
 - **Secrets** — `.env` symlinked from `~/.config/agentic-cab-rides/.env`; loaded at process start.
 
 ### Web session authentication
@@ -169,7 +181,7 @@ an invariant, read the file in the "Enforced in" column.
 
 | # | Invariant (abbrev.) | Enforced in |
 |---|---------------------|-------------|
-| 1 | Strict layer dependency direction | This document + code review; no import lint today. Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
+| 1 | Strict layer dependency direction | This document + code review, plus `tests/unit/test_import_boundaries.py` (AST check: `agent/` imports no adapter or shell module, `tools/` imports no adapter, agent or shell module; only `tools/catalog.py` declares tools; only `composition.py` constructs session adapters). Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
 | 2 | Structural confirmation gate | `tools/confirm.py`, `tools/cancel.py`, `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
@@ -325,7 +337,7 @@ One more row kind exists, and it is **not** part of any gated action:
 
 - **When.** `agent/session_cost.py::emit_session_cost` drains the session's
   `CostMeter` at each of the three places a session ends: REPL exit
-  (`agent/chat.py::run_repl`, in a `finally`, so `/exit`, `/quit`, EOF and a
+  (`composition.py::run_repl`, in a `finally`, so `/exit`, `/quit`, EOF and a
   crash all flush), scenario end (`scenarios/runner.py`, in the existing
   `finally`), and web session eviction (`web/app.py::_evict_stale_sessions`,
   idle and LRU paths, before the session record is dropped).

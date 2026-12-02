@@ -16,7 +16,7 @@ import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.state_store import SqliteStateStore
-from agentic_cab.agent.chat import run_repl
+from agentic_cab.composition import run_repl
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.render.transcript import render

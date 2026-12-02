@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel
 
@@ -55,6 +55,8 @@ from agentic_cab.core.types import (
     RouteStop,
 )
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
+
+DESCRIPTION: Final[str] = "Confirm a draft (gated — user will be asked to approve)."
 
 
 class ConfirmArgs(BaseModel):

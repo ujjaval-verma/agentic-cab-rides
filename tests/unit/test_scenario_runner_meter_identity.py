@@ -96,11 +96,12 @@ async def test_run_scenario_uses_one_meter_instance_for_run_turn_and_both_gated_
     ]
 
     import agentic_cab.scenarios.runner as runner_mod
+    import agentic_cab.tools.catalog as catalog_mod
 
     captured: dict[str, Any] = {}
     real_run_turn = runner_mod.run_turn
-    real_confirm_booking = runner_mod.confirm_booking
-    real_cancel_booking = runner_mod.cancel_booking
+    real_confirm_booking = catalog_mod.confirm_booking
+    real_cancel_booking = catalog_mod.cancel_booking
 
     async def _spy_run_turn(client: Any, **kwargs: Any) -> Any:
         captured["run_turn_meter"] = kwargs["meter"]
@@ -117,8 +118,8 @@ async def test_run_scenario_uses_one_meter_instance_for_run_turn_and_both_gated_
     with (
         patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client),
         patch("agentic_cab.scenarios.runner.run_turn", side_effect=_spy_run_turn),
-        patch("agentic_cab.scenarios.runner.confirm_booking", side_effect=_spy_confirm_booking),
-        patch("agentic_cab.scenarios.runner.cancel_booking", side_effect=_spy_cancel_booking),
+        patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
+        patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
     ):
         await run_scenario(
             scenario_path,
