@@ -26,10 +26,9 @@ Four-row log pattern (invariant 6):
 
 from __future__ import annotations
 
-import unicodedata
 from collections.abc import Callable
-from datetime import UTC, datetime
-from typing import Any, Literal
+from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -48,49 +47,18 @@ from agentic_cab.core.ports import (
 from agentic_cab.core.types import (
     AddressRef,
     Draft,
-    Money,
     Option,
     RideIntent,
     RideOptionDetails,
     RideRoute,
     RouteStop,
 )
+from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 
 class ConfirmArgs(BaseModel):
     draft_id: str
     intent_override_nonce: str | None = None
-
-
-def _one_line(text: str) -> str:
-    """Collapse control and line/paragraph-separator characters to spaces.
-
-    Titles and addresses are provider/geocoder/model-reachable text; without this an
-    embedded newline could forge a second labelled line in the confirmation prompt.
-    """
-    return "".join(" " if _breaks_line(ch) else ch for ch in text)
-
-
-def _breaks_line(ch: str) -> bool:
-    category = unicodedata.category(ch)
-    return category.startswith("C") or category in ("Zl", "Zp")
-
-
-def _stop_line(label: str, stop: RouteStop) -> str:
-    return f"{label}: {_one_line(stop.formatted)} ({stop.lat:.5f}, {stop.lng:.5f})"
-
-
-def _when_text(when: Literal["now"] | datetime) -> str:
-    if when == "now":
-        return "now"
-    aware = when if when.tzinfo is not None else when.replace(tzinfo=UTC)
-    return aware.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
-
-
-def _price_text(price: Money) -> str:
-    # Integer arithmetic only (invariant 10).
-    cents = price.amount_cents
-    return f"${cents // 100}.{cents % 100:02d} {_one_line(price.currency)}"
 
 
 def confirm_summary(option: Option) -> str:
@@ -106,12 +74,12 @@ def confirm_summary(option: Option) -> str:
     route = details.route
     return "\n".join(
         [
-            f"Confirm {_one_line(option.title)}?",
-            _stop_line("Pickup", route.pickup),
-            _stop_line("Dropoff", route.dropoff),
-            f"Pickup time: {_when_text(route.when)}",
+            f"Confirm {one_line(option.title)}?",
+            stop_line("Pickup", route.pickup),
+            stop_line("Dropoff", route.dropoff),
+            f"Pickup time: {when_text(route.when)}",
             f"Party size: {route.party_size}",
-            f"Price: {_price_text(option.price)}",
+            f"Price: {money_text(option.price)}",
         ]
     )
 
