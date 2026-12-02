@@ -9,7 +9,9 @@ hands the gated tools a *second* meter — the ledger then looks populated and r
 
 This test runs the whole path with a stubbed Anthropic client of known token usage:
 run_turn → meter.record → gated tool → meter.drain → emitted outcome row, and asserts a
-hardcoded microcent total (not a re-derivation from the row under test).
+hardcoded microcent total (not a re-derivation from the row under test). The call made
+after the last gated drain (the final text reply) is asserted on the `session_cost` row
+the scenario runner emits at scenario end.
 
 No real API call is ever made: `Anthropic` is patched with a scripted stub that reads
 the loop's own tool_result history to supply the ids it could not know in advance.
@@ -60,7 +62,7 @@ _SCENARIO: dict[str, Any] = {
 #   3     prepare_booking       400      40    300_000
 #   4     confirm_booking       500      50    375_000
 #   5     cancel_booking        600      60    450_000
-#   6     (final text)          700      70    525_000
+#   6     (final text)          700      70    525_000   (session_cost at scenario end)
 _USAGE_BY_STEP: list[tuple[int, int]] = [
     (100, 10),
     (200, 20),
@@ -75,6 +77,8 @@ _USAGE_BY_STEP: list[tuple[int, int]] = [
 _EXPECTED_CONFIRM_MICROCENTS = 1_125_000
 # cancel_booking drains step 5 only — the first drain emptied the buffer.
 _EXPECTED_CANCEL_MICROCENTS = 450_000
+# The final text reply (step 6) follows the last gated drain; scenario end records it.
+_EXPECTED_SESSION_COST_MICROCENTS = 525_000
 
 
 def _usage(step: int) -> MagicMock:
@@ -240,3 +244,14 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
     assert cancel_calls[0]["input_tokens"] == 600  # noqa: S101 pytest assertion
     assert cancel_calls[0]["output_tokens"] == 60  # noqa: S101 pytest assertion
     assert "latency_ms" not in cancel_calls[0]  # noqa: S101 pytest assertion
+
+    session_rows = [r for r in rows if r["kind"] == "session_cost"]
+    assert len(session_rows) == 1, "the final reply must reach a session_cost row"  # noqa: S101 pytest assertion
+    session_row = session_rows[0]
+    assert session_row["reason"] == "scenario_end"  # noqa: S101 pytest assertion
+    assert session_row["cost_microcents_since_last_action"] == _EXPECTED_SESSION_COST_MICROCENTS  # noqa: S101 pytest assertion
+    tail_calls = session_row["llm_calls_since_last_action"]
+    assert [(c["input_tokens"], c["output_tokens"]) for c in tail_calls] == [(700, 70)]  # noqa: S101 pytest assertion
+    assert session_row["action_id"] not in {  # noqa: S101 pytest assertion
+        r["action_id"] for r in rows if r["kind"] != "session_cost"
+    }

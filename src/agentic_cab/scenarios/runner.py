@@ -23,6 +23,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.agent.loop import ToolHandler, run_turn
+from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.core.ids import new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
@@ -144,9 +145,10 @@ async def run_scenario(
         ),
     ]
     turn_id = new_turn_id()
-    # One CostMeter per scenario run, shared between run_turn (fills it) and the
-    # gated tools (will drain it in a later slice — P8). Deliberately NOT added
-    # to `common` — only confirm_booking and cancel_booking accept a meter.
+    # One CostMeter per scenario run, shared between run_turn (fills it), the
+    # gated tools (drain it onto their outcome rows) and the scenario-end
+    # `session_cost` row (drains the rest). Deliberately NOT added to `common` —
+    # only confirm_booking and cancel_booking accept a meter.
     meter = InMemoryCostMeter()
     common: dict[str, Any] = dict(
         provider=sim,
@@ -237,6 +239,11 @@ async def run_scenario(
                 clock=clock,
             )
     finally:
+        # Record calls made after the last gated drain (the final reply, read-only
+        # turns). Inside `finally` so a run that raises still logs what it spent.
+        emit_session_cost(
+            meter=meter, log=log, clock=clock, session_id=session_id, reason="scenario_end"
+        )
         await http_client.aclose()
 
     # Persist chat for transcript renderer (one redacted JSON object per line)
