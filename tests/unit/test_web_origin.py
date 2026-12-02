@@ -80,7 +80,7 @@ def _mint(client: TestClient, headers: dict[str, str] | None = None) -> str:
     return response.json()["session_id"]
 
 
-def _post(client: TestClient, route: str, headers: dict[str, str]) -> httpx.Response:
+def _post(client: TestClient, route: str, headers: dict[str, str]) -> Any:
     """POST to one of the three state-changing routes, with a valid session where needed."""
     if route == "sessions":
         return client.post("/sessions", headers=headers)

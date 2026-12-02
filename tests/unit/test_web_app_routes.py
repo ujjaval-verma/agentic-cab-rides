@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -258,7 +259,7 @@ def _mint(client: TestClient) -> str:
     return response.json()["session_id"]
 
 
-def _call(client: TestClient, route: str, sid: str) -> httpx.Response:
+def _call(client: TestClient, route: str, sid: str) -> Any:
     if route == "chat":
         return client.post("/chat", json={"session_id": sid, "message": "hi"})
     if route == "events":
