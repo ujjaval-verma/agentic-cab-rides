@@ -51,8 +51,9 @@ def cost_fields(calls: list[LLMCall]) -> dict[str, Any]:
 
     Shared by the gated `outcome` rows and the session-close `session_cost` row, so
     summing `cost_microcents_since_last_action` over every row that has it gives the
-    session total. `latency_ms` is dropped: wall-clock latency is not reproducible
-    across runs, so it stays out of the log (CLAUDE.md invariant 9).
+    session total. `latency_ms` is dropped: wall-clock latency is machine noise with
+    no auditable signal, so it stays on the in-memory meter and out of the log (see
+    docs/ARCHITECTURE.md, "Action log row shapes").
     """
     return {
         "llm_calls_since_last_action": [
