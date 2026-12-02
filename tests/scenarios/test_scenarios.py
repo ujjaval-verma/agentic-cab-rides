@@ -15,6 +15,7 @@ import yaml
 
 from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, RouteStop
 from agentic_cab.scenarios.invariants import CHECKERS
+from agentic_cab.tools.cancel import cancel_summary
 from agentic_cab.tools.confirm import confirm_summary
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -125,6 +126,57 @@ def test_scenario_confirm_rule_requires_route_labels(scenario_path: Path) -> Non
     summary = confirm_summary(_uberx_option_with_route())
     assert any(all(s in summary for s in r["match"]) for r in route_rules), (  # noqa: S101 pytest assertion
         f"{scenario_path.name}: route rule does not match confirm_summary output"
+    )
+
+
+_CANCEL_LABELS = ("Cancel UberX", *_ROUTE_LABELS, "Fee:")
+
+
+def _rule_matches(pattern: str | list[str], summary: str) -> bool:
+    """Same semantics as ScriptedConfirmationChannel: substring, or every substring."""
+    if isinstance(pattern, str):
+        return pattern in summary
+    return all(part in summary for part in pattern)
+
+
+def _is_cancel_rule(rule: dict) -> bool:
+    match = rule.get("match")
+    parts = [match] if isinstance(match, str) else (match or [])
+    return rule.get("action") in ("approve", "decline") and any("Cancel" in p for p in parts)
+
+
+_CANCEL_PATHS = [
+    p
+    for p in _PATHS
+    if any(
+        _is_cancel_rule(r)
+        for r in (yaml.safe_load(p.read_text())["confirmation"].get("script") or [])
+    )
+]
+
+
+def test_some_scenario_has_a_cancel_rule() -> None:
+    """Sanity check — without this the cancel-rule test runs zero cases silently."""
+    assert _CANCEL_PATHS  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("scenario_path", _CANCEL_PATHS, ids=_scenario_ids(_CANCEL_PATHS))
+def test_scenario_cancel_rules_match_cancel_summary(scenario_path: Path) -> None:
+    """Cancel rules see the route and fee, and are the first rule to match a cancel prompt."""
+    scn = yaml.safe_load(scenario_path.read_text())
+    script = scn["confirmation"].get("script") or []
+    summary = cancel_summary(_uberx_option_with_route(), Money(amount_cents=0, currency="USD"))
+    for rule in filter(_is_cancel_rule, script):
+        assert isinstance(rule["match"], list), f"{scenario_path.name}: cancel rule must be a list"  # noqa: S101 pytest assertion
+        missing = [label for label in _CANCEL_LABELS if label not in rule["match"]]
+        assert not missing, f"{scenario_path.name}: cancel rule missing labels {missing}"  # noqa: S101 pytest assertion
+        assert _rule_matches(rule["match"], summary), (  # noqa: S101 pytest assertion
+            f"{scenario_path.name}: cancel rule does not match cancel_summary output"
+        )
+    # Rules are first-match-wins: no non-cancel rule may approve the cancel prompt first.
+    first = next(r for r in script if _rule_matches(r["match"], summary))
+    assert _is_cancel_rule(first), (  # noqa: S101 pytest assertion
+        f"{scenario_path.name}: a non-cancel rule matches the cancel prompt first: {first!r}"
     )
 
 

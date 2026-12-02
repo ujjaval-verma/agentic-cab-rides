@@ -40,6 +40,8 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
+from agentic_cab.core.types import Money, Option, RideOptionDetails
+from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 # Statuses that are already terminal and need no gate (no-op cancel path).
 _ALREADY_TERMINAL = {"cancelled", "failed"}
@@ -51,12 +53,41 @@ class CancelArgs(BaseModel):
     booking_id: str
 
 
+def cancel_summary(option: Option, fee: Money) -> str:
+    """Render the text the human approves a cancel on.
+
+    Built only from the stored booking snapshot (the fingerprinted option copied at
+    confirm time) and the quoted fee, in the same labelled-line style as
+    :func:`~agentic_cab.tools.confirm.confirm_summary`.
+
+    A snapshot without a ride route (legacy ``route=None`` rows, non-ride details) still
+    renders, with a single ``Route: unavailable`` line: cancelling only reduces exposure,
+    and rejecting would leave a real booking the user could never cancel.
+    """
+    details = option.details
+    if isinstance(details, RideOptionDetails) and details.route is not None:
+        route = details.route
+        route_lines = [
+            stop_line("Pickup", route.pickup),
+            stop_line("Dropoff", route.dropoff),
+            f"Pickup time: {when_text(route.when)}",
+            f"Party size: {route.party_size}",
+        ]
+    else:
+        route_lines = ["Route: unavailable"]
+    return "\n".join([f"Cancel {one_line(option.title)}?", *route_lines, f"Fee: {money_text(fee)}"])
+
+
 def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
     """Compute a gate-consent fingerprint for a cancel action.
 
-    Covers exactly what the user sees in the confirmation prompt: (booking_id, fee_cents,
-    status_at_quote).  Deliberately does NOT include an ``"op"`` discriminator — the gate
-    is already scoped to this specific tool-call, so no cross-scope collision is possible.
+    Hashes (booking_id, fee_cents, status_at_quote).  The fee and status are hashed
+    directly; the title and route lines the user sees come from the immutable stored
+    booking snapshot named by ``booking_id``, which this fingerprint already binds, so
+    they need no separate entry in the payload.
+
+    Deliberately does NOT include an ``"op"`` discriminator — the gate is already scoped
+    to this specific tool-call, so no cross-scope collision is possible.
 
     This is the *gate* fingerprint counterpart to
     :func:`~agentic_cab.core.ids.cancel_idempotency_key`, which DOES include
@@ -213,9 +244,7 @@ async def cancel_booking(
     req = ConfirmationRequest(
         subject_id=args.booking_id,
         subject_kind="booking",
-        summary=(
-            f"Cancel {booking.summary.title}? Fee: ${fee.amount_cents / 100:.2f} {fee.currency}"
-        ),
+        summary=cancel_summary(booking.summary, fee),
         fingerprint=fp,
         details={
             "booking_id": args.booking_id,
@@ -269,4 +298,4 @@ async def cancel_booking(
     return _emit_outcome("cancelled", {"booking_id": updated_booking.booking_id})
 
 
-__all__ = ["CancelArgs", "cancel_booking"]
+__all__ = ["CancelArgs", "cancel_booking", "cancel_summary"]
