@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, Final
 
 from pydantic import BaseModel
 
@@ -43,6 +43,11 @@ from agentic_cab.core.ports import (
 from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import Money, Option, RideOptionDetails
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
+
+DESCRIPTION: Final[str] = (
+    "Cancel an existing booking_id. Gated — user will be asked to approve"
+    " the cancellation fee. The fee depends on current ride status."
+)
 
 # Statuses that are already terminal and need no gate (no-op cancel path).
 _ALREADY_TERMINAL = {"cancelled", "failed"}
