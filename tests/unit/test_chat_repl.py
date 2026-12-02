@@ -411,6 +411,65 @@ async def test_repl_handler_dispatch_discover_options(tmp_path: Path) -> None:
     assert route["dropoff"]["formatted"] == "Stop B, Testville"  # noqa: S101 pytest assertion
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_input", ["/exit", None], ids=["slash-exit", "eof"])
+async def test_repl_exit_records_the_session_tail_as_session_cost(
+    tmp_path: Path, exit_input: str | None
+) -> None:
+    """Calls after the last gated drain are logged as one session_cost row at exit.
+
+    One read-only turn (list_active_bookings, then a text reply) drains nothing, so
+    without the exit flush both calls would be lost. Costs are hardcoded:
+    cost = input * 500 + output * 2_500 microcents (claude-opus-4-7).
+    """
+    import json
+
+    from rich.console import Console
+
+    inputs = iter(["What's active?", exit_input])
+
+    def _input_source() -> str | None:
+        return next(inputs, None)
+
+    list_block = MagicMock()
+    list_block.type = "tool_use"
+    list_block.name = "list_active_bookings"
+    list_block.id = "tu_list"
+    list_block.input = {}
+    list_response = MagicMock()
+    list_response.stop_reason = "tool_use"
+    list_response.content = [list_block]
+    list_response.usage = _stub_usage(100, 10)  # 75_000
+    final_response = _end_turn_response("Nothing active.")
+    final_response.usage = _stub_usage(200, 20)  # 150_000
+
+    stub_client = MagicMock()
+    stub_client.messages.create.side_effect = [list_response, final_response]
+
+    with patch("agentic_cab.agent.chat.Anthropic", return_value=stub_client):
+        await run_repl(
+            data_dir=tmp_path / "data",
+            log_dir=tmp_path / "logs",
+            geocode_fixtures_dir=tmp_path / "geocode",
+            console=Console(force_terminal=False, no_color=True),
+            input_source=_input_source,
+            channel=_make_deps(tmp_path)["channel"],
+        )
+
+    action_logs = [
+        f for f in (tmp_path / "logs").glob("*.jsonl") if not f.name.endswith(".chat.jsonl")
+    ]
+    assert len(action_logs) == 1  # noqa: S101 pytest assertion
+    rows = [json.loads(line) for line in action_logs[0].read_text().splitlines()]
+    last = rows[-1]
+    assert last["kind"] == "session_cost"  # noqa: S101 pytest assertion
+    assert last["reason"] == "repl_exit"  # noqa: S101 pytest assertion
+    assert last["cost_microcents_since_last_action"] == 225_000  # noqa: S101 pytest assertion
+    calls = last["llm_calls_since_last_action"]
+    assert [(c["input_tokens"], c["output_tokens"]) for c in calls] == [(100, 10), (200, 20)]  # noqa: S101 pytest assertion
+    assert [r["kind"] for r in rows].count("session_cost") == 1  # noqa: S101 pytest assertion
+
+
 def _end_turn_response(text: str = "Done.") -> MagicMock:
     content_block = MagicMock()
     content_block.type = "text"
