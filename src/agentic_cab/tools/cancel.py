@@ -240,9 +240,7 @@ async def cancel_booking(
     req = ConfirmationRequest(
         subject_id=args.booking_id,
         subject_kind="booking",
-        summary=(
-            f"Cancel {booking.summary.title}? Fee: ${fee.amount_cents / 100:.2f} {fee.currency}"
-        ),
+        summary=cancel_summary(booking.summary, fee),
         fingerprint=fp,
         details={
             "booking_id": args.booking_id,
