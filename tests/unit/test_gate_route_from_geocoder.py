@@ -35,7 +35,7 @@ async def test_injected_route_text_and_coords_never_reach_the_gate(tmp_path: Pat
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     channel = CapturingChannel(clock)
     handlers = build_handlers(
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=1),
+        sim=UberSimAdapter(clock=clock, rng_seed=1),
         store=store,
         log=log,
         clock=clock,

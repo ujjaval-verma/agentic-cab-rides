@@ -248,7 +248,7 @@ def _create_session(
     session's own `WebConfirmationChannel` publishes into the app's `bus`.
     """
     principal_id = new_principal_id()
-    adapters = new_web_session_adapters(store=store, clock=clock)
+    adapters = new_web_session_adapters(clock=clock)
     state = _SessionState(
         channel=WebConfirmationChannel(
             bus=bus,

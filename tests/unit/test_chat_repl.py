@@ -49,7 +49,7 @@ def _make_deps(tmp_path: Path) -> dict[str, Any]:
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=42)
+    sim = UberSimAdapter(clock=clock, rng_seed=42)
     channel = ScriptedConfirmationChannel(script=[], clock=clock)
     geocode_cache = GeocodeCache(cache_dir=tmp_path / "geocode")
     geocoder = NominatimGeocoder(cache=geocode_cache, http=MagicMock())

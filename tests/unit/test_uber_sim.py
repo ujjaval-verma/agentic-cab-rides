@@ -1,10 +1,8 @@
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id
@@ -24,11 +22,9 @@ from agentic_cab.core.types import (
 
 
 @pytest.fixture
-def sim(tmp_path: Path) -> UberSimAdapter:
-    store = SqliteStateStore(db_path=tmp_path / "s.db")
-    store.apply_schema()
+def sim() -> UberSimAdapter:
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    return UberSimAdapter(store=store, clock=clock, rng_seed=42)
+    return UberSimAdapter(clock=clock, rng_seed=42)
 
 
 @pytest.mark.asyncio
@@ -90,6 +86,21 @@ async def test_prepare_fingerprint_covers_route(sim: UberSimAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_confirm_uses_the_passed_draft(sim: UberSimAdapter) -> None:
+    """The adapter has never seen this draft (e.g. it was prepared before a restart)."""
+    draft = Draft(
+        draft_id=new_draft_id(),
+        option_snapshot=_OPT,
+        fingerprint=fingerprint(_OPT),
+        created_at=_NOW,
+        expires_at=_NOW,
+    )
+    booking = await sim.confirm(draft, idempotency_key="K-unsaved")
+    assert booking.draft_id == draft.draft_id  # noqa: S101 pytest assertion
+    assert booking.summary == draft.option_snapshot  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_prepare_then_confirm_returns_booking(sim: UberSimAdapter) -> None:
     intent = RideIntent(
         pickup=AddressRef(raw="A", formatted="A", lat=37.7749, lng=-122.4194, confidence=1.0),
@@ -99,7 +110,7 @@ async def test_prepare_then_confirm_returns_booking(sim: UberSimAdapter) -> None
     options = await sim.discover(intent)
     opt = options[0]
     draft = await sim.prepare(opt.option_id)
-    booking = await sim.confirm(draft.draft_id, idempotency_key="K1")
+    booking = await sim.confirm(draft, idempotency_key="K1")
     # P3: sim starts booking at "requested" (state machine initial state)
     assert booking.status == "requested"  # noqa: S101 pytest assertion
     assert booking.draft_id == draft.draft_id  # noqa: S101 pytest assertion
@@ -122,33 +133,15 @@ _OPT = Option(
 )
 
 
-def _make_booking(store: SqliteStateStore, status: str) -> Booking:
-    """Persist a Draft + Booking with the given status, bypassing discover/prepare."""
-    draft_id = new_draft_id()
-    draft = Draft(
-        draft_id=draft_id,
-        option_snapshot=_OPT,
-        fingerprint=fingerprint(_OPT),
-        created_at=_NOW,
-        expires_at=_NOW,
-    )
-    store.put_draft(draft)
-    booking = Booking(
+def _make_booking(status: str) -> Booking:
+    """A booking the adapter has never seen, bypassing discover/prepare/confirm."""
+    return Booking(
         booking_id="bk-test-" + status,
-        draft_id=draft_id,
+        draft_id=new_draft_id(),
         status=status,  # type: ignore[arg-type]
         provider="uber-sim",
         summary=_OPT,
     )
-    store.put_booking(booking)
-    return booking
-
-
-def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAdapter]:
-    store = SqliteStateStore(db_path=tmp_path / db_name)
-    store.apply_schema()
-    clock = FrozenClock(start=_NOW)
-    return store, UberSimAdapter(store=store, clock=clock, rng_seed=0)
 
 
 @pytest.mark.parametrize(
@@ -161,11 +154,9 @@ def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAd
 )
 @pytest.mark.asyncio
 async def test_quote_cancel_fee_by_status(
-    tmp_path: Path, status: str, expected_fee_cents: int
+    sim: UberSimAdapter, status: str, expected_fee_cents: int
 ) -> None:
-    store, sim = _make_sim(tmp_path, "s2.db")
-    booking = _make_booking(store, status)
-    quote = await sim.quote_cancel_fee(booking.booking_id)
+    quote = await sim.quote_cancel_fee(_make_booking(status))
     assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
     assert quote.fee == Money(amount_cents=expected_fee_cents, currency="USD")  # noqa: S101 pytest assertion
     assert quote.status_at_quote == status  # noqa: S101 pytest assertion
@@ -182,28 +173,29 @@ async def test_quote_cancel_fee_by_status(
 )
 @pytest.mark.asyncio
 async def test_quote_cancel_fee_not_cancellable_without_raising(
-    tmp_path: Path, status: str, reason: str
+    sim: UberSimAdapter, status: str, reason: str
 ) -> None:
-    store, sim = _make_sim(tmp_path, "s3.db")
-    booking = _make_booking(store, status)
-    quote = await sim.quote_cancel_fee(booking.booking_id)
+    quote = await sim.quote_cancel_fee(_make_booking(status))
     assert isinstance(quote, NotCancellable)  # noqa: S101 pytest assertion
     assert quote.reason == reason  # noqa: S101 pytest assertion
     assert quote.status_at_quote == status  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
-async def test_quote_cancel_fee_unknown_booking_still_raises(tmp_path: Path) -> None:
-    _, sim = _make_sim(tmp_path, "s4.db")
-    with pytest.raises(ValueError, match="unknown booking"):
-        await sim.quote_cancel_fee("bk-nope")
+async def test_quote_and_cancel_use_the_passed_booking(sim: UberSimAdapter) -> None:
+    booking = _make_booking("driver_arriving")
+    quote = await sim.quote_cancel_fee(booking)
+    cancelled = await sim.cancel(booking, idempotency_key="K")
+    assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
+    assert cancelled.booking_id == booking.booking_id  # noqa: S101 pytest assertion
+    assert cancelled.status == "cancelled"  # noqa: S101 pytest assertion
+    assert cancelled.cancellation is not None  # noqa: S101 pytest assertion
+    assert cancelled.cancellation.fee == quote.fee  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("status", ["in_progress", "completed"])
 @pytest.mark.asyncio
-async def test_cancel_refuses_not_cancellable_ride(tmp_path: Path, status: str) -> None:
+async def test_cancel_refuses_not_cancellable_ride(sim: UberSimAdapter, status: str) -> None:
     """Adapter-boundary guard; cancel_booking rejects before ever reaching it."""
-    store, sim = _make_sim(tmp_path, "s5.db")
-    booking = _make_booking(store, status)
     with pytest.raises(ValueError, match="cannot cancel"):
-        await sim.cancel(booking.booking_id, idempotency_key="K")
+        await sim.cancel(_make_booking(status), idempotency_key="K")

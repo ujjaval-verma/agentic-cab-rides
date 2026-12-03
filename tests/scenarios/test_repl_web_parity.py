@@ -251,6 +251,7 @@ async def _run_happy_path_sequence(
     prepare_result = await prepare_booking(
         PrepareArgs(option_id=option_id),
         provider=store._sim,  # type: ignore[attr-defined]
+        store=store,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,
@@ -290,7 +291,7 @@ class _StoreWithSim(SqliteStateStore):
     def __init__(self: Self, db_path: Path, clock: FrozenClock) -> None:
         super().__init__(db_path, check_same_thread=False)
         self.apply_schema()
-        self._sim = UberSimAdapter(store=self, clock=clock, rng_seed=_RNG_SEED)
+        self._sim = UberSimAdapter(clock=clock, rng_seed=_RNG_SEED)
 
 
 # ---------------------------------------------------------------------------

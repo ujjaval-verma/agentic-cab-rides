@@ -1,4 +1,4 @@
-"""prepare_booking tool — non-gated, emits requested + outcome. Spec §7."""
+"""prepare_booking tool — non-gated, saves the draft, emits requested + outcome. Spec §7."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Final
 from pydantic import BaseModel
 
 from agentic_cab.core.ids import new_action_id
-from agentic_cab.core.ports import ActionLog, BookingProvider, Clock
+from agentic_cab.core.ports import ActionLog, BookingProvider, Clock, StateStore
 
 DESCRIPTION: Final[str] = "Create a booking draft from an option_id."
 
@@ -20,6 +20,7 @@ async def prepare_booking(
     args: PrepareArgs,
     *,
     provider: BookingProvider,
+    store: StateStore,
     log: ActionLog,
     clock: Clock,
     session_id: str,
@@ -39,6 +40,7 @@ async def prepare_booking(
         }
     )
     draft = await provider.prepare(args.option_id)
+    store.put_draft(draft)
     result: dict[str, Any] = {
         "draft_id": draft.draft_id,
         "fingerprint": draft.fingerprint,

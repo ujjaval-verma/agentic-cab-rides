@@ -6,7 +6,8 @@ Algorithm:
   2a. Intent/route agreement — for ride drafts with a route, intent_snapshot pickup and
       dropoff (formatted, lat, lng), party_size and when must equal the fingerprinted
       route exactly; reject before re-quote, claim and gate on any mismatch.
-  3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
+  3. Re-quote via provider.discover(); on drift above the threshold, prepare and save a
+     new draft and return price_changed before the gate (invariant 4).
   3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
       (the confirmation summary renders only from that fingerprinted route).
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
@@ -15,7 +16,7 @@ Algorithm:
   4. Derive intent-bound idempotency key (intent_hash, generation, nonce); claim_or_recall.
   5. Gate via ConfirmationChannel; abort on decline (invariant 2).
   6. Emit verified row (ok).
-  7. Execute provider.confirm(); emit executed row.
+  7. Execute provider.confirm() on the verified draft; put_booking; emit executed row.
   8. consume_draft + finalize_idempotency + set_booking_intent_hash; emit outcome row.
 
 Four-row log pattern (invariant 6):
@@ -431,6 +432,7 @@ async def confirm_booking(
             if abs(requote_drift_cents) > RE_QUOTE_DRIFT_THRESHOLD_CENTS:
                 # Mint a new draft for the agent to work with at the new price
                 new_draft = await provider.prepare(_matched.option_id)
+                store.put_draft(new_draft)
                 _new_draft_id_for_requote = new_draft.draft_id
                 price_changed_checks: dict[str, Any] = {
                     "draft_found": True,
@@ -514,7 +516,10 @@ async def confirm_booking(
 
     # 7 + 8. Execute + persist (try/except so the action_id always closes)
     try:
-        booking = await provider.confirm(draft.draft_id, idempotency_key=key)
+        booking = await provider.confirm(draft, idempotency_key=key)
+        # Saved first, so a failure below never loses a ride the provider has booked, and
+        # finalize_idempotency never records a booking a recall could not find.
+        store.put_booking(booking)
         log.emit(
             {
                 "ts": clock.now().isoformat(),

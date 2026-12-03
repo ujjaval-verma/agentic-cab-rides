@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
+from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.core.ports import Clock, ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs
@@ -61,6 +63,15 @@ class CapturingChannel:
         return ConfirmationResult(
             approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
         )
+
+
+class LogFailingOnExecuted(JSONLActionLog):
+    """Raises when the `executed` row is emitted; every other row is written."""
+
+    def emit(self, row: dict[str, Any]) -> None:
+        if row["kind"] == "executed":
+            raise OSError("disk full")
+        super().emit(row)
 
 
 def seed_stops(ledger: GeocodeLedger, *, party_size: int = 1) -> DiscoverArgs:

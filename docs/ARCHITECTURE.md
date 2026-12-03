@@ -190,7 +190,7 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 
 | Port | File | Responsibility | Implementations today |
 |------|------|----------------|----------------------|
-| `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking_id) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise; an unknown `booking_id` raises `ValueError`). Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
+| `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise). `confirm` takes the `Draft`; `track`, `cancel` and `quote_cancel_fee` take the `Booking`. Providers persist nothing: the tools load and save drafts and bookings. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
 | `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
 | `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row per session close (outside the per-action contract). PII redacted at the boundary. | `JSONLActionLog` |
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
@@ -205,7 +205,7 @@ an invariant, read the file in the "Enforced in" column.
 
 | # | Invariant (abbrev.) | Enforced in |
 |---|---------------------|-------------|
-| 1 | Strict layer dependency direction | This document + code review, plus `tests/unit/test_import_boundaries.py` (AST check: `agent/` imports no adapter or shell module, `tools/` imports no adapter, agent or shell module; only `tools/catalog.py` declares tools; only `composition.py` constructs session adapters). Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
+| 1 | Strict layer dependency direction | This document + code review, plus `tests/unit/test_import_boundaries.py` (AST check: `agent/` imports no adapter or shell module, `tools/` imports no adapter, agent or shell module; no adapter imports or names a `StateStore`; only `tools/catalog.py` declares tools; only `composition.py` constructs session adapters). Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
 | 2 | Structural confirmation gate | `tools/confirm.py`, `tools/cancel.py`, `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
@@ -277,9 +277,9 @@ The gated tool is where most invariants compose. The algorithm
    idempotency claim and the gate; the `verified` row lists only the
    mismatched field names, never their values (invariants 2, 6, 8).
 3. **Re-quote** via `provider.discover()`. If price drift exceeds
-   `RE_QUOTE_DRIFT_THRESHOLD_CENTS`, re-prepare and return
-   `PriceChanged{new_draft_id, new_summary}` — the gate is never invoked at a
-   stale price (invariant 4).
+   `RE_QUOTE_DRIFT_THRESHOLD_CENTS`, re-prepare, save the new draft and return
+   `price_changed` with `new_draft_id` and `new_price_cents` — the gate is never
+   invoked at a stale price (invariant 4).
 4. **Intent dedup.** Compute `intent_hash` over the user's stable intent
    (pickup, dropoff, 10-minute-bucketed `when`, party size, vehicle class). If
    an active booking exists for the same intent and no `intent_override_nonce`
@@ -302,8 +302,10 @@ The gated tool is where most invariants compose. The algorithm
    coordinates), `Pickup time:`, `Party size:`, `Price:`. Control and
    line-separator characters in interpolated text become spaces, so injected
    text cannot forge a labelled line. If approved →
-   `provider.confirm(draft_id, idempotency_key)`; persist the Booking and
-   `store.finalize_idempotency(key, booking)`. A user-decline calls
+   `provider.confirm(draft, idempotency_key)` on the verified draft, then
+   `store.put_booking(booking)`, the `executed` row, `store.consume_draft` and
+   `store.finalize_idempotency(key, booking)`. The booking is saved first, so a
+   later failure never loses a ride the provider has booked. A user-decline calls
    `release_claim` so a retry with identical intent re-derives the same key
    but finds it fresh — declines do not become poison pills.
 
@@ -312,10 +314,14 @@ fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quo
 taken from the typed quote (`status_at_quote` as its plain string value; a
 `NotCancellable` quote contributes `fee_cents=0`). A `NotCancellable` quote rejects
 after the idempotency recall check and before the gate, so the action still closes
-with `requested`, `verified(rejected)`, `outcome(rejected)`.
+with `requested`, `verified(rejected)`, `outcome(rejected)`. After approval the tool
+re-reads the booking and re-quotes it. If the fee or status changed, or the booking is
+gone, it releases the claim and rejects with `quote changed`. Otherwise it passes the
+re-read booking to `provider.cancel` and saves the result before the `executed` row.
 
-`track_booking` is not gated, but it is not purely read-only: when the provider
-reports a status different from the stored one, it records the change through
+`track_booking` is not gated, but it is not purely read-only. It loads the booking (an
+unknown id is an error and never reaches the provider) and passes it to
+`provider.track`. When the provider reports a status different from the stored one, it records the change through
 `StateStore.update_booking_status` as a compare-and-set on the status it read, plus
 one `booking_events` row `{"from": <status>, "to": <status>}` stamped by the
 injected clock. A lost compare-and-set (a concurrent cancel won) is logged and does

@@ -35,7 +35,7 @@ def harness(tmp_path: Path):
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     return store, log, clock, sim
 
 
@@ -61,6 +61,7 @@ async def _book(
     p_result = await prepare_booking(
         PrepareArgs(option_id=opt_id),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",

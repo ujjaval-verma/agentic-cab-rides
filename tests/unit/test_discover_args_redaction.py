@@ -11,7 +11,6 @@ import pytest
 
 from agentic_cab.adapters.action_log import JSONLActionLog, redact
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
@@ -56,11 +55,9 @@ async def test_discover_log_carries_geocoder_formatted_not_raw(
     The discover requested row carries only opaque ids + party_size, and every route
     stop is exactly the geocoder's {formatted, lat, lng}.
     """
-    store = SqliteStateStore(db_path=tmp_path / "s.db")
-    store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     geocodes = GeocodeLedger()
     geocoder = StubGeocoder(
         coords={RAW_PICKUP: (37.7749, -122.4194), RAW_DROPOFF: (37.7849, -122.4094)}

@@ -295,12 +295,10 @@ def test_web_dependencies_leave_nothing_open_when_a_mkdir_step_fails(
         model.close.assert_called_once_with()
 
 
-def test_new_web_session_adapters_are_fresh_per_session(tmp_path: Path) -> None:
-    store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
-    store.apply_schema()
+def test_new_web_session_adapters_are_fresh_per_session() -> None:
     clock = SystemClock()
-    a = new_web_session_adapters(store=store, clock=clock)
-    b = new_web_session_adapters(store=store, clock=clock)
+    a = new_web_session_adapters(clock=clock)
+    b = new_web_session_adapters(clock=clock)
     assert isinstance(a.sim, UberSimAdapter)  # noqa: S101 pytest assertion
     assert isinstance(a.meter, InMemoryCostMeter)  # noqa: S101 pytest assertion
     assert isinstance(a.geocodes, GeocodeLedger)  # noqa: S101 pytest assertion

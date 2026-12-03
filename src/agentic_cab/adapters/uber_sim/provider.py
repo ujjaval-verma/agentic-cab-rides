@@ -16,7 +16,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar, Self
 
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.pricing import base_price
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability, advance
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
@@ -95,13 +94,11 @@ class UberSimAdapter:
 
     def __init__(
         self: Self,
-        store: SqliteStateStore,
         clock: Clock,
         rng_seed: int = 0,
         surge_curve: SurgeCurve | None = None,
         availability: DriverAvailability | None = None,
     ) -> None:
-        self._store = store
         self._clock = clock
         self._rng = random.Random(rng_seed)  # noqa: S311 simulated provider data via injected seed, not crypto (invariant 9)
         self._surge_curve = surge_curve
@@ -170,15 +167,10 @@ class UberSimAdapter:
             expires_at=now + timedelta(minutes=3),
             intent_snapshot=intent_snap,
         )
-        self._store.put_draft(draft)
         self._any_draft_prepared = True  # signal re-quote context for subsequent discover calls
         return draft
 
-    async def confirm(self: Self, draft_id: str, idempotency_key: str) -> Booking:
-        draft = self._store.get_draft(draft_id)
-        if draft is None:
-            raise ValueError(f"unknown draft: {draft_id}")
-
+    async def confirm(self: Self, draft: Draft, idempotency_key: str) -> Booking:
         # Re-price with on_confirm=True to surface any force_surge_on_confirm spike.
         # The caller (tools/confirm.py) handles drift detection; we just record it.
         now = self._clock.now()
@@ -191,51 +183,38 @@ class UberSimAdapter:
 
         booking = Booking(
             booking_id="bk-" + idempotency_key[:8],
-            draft_id=draft_id,
+            draft_id=draft.draft_id,
             status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
-        self._store.put_booking(booking)
         self._booking_created_at[booking.booking_id] = now
         return booking
 
-    async def track(self: Self, booking_id: str) -> Booking:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        created_at = self._booking_created_at.get(booking_id, self._clock.now())
-        return advance(b, self._clock, self._availability, created_at)
+    async def track(self: Self, booking: Booking) -> Booking:
+        created_at = self._booking_created_at.get(booking.booking_id, self._clock.now())
+        return advance(booking, self._clock, self._availability, created_at)
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        return quote_for_status(b.booking_id, b.status)
+    async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
+        return quote_for_status(booking.booking_id, booking.status)
 
-    async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        quote = quote_for_status(b.booking_id, b.status)
+    async def cancel(self: Self, booking: Booking, idempotency_key: str) -> Booking:
+        quote = quote_for_status(booking.booking_id, booking.status)
         if isinstance(quote, NotCancellable):
             if quote.reason == "already_terminal":
-                return b  # no-op: cancelling a cancelled/failed booking changes nothing
+                return booking  # no-op: cancelling a cancelled/failed booking changes nothing
             # Adapter-boundary guard; cancel_booking rejects before reaching here.
-            raise ValueError(f"cannot cancel; ride in status={b.status.value!r}")
-        fee = quote.fee
-        cancelled = Booking(
-            booking_id=b.booking_id,
-            draft_id=b.draft_id,
+            raise ValueError(f"cannot cancel; ride in status={booking.status.value!r}")
+        return Booking(
+            booking_id=booking.booking_id,
+            draft_id=booking.draft_id,
             status=BookingStatus.CANCELLED,
-            provider=b.provider,
-            summary=b.summary,
-            events=b.events,
+            provider=booking.provider,
+            summary=booking.summary,
+            events=booking.events,
             cancellation=CancellationInfo(
                 cancelled_at=self._clock.now(),
-                fee=fee,
+                fee=quote.fee,
                 reason=None,
             ),
         )
-        self._store.put_booking(cancelled)
-        return cancelled

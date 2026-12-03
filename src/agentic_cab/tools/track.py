@@ -1,6 +1,7 @@
 """track_booking tool — non-gated. Emits requested + outcome rows. Spec §10.
 
-Returns the provider's current status for a booking and records a status change:
+Loads the booking (an unknown id is an error; the provider is not called), returns the
+provider's current status for it and records a status change:
 when the provider reports a status later in the ride lifecycle than the stored one
 (``is_forward_transition``; backward or terminal-to-terminal moves are logged and
 skipped), the tool writes it
@@ -34,14 +35,14 @@ class TrackArgs(BaseModel):
 
 
 def _record_status_change(
-    store: StateStore, prior: Booking | None, current: Booking, clock: Clock
+    store: StateStore, prior: Booking, current: Booking, clock: Clock
 ) -> None:
-    """Persist a provider-reported forward status change; no-op when unknown or unchanged.
+    """Persist a provider-reported forward status change; no-op when unchanged.
 
     A status that does not advance the lifecycle (e.g. a sim rebuilt after a restart
     reporting ``requested`` for an ``in_progress`` ride) is logged and skipped.
     """
-    if prior is None or current.status == prior.status:
+    if current.status == prior.status:
         return
     if not is_forward_transition(prior.status, current.status):
         _log.info(
@@ -93,14 +94,7 @@ async def track_booking(
         }
     )
 
-    prior = store.get_booking(args.booking_id)
-    try:
-        booking = await provider.track(args.booking_id)
-    except ValueError as exc:
-        error_payload: dict[str, Any] = {
-            "status": "error",
-            "error": str(exc),
-        }
+    def _emit_error(error: str) -> dict[str, Any]:
         log.emit(
             {
                 "ts": clock.now().isoformat(),
@@ -110,10 +104,18 @@ async def track_booking(
                 "tool": "track_booking",
                 "status": "error",
                 "result": None,
-                "error": str(exc),
+                "error": error,
             }
         )
-        return error_payload
+        return {"status": "error", "error": error}
+
+    prior = store.get_booking(args.booking_id)
+    if prior is None:
+        return _emit_error(f"unknown booking: {args.booking_id}")
+    try:
+        booking = await provider.track(prior)
+    except ValueError as exc:
+        return _emit_error(str(exc))
 
     _record_status_change(store, prior, booking, clock)
 

@@ -94,8 +94,8 @@ async def test_confirm_idempotency_replays_same_booking(
     opts = await provider.discover(_INTENT)
     draft = await provider.prepare(opts[0].option_id)
     key = "idem-key-abc"
-    b1 = await provider.confirm(draft.draft_id, idempotency_key=key)
-    b2 = await provider.confirm(draft.draft_id, idempotency_key=key)
+    b1 = await provider.confirm(draft, idempotency_key=key)
+    b2 = await provider.confirm(draft, idempotency_key=key)
     assert b1.booking_id == b2.booking_id  # noqa: S101 pytest assertion
 
 
@@ -105,14 +105,14 @@ async def test_cancel_quote_is_not_cancellable_for_terminal_bookings(
 ) -> None:
     opts = await provider.discover(_INTENT)
     draft = await provider.prepare(opts[0].option_id)
-    booking = await provider.confirm(draft.draft_id, idempotency_key="K-cancel")
+    booking = await provider.confirm(draft, idempotency_key="K-cancel")
     # Before cancel: a free CancelQuote from the shared policy
-    before = await provider.quote_cancel_fee(booking.booking_id)
+    before = await provider.quote_cancel_fee(booking)
     assert isinstance(before, CancelQuote)  # noqa: S101 pytest assertion
     assert before.fee.amount_cents == 0  # noqa: S101 pytest assertion
     # Cancel it, then quote — terminal bookings are NotCancellable, not a raise
-    await provider.cancel(booking.booking_id, idempotency_key="K-cancel2")
-    after = await provider.quote_cancel_fee(booking.booking_id)
+    cancelled = await provider.cancel(booking, idempotency_key="K-cancel2")
+    after = await provider.quote_cancel_fee(cancelled)
     assert isinstance(after, NotCancellable)  # noqa: S101 pytest assertion
     assert after.reason == "already_terminal"  # noqa: S101 pytest assertion
 
@@ -123,8 +123,8 @@ async def test_cancel_idempotency_no_double_cancel(
 ) -> None:
     opts = await provider.discover(_INTENT)
     draft = await provider.prepare(opts[0].option_id)
-    booking = await provider.confirm(draft.draft_id, idempotency_key="K-conf")
-    b1 = await provider.cancel(booking.booking_id, idempotency_key="K-cancel")
-    b2 = await provider.cancel(booking.booking_id, idempotency_key="K-cancel")
+    booking = await provider.confirm(draft, idempotency_key="K-conf")
+    b1 = await provider.cancel(booking, idempotency_key="K-cancel")
+    b2 = await provider.cancel(b1, idempotency_key="K-cancel")
     assert b1.booking_id == b2.booking_id  # noqa: S101 pytest assertion
     assert b2.status == "cancelled"  # noqa: S101 pytest assertion

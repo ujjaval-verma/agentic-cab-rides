@@ -31,7 +31,14 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import confirm_idempotency_key
-from agentic_cab.core.types import Booking, BookingStatus, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    Draft,
+    Money,
+    Option,
+    RideOptionDetails,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -88,9 +95,6 @@ def test_finalised_key_recalled_across_store_instances(tmp_path: Path) -> None:
     store_a = _make_store(db_path)
     booking = _booking()
     # Draft FK is required — insert a minimal draft row via store_a.
-
-    from agentic_cab.core.types import Draft
-
     draft = Draft(
         draft_id=booking.draft_id,
         option_snapshot=booking.summary,
@@ -175,7 +179,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     clock = FrozenClock(start=datetime(2026, 5, 20, 12, 0, tzinfo=UTC))
     store_a = _make_store(db_path)
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    sim_a = UberSimAdapter(store=store_a, clock=clock, rng_seed=42)
+    sim_a = UberSimAdapter(clock=clock, rng_seed=42)
 
     geocodes = GeocodeLedger()
     d_args = seed_stops(geocodes)
@@ -217,6 +221,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     p1 = await prepare_booking(
         PrepareArgs(option_id=d1["options"][0]["option_id"]),
         provider=sim_a,
+        store=store_a,
         log=log,
         clock=clock,
         session_id="S",
@@ -241,15 +246,15 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     # Instance B reads the same SQLite file; p1["draft_id"] draft is still unconsumed
     # and no intent_hash was stored on the booking, so the recall path fires.
     store_b = _make_store(db_path)
-    sim_b = UberSimAdapter(store=store_b, clock=clock, rng_seed=42)
+    sim_b = UberSimAdapter(clock=clock, rng_seed=42)
 
     provider_confirm_called = False
     original_confirm = sim_b.confirm
 
-    async def _spy_confirm(draft_id: str, *, idempotency_key: str) -> object:
+    async def _spy_confirm(draft: Draft, *, idempotency_key: str) -> object:
         nonlocal provider_confirm_called
         provider_confirm_called = True
-        return await original_confirm(draft_id, idempotency_key=idempotency_key)
+        return await original_confirm(draft, idempotency_key=idempotency_key)
 
     sim_b.confirm = _spy_confirm  # type: ignore[method-assign]
 

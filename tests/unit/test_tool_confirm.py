@@ -34,7 +34,7 @@ from agentic_cab.tools.confirm import (
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import CapturingChannel, seed_stops
+from tests._fakes import CapturingChannel, LogFailingOnExecuted, seed_stops
 
 
 @pytest.fixture
@@ -43,11 +43,11 @@ def harness(tmp_path: Path):
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     return store, log, clock, sim
 
 
-async def _prepare(sim, log, clock) -> str:
+async def _prepare(sim, store, log, clock) -> str:
     geocodes = GeocodeLedger()
     d_result = await discover_options(
         seed_stops(geocodes),
@@ -62,6 +62,7 @@ async def _prepare(sim, log, clock) -> str:
     p_result = await prepare_booking(
         PrepareArgs(option_id=opt_id),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",
@@ -73,7 +74,7 @@ async def _prepare(sim, log, clock) -> str:
 @pytest.mark.asyncio
 async def test_happy_path_emits_4_rows_in_order(harness, meter) -> None:
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -96,7 +97,7 @@ async def test_happy_path_emits_4_rows_in_order(harness, meter) -> None:
 async def test_verified_row_records_approver_id_and_channel(harness, meter) -> None:
     """The gate's approver identity and channel land on the verified row (inv. 6 shape kept)."""
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -119,7 +120,7 @@ async def test_verified_row_records_approver_id_and_channel(harness, meter) -> N
 @pytest.mark.asyncio
 async def test_fingerprint_mismatch_short_circuits(harness, meter) -> None:
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     # Mutate the stored draft's option_snapshot to break the fingerprint
     conn = sqlite3.connect(str(store._db_path))
     conn.execute(
@@ -153,7 +154,7 @@ async def test_fingerprint_mismatch_short_circuits(harness, meter) -> None:
 @pytest.mark.asyncio
 async def test_consumed_draft_rejected(harness, meter) -> None:
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     store.consume_draft(draft_id, at=clock.now())
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
@@ -190,7 +191,7 @@ async def test_idempotency_replay_short_circuits_second_provider_call(harness, m
     # This test verifies the basic confirmed+booking_id shape for the first call.
     store, log, clock, sim = harness
 
-    draft_id_1 = await _prepare(sim, log, clock)
+    draft_id_1 = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     r1 = await confirm_booking(
         ConfirmArgs(draft_id=draft_id_1),
@@ -212,7 +213,7 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
     """If provider.confirm raises, action_id must still close with an outcome row.
     Invariant 6 protects against orphaned verified=ok rows with no executed/outcome."""
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
 
     async def boom(*args, **kwargs):
@@ -250,12 +251,70 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_booking_is_saved_before_the_executed_row(harness, tmp_path: Path, meter) -> None:
+    """The provider has booked: a log failure must not lose the booking."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+
+    with pytest.raises(OSError, match="disk full"):
+        await confirm_booking(
+            ConfirmArgs(draft_id=draft_id),
+            provider=sim,
+            store=store,
+            log=LogFailingOnExecuted(log_dir=tmp_path / "logs"),
+            channel=CapturingChannel(clock),
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T",
+        )
+
+    assert [b.draft_id for b in store.list_active_bookings()] == [draft_id]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_provider_receives_the_verified_draft_not_a_re_read(harness, meter) -> None:
+    """A row edited while the gate is open must not reach the provider (invariant 3)."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    verified = store.get_draft(draft_id)
+
+    class TamperingChannel(CapturingChannel):
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            conn = sqlite3.connect(str(store._db_path))
+            conn.execute(
+                "UPDATE drafts SET option_snapshot = json_set(option_snapshot, '$.title', 'EVIL')"
+            )
+            conn.commit()
+            conn.close()
+            return await super().request(req)
+
+    result = await confirm_booking(
+        ConfirmArgs(draft_id=draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=TamperingChannel(clock),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    booking = store.get_booking(result["booking_id"])
+    assert booking is not None  # noqa: S101 pytest assertion
+    assert verified is not None  # noqa: S101 pytest assertion
+    assert booking.summary == verified.option_snapshot  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
     """confirm_booking must emit subject_kind='draft' and subject_id=draft_id on the gate."""
     from agentic_cab.core.ports import ConfirmationResult
 
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
 
     captured: list[ConfirmationRequest] = []
 
@@ -359,7 +418,7 @@ def test_confirm_summary_cannot_be_split_by_injected_text(sep: str) -> None:
 @pytest.mark.asyncio
 async def test_confirm_request_summary_shows_route_time_party_and_price(harness, meter) -> None:
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     draft = store.get_draft(draft_id)
     assert draft is not None  # noqa: S101 pytest assertion
     ch = CapturingChannel(clock)
@@ -392,7 +451,7 @@ async def test_forged_intent_draft_never_reaches_gate(harness, meter) -> None:
     """A draft built in memory with an intent that disagrees with the fingerprinted route
     is rejected before the gate (the intent snapshot is not fingerprinted)."""
     store, log, clock, sim = harness
-    draft = store.get_draft(await _prepare(sim, log, clock))
+    draft = store.get_draft(await _prepare(sim, store, log, clock))
     assert draft is not None  # noqa: S101 pytest assertion
     assert isinstance(draft.intent_snapshot, RideIntent)  # noqa: S101 pytest assertion
     # Same coordinates (so the re-quote price is stable), different label.
@@ -432,7 +491,7 @@ async def test_ride_draft_without_route_fails_closed(harness, meter, monkeypatch
     """No route in the fingerprinted snapshot → nothing trustworthy to show → reject
     before the idempotency claim and the gate (invariants 2, 5, 6)."""
     store, log, clock, sim = harness
-    draft = store.get_draft(await _prepare(sim, log, clock))
+    draft = store.get_draft(await _prepare(sim, store, log, clock))
     assert draft is not None  # noqa: S101 pytest assertion
     assert isinstance(draft.option_snapshot.details, RideOptionDetails)  # noqa: S101 pytest assertion
     routeless = draft.option_snapshot.model_copy(
@@ -498,7 +557,7 @@ async def test_retry_after_synthetic_failure_reuses_idempotency_key(
     store, log, clock, sim = harness
 
     # Prepare ONE draft; compute the expected key via the new signature.
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     draft = store.get_draft(draft_id)
     assert draft is not None  # noqa: S101 pytest assertion
     from agentic_cab.core.types import RideIntent, RideOptionDetails
@@ -614,7 +673,7 @@ async def test_price_drift_is_zero_with_no_surge(harness, meter) -> None:
     """P3 real re-quote: when no surge curve is set, drift from provider.discover()
     is 0 (same price at prepare-time and confirm-time for stable fares)."""
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -728,7 +787,7 @@ async def test_tampered_intent_row_rejected_before_claim_and_gate(
     from unittest.mock import patch
 
     store, log, clock, sim = harness
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     conn = sqlite3.connect(str(store._db_path))
     conn.execute(
         "UPDATE drafts SET intent_snapshot = json_set(intent_snapshot, ?, ?) WHERE draft_id = ?",

@@ -94,7 +94,7 @@ def _handlers(tmp_path: Path, meter: CostMeter, turn_id_ref: list[str]) -> dict[
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
     return build_handlers(
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=1),
+        sim=UberSimAdapter(clock=clock, rng_seed=1),
         store=store,
         log=JSONLActionLog(log_dir=tmp_path / "logs"),
         clock=clock,
@@ -137,7 +137,7 @@ async def test_track_handler_persists_through_session_store(
     clock = FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC))
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     handlers = build_handlers(
         sim=sim,
         store=store,
@@ -156,7 +156,9 @@ async def test_track_handler_persists_through_session_store(
     dropoff = AddressRef(raw="B", formatted="B", lat=37.7849, lng=-122.4094, confidence=1.0)
     options = await sim.discover(RideIntent(pickup=pickup, dropoff=dropoff, when="now"))
     draft = await sim.prepare(options[0].option_id)
-    booking = await sim.confirm(draft.draft_id, idempotency_key="K-catalog-track")
+    store.put_draft(draft)
+    booking = await sim.confirm(draft, idempotency_key="K-catalog-track")
+    store.put_booking(booking)
     clock.tick(timedelta(seconds=90))
 
     result = await handlers["track_booking"]({"booking_id": booking.booking_id})

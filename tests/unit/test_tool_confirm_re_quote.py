@@ -36,12 +36,13 @@ def _harness(
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=_START)
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1, surge_curve=surge_curve)
+    sim = UberSimAdapter(clock=clock, rng_seed=1, surge_curve=surge_curve)
     return store, log, clock, sim
 
 
 async def _discover_prepare(
     sim: UberSimAdapter,
+    store: SqliteStateStore,
     log: JSONLActionLog,
     clock: FrozenClock,
     vehicle_class: str = "uberx",
@@ -60,6 +61,7 @@ async def _discover_prepare(
     p_result = await prepare_booking(
         PrepareArgs(option_id=opt["option_id"]),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",
@@ -72,7 +74,7 @@ async def _discover_prepare(
 async def test_re_quote_within_threshold_proceeds(tmp_path: Path, meter) -> None:
     """Without surge, discover returns same price at prepare and confirm → proceeds."""
     store, log, clock, sim = _harness(tmp_path)
-    draft_id = await _discover_prepare(sim, log, clock)
+    draft_id = await _discover_prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -110,7 +112,7 @@ async def test_re_quote_above_threshold_returns_price_changed_with_new_draft(
         force_surge_on_confirm=True,
     )
     store, log, clock, sim = _harness(tmp_path, surge_curve=surge)
-    draft_id = await _discover_prepare(sim, log, clock)
+    draft_id = await _discover_prepare(sim, store, log, clock)
     # Channel would approve, but price_changed must short-circuit before gating
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
 
@@ -151,6 +153,23 @@ async def test_re_quote_above_threshold_returns_price_changed_with_new_draft(
     outcome = next(r for r in rows if r["kind"] == "outcome")
     assert outcome["status"] == "price_changed"  # noqa: S101 pytest assertion
 
+    # The replacement draft is saved, so the agent can confirm it at the new price.
+    new_draft = store.get_draft(result["new_draft_id"])
+    assert new_draft is not None  # noqa: S101 pytest assertion
+    assert new_draft.option_snapshot.price.amount_cents == result["new_price_cents"]  # noqa: S101 pytest assertion
+    second = await confirm_booking(
+        ConfirmArgs(draft_id=result["new_draft_id"]),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+    )
+    assert second["status"] == "confirmed"  # noqa: S101 pytest assertion
+
 
 @pytest.mark.asyncio
 async def test_re_quote_drift_recorded_in_verified_checks_within_threshold(
@@ -159,7 +178,7 @@ async def test_re_quote_drift_recorded_in_verified_checks_within_threshold(
 ) -> None:
     """Under-threshold drift is recorded in verified.checks even when proceeding."""
     store, log, clock, sim = _harness(tmp_path)
-    draft_id = await _discover_prepare(sim, log, clock)
+    draft_id = await _discover_prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -244,7 +263,7 @@ async def test_price_drift_stub_test_is_now_a_real_call(tmp_path: Path, meter) -
     call (value is deterministic: 0 drift for no-surge scenario).
     """
     store, log, clock, sim = _harness(tmp_path)
-    draft_id = await _discover_prepare(sim, log, clock)
+    draft_id = await _discover_prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
