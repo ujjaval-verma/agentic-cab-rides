@@ -7,7 +7,7 @@ required schema field, or a non-list `user_turns`.  Runs in
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,6 +15,7 @@ import yaml
 
 from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, RouteStop
 from agentic_cab.scenarios.invariants import CHECKERS
+from agentic_cab.scenarios.runner import turn_advance
 from agentic_cab.tools.cancel import cancel_summary
 from agentic_cab.tools.confirm import confirm_summary
 
@@ -178,6 +179,31 @@ def test_scenario_cancel_rules_match_cancel_summary(scenario_path: Path) -> None
     assert _is_cancel_rule(first), (  # noqa: S101 pytest assertion
         f"{scenario_path.name}: a non-cancel rule matches the cancel prompt first: {first!r}"
     )
+
+
+@pytest.mark.parametrize("scenario_path", _PATHS, ids=_scenario_ids(_PATHS))
+def test_scenario_clock_advances_are_valid(scenario_path: Path) -> None:
+    """`clock.advance_before_turn`, when present, maps a user_turns index to seconds >= 0."""
+    scn = yaml.safe_load(scenario_path.read_text())
+    advances = scn["clock"].get("advance_before_turn")
+    if advances is None:
+        return
+    assert isinstance(advances, dict), f"{scenario_path.name}: must be a mapping"  # noqa: S101 pytest assertion
+    n_turns = len(scn["user_turns"])
+    for idx, seconds in advances.items():
+        bad_idx = f"{scenario_path.name}: {idx!r} is not a valid user_turns index"
+        assert type(idx) is int, bad_idx  # noqa: S101 pytest assertion
+        assert 0 <= idx < n_turns, bad_idx  # noqa: S101 pytest assertion
+        bad_secs = f"{scenario_path.name}: turn {idx} advance must be non-negative int seconds"
+        assert type(seconds) is int, bad_secs  # noqa: S101 pytest assertion
+        assert seconds >= 0, bad_secs  # noqa: S101 pytest assertion
+
+
+def test_turn_advance_reads_clock_advance_before_turn() -> None:
+    scn = {"clock": {"start": "2026-05-19T12:00:00+00:00", "advance_before_turn": {2: 90}}}
+    assert turn_advance(scn, 2) == timedelta(seconds=90)  # noqa: S101 pytest assertion
+    assert turn_advance(scn, 0) == timedelta(0)  # noqa: S101 pytest assertion
+    assert turn_advance({"clock": {"start": "x"}}, 1) == timedelta(0)  # noqa: S101 pytest assertion
 
 
 def test_scenarios_dir_is_nonempty() -> None:

@@ -13,8 +13,24 @@ def _by_action(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     return groups
 
 
+def _lookup(row: dict[str, Any], key: str) -> Any:
+    """`row[key]`, or a dotted path into nested dicts (`"checks.fee_cents"`); None if absent.
+
+    An exact top-level key wins, so flat keys behave as they always have.
+    """
+    if key in row:
+        return row[key]
+    value: Any = row
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
 def check_action_log_contains(rows: list[dict[str, Any]], where: dict[str, Any]) -> bool:
-    return any(all(r.get(k) == v for k, v in where.items()) for r in rows)
+    """Some row matches every `where` entry; keys may be dotted paths into nested dicts."""
+    return any(all(_lookup(r, k) == v for k, v in where.items()) for r in rows)
 
 
 def check_four_row_pattern(rows: list[dict[str, Any]], tool: str) -> bool:
