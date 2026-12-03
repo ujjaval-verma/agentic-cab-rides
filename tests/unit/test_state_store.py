@@ -197,6 +197,27 @@ def test_update_booking_status_cas_loses_race_to_cancel(store: SqliteStateStore)
     assert _event_rows(store, "B1") == []  # noqa: S101 pytest assertion
 
 
+def test_update_booking_status_cas_matches_legacy_alias(store: SqliteStateStore) -> None:
+    """A raw legacy `en_route` row reads as driver_arriving, so the CAS must match it."""
+    store.put_draft(_draft())
+    store.put_booking(_booking())
+    store._conn.execute("UPDATE bookings SET status = 'en_route' WHERE booking_id = 'B1'")
+    store._conn.commit()
+
+    applied = store.update_booking_status(
+        "B1",
+        BookingStatus.IN_PROGRESS,
+        _status_event(),
+        expected_status=BookingStatus.DRIVER_ARRIVING,
+    )
+
+    assert applied is True  # noqa: S101 pytest assertion
+    got = store.get_booking("B1")
+    assert got is not None  # noqa: S101 pytest assertion
+    assert got.status is BookingStatus.IN_PROGRESS  # noqa: S101 pytest assertion
+    assert len(_event_rows(store, "B1")) == 1  # noqa: S101 pytest assertion
+
+
 def test_update_booking_status_without_expected_is_unconditional(store: SqliteStateStore) -> None:
     store.put_draft(_draft())
     store.put_booking(_booking().model_copy(update={"status": BookingStatus.CANCELLED}))

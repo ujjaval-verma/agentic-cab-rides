@@ -210,13 +210,18 @@ class SqliteStateStore:
         With ``expected_status`` this is a compare-and-set: the row changes only if its
         stored status still equals ``expected_status`` (a track that lost a race to a
         cancel must not resurrect the booking). The event row is written only when the
-        status row changed. Returns whether it did.
+        status row changed. Returns whether it did. A legacy row whose word maps to
+        ``expected_status`` on read (see ``_LEGACY_STATUS``) matches too.
         """
         sql = "UPDATE bookings SET status = ?, updated_at = ? WHERE booking_id = ?"
         params: tuple[str, ...] = (status.value, event.ts.isoformat(), booking_id)
         if expected_status is not None:
-            sql += " AND status = ?"
-            params = (*params, expected_status.value)
+            accepted = (
+                expected_status.value,
+                *(word for word, mapped in _LEGACY_STATUS.items() if mapped is expected_status),
+            )
+            sql += f" AND status IN ({', '.join('?' * len(accepted))})"
+            params = (*params, *accepted)
         with self._write() as conn:
             cur = conn.execute(sql, params)
             if cur.rowcount != 1:
