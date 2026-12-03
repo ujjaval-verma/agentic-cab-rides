@@ -56,6 +56,18 @@ class SqliteStateStore:
             with self._conn:
                 yield self._conn
 
+    def close(self: Self) -> None:
+        """Close the connection (under the write lock when present); a second call is a no-op.
+
+        Lifecycle only, so not part of the `StateStore` port: the owner that built
+        the store (e.g. the web app's lifespan) closes it on shutdown.
+        """
+        if self._write_lock is not None:
+            with self._write_lock:
+                self._conn.close()
+        else:
+            self._conn.close()
+
     @property
     def db_path(self: Self) -> Path:
         """Read-only path to the underlying SQLite database file."""
