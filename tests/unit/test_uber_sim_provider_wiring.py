@@ -140,12 +140,12 @@ async def test_track_uses_state_machine(tmp_path: Path) -> None:
     booking = await sim.confirm(draft.draft_id, idempotency_key="K1")
 
     # At t=0 booking is newly confirmed; state machine should yield 'requested'
-    tracked0 = await sim.track(booking.booking_id)
+    tracked0 = await sim.track(booking)
     assert tracked0.status == "requested"  # noqa: S101 pytest assertion
 
     # Advance clock past matched threshold
     clock.tick(timedelta(seconds=35))
-    tracked1 = await sim.track(booking.booking_id)
+    tracked1 = await sim.track(booking)
     assert tracked1.status == "matched"  # noqa: S101 pytest assertion
 
 
@@ -164,5 +164,5 @@ async def test_force_no_availability_keeps_tracking_in_requested(tmp_path: Path)
     booking = await sim.confirm(draft.draft_id, idempotency_key="K2")
 
     clock.tick(timedelta(hours=2))  # well past completion
-    tracked = await sim.track(booking.booking_id)
+    tracked = await sim.track(booking)
     assert tracked.status == "requested"  # noqa: S101 pytest assertion

@@ -143,11 +143,8 @@ class MockAppointmentProvider:
         self._idempotency[idempotency_key] = booking
         return booking
 
-    async def track(self: Self, booking_id: str) -> Booking:
-        b = self._bookings.get(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking_id: {booking_id!r}")
-        return b
+    async def track(self: Self, booking: Booking) -> Booking:
+        return booking  # appointments have no lifecycle to simulate
 
     async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
         # Same shared policy as every provider; bookings here never leave `requested`,

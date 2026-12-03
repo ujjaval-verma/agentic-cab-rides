@@ -58,7 +58,7 @@ class _StubProvider:
     async def confirm(self, draft_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def track(self, booking_id: str) -> Booking:
+    async def track(self, booking: Booking) -> Booking:
         return self._result
 
     async def cancel(self, booking: Booking, idempotency_key: str) -> Booking:
@@ -151,9 +151,20 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
 async def test_every_row_kind_carries_tool_field_track(tmp_path: Path) -> None:
     """Both rows emitted by track_booking carry tool='track_booking'."""
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    provider = _StubProvider(_make_booking("BID-TRACK"))
+    booking = _make_booking("BID-TRACK")
+    provider = _StubProvider(booking)
     store = SqliteStateStore(db_path=tmp_path / "s.db")
     store.apply_schema()
+    store.put_draft(
+        Draft(
+            draft_id=booking.draft_id,
+            option_snapshot=booking.summary,
+            fingerprint="f" * 64,
+            created_at=_EXPIRES,
+            expires_at=_EXPIRES,
+        )
+    )
+    store.put_booking(booking)
 
     result = await track_booking(
         TrackArgs(booking_id="BID-TRACK"),

@@ -60,7 +60,7 @@ class _StubProvider:
     async def confirm(self, draft_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def track(self, booking_id: str) -> Booking:
+    async def track(self, booking: Booking) -> Booking:
         return self._booking
 
     async def cancel(self, booking: Booking, idempotency_key: str) -> Booking:
@@ -109,7 +109,7 @@ class _StubStore:
         raise NotImplementedError
 
     def get_booking(self, booking_id: str) -> Booking | None:
-        return None
+        return self._booking
 
     def update_booking_status(
         self,

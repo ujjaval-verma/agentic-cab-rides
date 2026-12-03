@@ -138,7 +138,7 @@ async def test_quote_cancel_fee_is_typed_and_never_raises(
     draft = await provider.prepare(options[0].option_id)
     booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-quote-setup")
 
-    tracked = await provider.track(booking.booking_id)
+    tracked = await provider.track(booking)
     quote = await provider.quote_cancel_fee(booking)
     assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
     assert quote.booking_id == booking.booking_id  # noqa: S101 pytest assertion

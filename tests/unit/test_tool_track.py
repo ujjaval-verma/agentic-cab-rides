@@ -39,6 +39,7 @@ class _StubProvider:
 
     def __init__(self, result: Booking | Exception) -> None:
         self._result = result
+        self.tracked: list[Booking] = []
 
     async def discover(self, intent: Intent) -> list[Option]:
         return []
@@ -49,7 +50,8 @@ class _StubProvider:
     async def confirm(self, draft_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def track(self, booking_id: str) -> Booking:
+    async def track(self, booking: Booking) -> Booking:
+        self.tracked.append(booking)
         if isinstance(self._result, Exception):
             raise self._result
         return self._result
@@ -99,7 +101,7 @@ async def test_happy_path_returns_booking_dict(tmp_path: Path) -> None:
     result = await track_booking(
         args,
         provider=provider,
-        store=_real_store(tmp_path, None),
+        store=_real_store(tmp_path, BookingStatus.DRIVER_ARRIVING),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S1",
@@ -124,13 +126,13 @@ async def test_happy_path_returns_booking_dict(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_emits_requested_then_outcome_only(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    provider = _StubProvider(_make_booking())
+    provider = _StubProvider(_make_booking("BID-002"))
     args = TrackArgs(booking_id="BID-002")
 
     await track_booking(
         args,
         provider=provider,
-        store=_real_store(tmp_path, None),
+        store=_real_store(tmp_path, BookingStatus.DRIVER_ARRIVING, "BID-002"),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S2",
@@ -165,7 +167,7 @@ async def test_runner_kwargs_with_clock_no_type_error(tmp_path: Path) -> None:
     result = await track_booking(
         TrackArgs(booking_id="BID-REG"),
         provider=provider,
-        store=_real_store(tmp_path, None),
+        store=_real_store(tmp_path, BookingStatus.DRIVER_ARRIVING, "BID-REG"),
         log=log,
         clock=_FROZEN_CLOCK,
         session_id="S-REG",
@@ -181,12 +183,14 @@ async def test_runner_kwargs_with_clock_no_type_error(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _real_store(tmp_path: Path, status: BookingStatus | None) -> SqliteStateStore:
-    """A real store holding BID-001 at `status` (or no booking at all when None)."""
+def _real_store(
+    tmp_path: Path, status: BookingStatus | None, booking_id: str = "BID-001"
+) -> SqliteStateStore:
+    """A real store holding `booking_id` at `status` (or no booking at all when None)."""
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
     if status is not None:
-        booking = _make_booking("BID-001")
+        booking = _make_booking(booking_id)
         store.put_draft(
             Draft(
                 draft_id=booking.draft_id,
@@ -317,15 +321,29 @@ async def test_track_provider_error_leaves_store_untouched(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_track_booking_absent_from_store_returns_result_writes_nothing(
+async def test_track_passes_the_stored_booking_to_the_provider(tmp_path: Path) -> None:
+    store = _real_store(tmp_path, BookingStatus.REQUESTED)
+    stored = store.get_booking("BID-001")
+    provider = _StubProvider(_make_booking("BID-001"))
+
+    await _track(store, provider, JSONLActionLog(log_dir=tmp_path / "logs"))
+
+    assert provider.tracked == [stored]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_track_booking_absent_from_store_errors_without_calling_provider(
     tmp_path: Path,
 ) -> None:
     store = _real_store(tmp_path, None)
     log = JSONLActionLog(log_dir=tmp_path / "logs")
+    provider = _StubProvider(_make_booking("BID-001"))
 
-    result = await _track(store, _StubProvider(_make_booking("BID-001")), log)
+    result = await _track(store, provider, log)
 
-    assert result["status"] == "driver_arriving"  # noqa: S101 pytest assertion
+    assert result == {"status": "error", "error": "unknown booking: BID-001"}  # noqa: S101 pytest assertion
+    assert [r["kind"] for r in log.read("S-P")] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert provider.tracked == []  # noqa: S101 pytest assertion
     assert store.get_booking("BID-001") is None  # noqa: S101 pytest assertion
     assert _events(store) == []  # noqa: S101 pytest assertion
 
@@ -346,7 +364,7 @@ async def test_unknown_booking_returns_error_dict_no_raise(tmp_path: Path) -> No
         turn_id="T3",
     )
 
-    assert result == {"status": "error", "error": "unknown booking"}  # noqa: S101 pytest assertion
+    assert result == {"status": "error", "error": "unknown booking: BID-MISSING"}  # noqa: S101 pytest assertion
 
     rows = log.read("S3")
     assert len(rows) == 2  # noqa: S101 pytest assertion
@@ -354,5 +372,5 @@ async def test_unknown_booking_returns_error_dict_no_raise(tmp_path: Path) -> No
     assert requested["kind"] == "requested"  # noqa: S101 pytest assertion
     assert outcome["kind"] == "outcome"  # noqa: S101 pytest assertion
     assert outcome["status"] == "error"  # noqa: S101 pytest assertion
-    assert outcome["error"] == "unknown booking"  # noqa: S101 pytest assertion
+    assert outcome["error"] == "unknown booking: BID-MISSING"  # noqa: S101 pytest assertion
     assert outcome["result"] is None  # noqa: S101 pytest assertion

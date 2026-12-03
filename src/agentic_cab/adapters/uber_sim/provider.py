@@ -200,12 +200,9 @@ class UberSimAdapter:
         self._booking_created_at[booking.booking_id] = now
         return booking
 
-    async def track(self: Self, booking_id: str) -> Booking:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        created_at = self._booking_created_at.get(booking_id, self._clock.now())
-        return advance(b, self._clock, self._availability, created_at)
+    async def track(self: Self, booking: Booking) -> Booking:
+        created_at = self._booking_created_at.get(booking.booking_id, self._clock.now())
+        return advance(booking, self._clock, self._availability, created_at)
 
     async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
         return quote_for_status(booking.booking_id, booking.status)
