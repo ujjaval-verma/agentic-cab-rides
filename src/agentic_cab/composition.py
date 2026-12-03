@@ -337,13 +337,16 @@ class WebDependencies:
             _log.exception("web.deps.close_failed", resource="store")
 
 
+def _web_geocode_cache(settings: RuntimeSettings) -> GeocodeCache:
+    """Live cache writable under the data dir; fixtures are read-only. Creates the cache dir."""
+    return GeocodeCache(
+        cache_dir=settings.geocode_cache_dir, read_only_dirs=(settings.geocode_fixtures_dir,)
+    )
+
+
 def build_web_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
     """The web geocoder: live cache writable under the data dir; fixtures are read-only."""
-    return build_geocoder(
-        cache_dir=settings.geocode_cache_dir,
-        read_only_dirs=(settings.geocode_fixtures_dir,),
-        http=http,
-    )
+    return NominatimGeocoder(cache=_web_geocode_cache(settings), http=http)
 
 
 def _default_http_client() -> httpx.AsyncClient:
@@ -362,12 +365,16 @@ def build_web_dependencies(
     `Anthropic()` (which makes no request until a turn runs). The geocoder uses
     the same HTTP client, so the app has one Nominatim throttle for all its
     sessions. The store allows cross-thread use and its schema is applied once.
-    If a later step fails, what was already opened is closed before the error
-    propagates (the HTTP client is built last, so it never needs an await here).
+    Every step that can fail (schema, the geocode cache and action log dirs, the
+    model client) runs before the HTTP client is built; if one fails, the store
+    and model client already opened are closed before the error propagates. The
+    HTTP client comes last, so it is never left open and never needs an await here.
     """
     store = SqliteStateStore(db_path=settings.data_dir / "state.db", check_same_thread=False)
     try:
         store.apply_schema()
+        geocode_cache = _web_geocode_cache(settings)
+        action_log = JSONLActionLog(log_dir=settings.log_dir)
         model_client = (model_client_factory or Anthropic)()
     except BaseException:
         store.close()
@@ -381,9 +388,9 @@ def build_web_dependencies(
     return WebDependencies(
         store=store,
         http=http,
-        geocoder=build_web_geocoder(settings, http=http),
+        geocoder=NominatimGeocoder(cache=geocode_cache, http=http),
         model_client=model_client,
-        action_log=JSONLActionLog(log_dir=settings.log_dir),
+        action_log=action_log,
     )
 
 

@@ -261,6 +261,40 @@ async def test_web_dependencies_aclose_continues_past_a_failing_close(tmp_path: 
         deps.store.list_active_bookings()
 
 
+@pytest.mark.parametrize("failing", ["GeocodeCache", "JSONLActionLog"])
+def test_web_dependencies_leave_nothing_open_when_a_mkdir_step_fails(
+    tmp_path: Path, failing: str
+) -> None:
+    made_http: list[httpx.AsyncClient] = []
+    made_models: list[MagicMock] = []
+    closed_stores: list[SqliteStateStore] = []
+    real_close = SqliteStateStore.close
+
+    def _http() -> httpx.AsyncClient:
+        made_http.append(_mock_http())
+        return made_http[-1]
+
+    def _model() -> MagicMock:
+        made_models.append(MagicMock())
+        return made_models[-1]
+
+    def _close(self: SqliteStateStore) -> None:
+        closed_stores.append(self)
+        real_close(self)
+
+    with (
+        patch(f"agentic_cab.composition.{failing}", side_effect=PermissionError("denied")),
+        patch.object(SqliteStateStore, "close", _close),
+        pytest.raises(PermissionError, match="denied"),
+    ):
+        build_web_dependencies(_settings(tmp_path), http_factory=_http, model_client_factory=_model)
+
+    assert len(closed_stores) == 1  # noqa: S101 pytest assertion
+    assert all(c.is_closed for c in made_http)  # noqa: S101 pytest assertion
+    for model in made_models:
+        model.close.assert_called_once_with()
+
+
 def test_new_web_session_adapters_are_fresh_per_session(tmp_path: Path) -> None:
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
