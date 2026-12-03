@@ -13,7 +13,7 @@ import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -26,6 +26,10 @@ from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.web.app import _sessions, create_app
 from agentic_cab.web.channel import WebConfirmationChannel
 from tests._fakes import api_runtime
+
+if TYPE_CHECKING:
+    # starlette's `TestClient` is typed on httpx2, which it brings in itself.
+    import httpx2
 
 _BASE_URL = "http://127.0.0.1:8000"
 _OWN_ORIGIN = _BASE_URL
@@ -81,7 +85,7 @@ def _mint(client: TestClient, headers: dict[str, str] | None = None) -> str:
     return response.json()["session_id"]
 
 
-def _post(client: TestClient, route: str, headers: dict[str, str]) -> Any:
+def _post(client: TestClient, route: str, headers: dict[str, str]) -> httpx2.Response:
     """POST to one of the three state-changing routes, with a valid session where needed."""
     if route == "sessions":
         return client.post("/sessions", headers=headers)

@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -38,6 +38,10 @@ from agentic_cab.web.app import (
     create_app,
 )
 from agentic_cab.web.sse import SessionEventBus
+
+if TYPE_CHECKING:
+    # starlette's `TestClient` is typed on httpx2, which it brings in itself.
+    import httpx2
 from tests._fakes import api_runtime
 from tests.unit._web_helpers import await_pending as _await_pending
 from tests.unit._web_helpers import await_subscribers
@@ -260,7 +264,7 @@ def _mint(client: TestClient) -> str:
     return response.json()["session_id"]
 
 
-def _call(client: TestClient, route: str, sid: str) -> Any:
+def _call(client: TestClient, route: str, sid: str) -> httpx2.Response:
     if route == "chat":
         return client.post("/chat", json={"session_id": sid, "message": "hi"})
     if route == "events":
