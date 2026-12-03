@@ -15,7 +15,7 @@ Algorithm:
   4. Derive intent-bound idempotency key (intent_hash, generation, nonce); claim_or_recall.
   5. Gate via ConfirmationChannel; abort on decline (invariant 2).
   6. Emit verified row (ok).
-  7. Execute provider.confirm(); emit executed row.
+  7. Execute provider.confirm() on the verified draft; put_booking; emit executed row.
   8. consume_draft + finalize_idempotency + set_booking_intent_hash; emit outcome row.
 
 Four-row log pattern (invariant 6):
@@ -514,7 +514,10 @@ async def confirm_booking(
 
     # 7 + 8. Execute + persist (try/except so the action_id always closes)
     try:
-        booking = await provider.confirm(draft.draft_id, idempotency_key=key)
+        booking = await provider.confirm(draft, idempotency_key=key)
+        # Saved first, so a failure below never loses a ride the provider has booked, and
+        # finalize_idempotency never records a booking a recall could not find.
+        store.put_booking(booking)
         log.emit(
             {
                 "ts": clock.now().isoformat(),

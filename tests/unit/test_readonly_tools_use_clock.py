@@ -57,7 +57,7 @@ class _StubProvider:
     async def prepare(self, option_id: str) -> Draft:
         raise NotImplementedError
 
-    async def confirm(self, draft_id: str, idempotency_key: str) -> Booking:
+    async def confirm(self, draft: Draft, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
     async def track(self, booking: Booking) -> Booking:

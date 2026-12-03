@@ -174,11 +174,7 @@ class UberSimAdapter:
         self._any_draft_prepared = True  # signal re-quote context for subsequent discover calls
         return draft
 
-    async def confirm(self: Self, draft_id: str, idempotency_key: str) -> Booking:
-        draft = self._store.get_draft(draft_id)
-        if draft is None:
-            raise ValueError(f"unknown draft: {draft_id}")
-
+    async def confirm(self: Self, draft: Draft, idempotency_key: str) -> Booking:
         # Re-price with on_confirm=True to surface any force_surge_on_confirm spike.
         # The caller (tools/confirm.py) handles drift detection; we just record it.
         now = self._clock.now()
@@ -191,12 +187,11 @@ class UberSimAdapter:
 
         booking = Booking(
             booking_id="bk-" + idempotency_key[:8],
-            draft_id=draft_id,
+            draft_id=draft.draft_id,
             status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
-        self._store.put_booking(booking)
         self._booking_created_at[booking.booking_id] = now
         return booking
 

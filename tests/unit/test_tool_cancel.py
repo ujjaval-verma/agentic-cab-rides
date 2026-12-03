@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -33,7 +32,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import LogFailingOnExecuted, seed_stops
 
 
 @pytest.fixture
@@ -662,15 +661,6 @@ async def test_cancel_booking_gone_after_gate_rejects_and_releases_claim(
     assert store.claim_or_recall(key, scope="cancel").status == "new"  # noqa: S101 pytest assertion
 
 
-class _LogFailingOnExecuted(JSONLActionLog):
-    """Raises when the `executed` row is emitted; every other row is written."""
-
-    def emit(self, row: dict[str, Any]) -> None:
-        if row["kind"] == "executed":
-            raise OSError("disk full")
-        super().emit(row)
-
-
 @pytest.mark.asyncio
 async def test_cancelled_booking_is_saved_before_the_executed_row(
     harness, tmp_path: Path, meter
@@ -684,7 +674,7 @@ async def test_cancelled_booking_is_saved_before_the_executed_row(
             CancelArgs(booking_id=booking_id),
             provider=sim,
             store=store,
-            log=_LogFailingOnExecuted(log_dir=tmp_path / "logs"),
+            log=LogFailingOnExecuted(log_dir=tmp_path / "logs"),
             channel=_SpyChannel(clock),
             clock=clock,
             meter=meter,

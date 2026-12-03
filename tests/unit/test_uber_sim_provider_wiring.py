@@ -120,7 +120,7 @@ async def test_confirm_final_price_uses_surge_on_confirm(tmp_path: Path) -> None
     price_at_discover = uberx.price.amount_cents
 
     draft = await sim.prepare(uberx.option_id)
-    await sim.confirm(draft.draft_id, idempotency_key="K-surge")
+    await sim.confirm(draft, idempotency_key="K-surge")
     # last_confirm_price_cents is set by confirm() after re-pricing with on_confirm=True
     confirm_price_cents = sim.last_confirm_price_cents
     assert confirm_price_cents > price_at_discover  # noqa: S101 pytest assertion
@@ -137,7 +137,7 @@ async def test_track_uses_state_machine(tmp_path: Path) -> None:
         if isinstance(o.details, RideOptionDetails) and o.details.vehicle_class == "uberx"
     )
     draft = await sim.prepare(uberx.option_id)
-    booking = await sim.confirm(draft.draft_id, idempotency_key="K1")
+    booking = await sim.confirm(draft, idempotency_key="K1")
 
     # At t=0 booking is newly confirmed; state machine should yield 'requested'
     tracked0 = await sim.track(booking)
@@ -161,7 +161,7 @@ async def test_force_no_availability_keeps_tracking_in_requested(tmp_path: Path)
         if isinstance(o.details, RideOptionDetails) and o.details.vehicle_class == "uberx"
     )
     draft = await sim.prepare(uberx.option_id)
-    booking = await sim.confirm(draft.draft_id, idempotency_key="K2")
+    booking = await sim.confirm(draft, idempotency_key="K2")
 
     clock.tick(timedelta(hours=2))  # well past completion
     tracked = await sim.track(booking)

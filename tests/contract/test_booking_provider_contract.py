@@ -11,7 +11,6 @@ Tests:
   - test_idempotency_replay_same_key_same_booking
   - test_idempotency_different_key_different_booking
   - test_option_expiry_honored
-  - test_draft_expiry_honored
   - test_cancel_after_cancel_is_no_op
   - test_quote_cancel_fee_is_typed_and_never_raises
   - test_fingerprint_stable_under_no_op_re_quote
@@ -43,8 +42,8 @@ async def test_idempotency_replay_same_key_same_booking(
     draft = await provider.prepare(options[0].option_id)
     key = "contract-idem-key-001"
 
-    b1 = await provider.confirm(draft.draft_id, idempotency_key=key)
-    b2 = await provider.confirm(draft.draft_id, idempotency_key=key)
+    b1 = await provider.confirm(draft, idempotency_key=key)
+    b2 = await provider.confirm(draft, idempotency_key=key)
 
     # Same idempotency key must return the same booking_id on replay
     assert b1.booking_id == b2.booking_id  # noqa: S101 pytest assertion
@@ -63,12 +62,12 @@ async def test_idempotency_different_key_different_booking(
     assert options  # noqa: S101 pytest assertion
 
     draft1 = await provider.prepare(options[0].option_id)
-    b1 = await provider.confirm(draft1.draft_id, idempotency_key="keyAlpha111111111111111111")
+    b1 = await provider.confirm(draft1, idempotency_key="keyAlpha111111111111111111")
 
     # Prepare a fresh draft: re-discover so providers that mint fresh IDs work correctly.
     options2 = await provider.discover(intent)
     draft2 = await provider.prepare(options2[0].option_id)
-    b2 = await provider.confirm(draft2.draft_id, idempotency_key="keyBeta2222222222222222222")
+    b2 = await provider.confirm(draft2, idempotency_key="keyBeta2222222222222222222")
 
     # Different idempotency keys must produce different bookings
     assert b1.booking_id != b2.booking_id  # noqa: S101 pytest assertion
@@ -91,21 +90,6 @@ async def test_option_expiry_honored(
 
 @pytest.mark.contract
 @pytest.mark.asyncio
-async def test_draft_expiry_honored(
-    provider_fixture: tuple[BookingProvider, Callable[[], Intent]],
-) -> None:
-    """Confirming an unknown draft_id raises ValueError.
-
-    This proxies the draft-expiry check: a provider must reject an unknown
-    (or expired-and-purged) draft_id.
-    """
-    provider, _ = provider_fixture
-    with pytest.raises((ValueError, KeyError)):
-        await provider.confirm("nonexistent-draft-id-xyz", idempotency_key="contract-key-exp")
-
-
-@pytest.mark.contract
-@pytest.mark.asyncio
 async def test_cancel_after_cancel_is_no_op(
     provider_fixture: tuple[BookingProvider, Callable[[], Intent]],
 ) -> None:
@@ -115,7 +99,7 @@ async def test_cancel_after_cancel_is_no_op(
 
     options = await provider.discover(intent)
     draft = await provider.prepare(options[0].option_id)
-    booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-cancel-setup")
+    booking = await provider.confirm(draft, idempotency_key="contract-key-cancel-setup")
 
     c1 = await provider.cancel(booking, idempotency_key="contract-key-cancel")
     c2 = await provider.cancel(c1, idempotency_key="contract-key-cancel")
@@ -136,7 +120,7 @@ async def test_quote_cancel_fee_is_typed_and_never_raises(
 
     options = await provider.discover(intent)
     draft = await provider.prepare(options[0].option_id)
-    booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-quote-setup")
+    booking = await provider.confirm(draft, idempotency_key="contract-key-quote-setup")
 
     tracked = await provider.track(booking)
     quote = await provider.quote_cancel_fee(booking)
@@ -231,7 +215,7 @@ async def test_force_surge_on_confirm_produces_price_changed(
 
         draft = await surge_sim.prepare(options[0].option_id)
         # confirm will re-price — last_confirm_price_cents records the surged price
-        await surge_sim.confirm(draft.draft_id, idempotency_key="surge-test-key")
+        await surge_sim.confirm(draft, idempotency_key="surge-test-key")
         assert surge_sim.last_confirm_price_cents > 0  # noqa: S101 pytest assertion
         # The surged price should exceed the discover-time price (force_surge_on_confirm=True)
         assert surge_sim.last_confirm_price_cents >= options[0].price.amount_cents  # noqa: S101 pytest assertion

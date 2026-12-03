@@ -5,8 +5,8 @@ for a non-ride-share intent. Supports AppointmentIntent; deterministic via
 injected random.Random seed and Clock.
 
 Design decisions:
-- All state is in-memory; no SQLite (contract suite isolates per provider instance).
-- Idempotency is maintained via internal dicts keyed on idempotency_key.
+- Keeps no drafts or bookings: the tools persist them and pass them back in.
+- Idempotency is maintained via an in-memory dict keyed on idempotency_key.
 - quote_cancel_fee and cancel use the shared core cancel policy (core/cancel_policy.py);
   a terminal booking quotes NotCancellable rather than raising.
 - discover() returns 1-3 options seeded from intent fields for determinism.
@@ -56,10 +56,6 @@ class MockAppointmentProvider:
         self._rng = random.Random(rng_seed)  # noqa: S311 simulated provider data via injected seed, not crypto (invariant 9)
         # option_id → Option
         self._option_cache: dict[str, Option] = {}
-        # draft_id → Draft
-        self._draft_cache: dict[str, Draft] = {}
-        # booking_id → Booking
-        self._bookings: dict[str, Booking] = {}
         # idempotency_key → Booking (for confirm and cancel dedup)
         self._idempotency: dict[str, Booking] = {}
 
@@ -113,33 +109,26 @@ class MockAppointmentProvider:
         if opt is None:
             raise ValueError(f"unknown option_id: {option_id!r}")
         now = self._clock.now()
-        draft = Draft(
+        return Draft(
             draft_id=new_draft_id(),
             option_snapshot=opt,
             fingerprint=fingerprint(opt),
             created_at=now,
             expires_at=now + timedelta(minutes=5),
         )
-        self._draft_cache[draft.draft_id] = draft
-        return draft
 
-    async def confirm(self: Self, draft_id: str, idempotency_key: str) -> Booking:
+    async def confirm(self: Self, draft: Draft, idempotency_key: str) -> Booking:
         # Idempotency replay: return the existing booking without side effects
         if idempotency_key in self._idempotency:
             return self._idempotency[idempotency_key]
 
-        draft = self._draft_cache.get(draft_id)
-        if draft is None:
-            raise ValueError(f"unknown draft_id: {draft_id!r}")
-
         booking = Booking(
             booking_id=f"appt-bk-{new_idempotency_key()}",
-            draft_id=draft_id,
+            draft_id=draft.draft_id,
             status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
-        self._bookings[booking.booking_id] = booking
         self._idempotency[idempotency_key] = booking
         return booking
 
@@ -175,6 +164,5 @@ class MockAppointmentProvider:
                 reason=None,
             ),
         )
-        self._bookings[booking.booking_id] = cancelled
         self._idempotency[idempotency_key] = cancelled
         return cancelled

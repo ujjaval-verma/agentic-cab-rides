@@ -31,7 +31,14 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import confirm_idempotency_key
-from agentic_cab.core.types import Booking, BookingStatus, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    Draft,
+    Money,
+    Option,
+    RideOptionDetails,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -88,9 +95,6 @@ def test_finalised_key_recalled_across_store_instances(tmp_path: Path) -> None:
     store_a = _make_store(db_path)
     booking = _booking()
     # Draft FK is required — insert a minimal draft row via store_a.
-
-    from agentic_cab.core.types import Draft
-
     draft = Draft(
         draft_id=booking.draft_id,
         option_snapshot=booking.summary,
@@ -246,10 +250,10 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     provider_confirm_called = False
     original_confirm = sim_b.confirm
 
-    async def _spy_confirm(draft_id: str, *, idempotency_key: str) -> object:
+    async def _spy_confirm(draft: Draft, *, idempotency_key: str) -> object:
         nonlocal provider_confirm_called
         provider_confirm_called = True
-        return await original_confirm(draft_id, idempotency_key=idempotency_key)
+        return await original_confirm(draft, idempotency_key=idempotency_key)
 
     sim_b.confirm = _spy_confirm  # type: ignore[method-assign]
 

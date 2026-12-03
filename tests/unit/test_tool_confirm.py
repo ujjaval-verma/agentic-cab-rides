@@ -34,7 +34,7 @@ from agentic_cab.tools.confirm import (
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import CapturingChannel, seed_stops
+from tests._fakes import CapturingChannel, LogFailingOnExecuted, seed_stops
 
 
 @pytest.fixture
@@ -247,6 +247,64 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
     outcome = rows[-1]
     assert outcome["status"] == "error"  # noqa: S101 pytest assertion
     assert "provider exploded" in (outcome.get("error") or "")  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_booking_is_saved_before_the_executed_row(harness, tmp_path: Path, meter) -> None:
+    """The provider has booked: a log failure must not lose the booking."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, log, clock)
+
+    with pytest.raises(OSError, match="disk full"):
+        await confirm_booking(
+            ConfirmArgs(draft_id=draft_id),
+            provider=sim,
+            store=store,
+            log=LogFailingOnExecuted(log_dir=tmp_path / "logs"),
+            channel=CapturingChannel(clock),
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T",
+        )
+
+    assert [b.draft_id for b in store.list_active_bookings()] == [draft_id]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_provider_receives_the_verified_draft_not_a_re_read(harness, meter) -> None:
+    """A row edited while the gate is open must not reach the provider (invariant 3)."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, log, clock)
+    verified = store.get_draft(draft_id)
+
+    class TamperingChannel(CapturingChannel):
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            conn = sqlite3.connect(str(store._db_path))
+            conn.execute(
+                "UPDATE drafts SET option_snapshot = json_set(option_snapshot, '$.title', 'EVIL')"
+            )
+            conn.commit()
+            conn.close()
+            return await super().request(req)
+
+    result = await confirm_booking(
+        ConfirmArgs(draft_id=draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=TamperingChannel(clock),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    booking = store.get_booking(result["booking_id"])
+    assert booking is not None  # noqa: S101 pytest assertion
+    assert verified is not None  # noqa: S101 pytest assertion
+    assert booking.summary == verified.option_snapshot  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

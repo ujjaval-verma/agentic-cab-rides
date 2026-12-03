@@ -12,6 +12,7 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     CancelQuote,
+    Draft,
     Money,
     NotCancellable,
     Option,
@@ -89,6 +90,22 @@ async def test_prepare_fingerprint_covers_route(sim: UberSimAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_confirm_writes_no_booking(tmp_path: Path) -> None:
+    store, sim = _make_sim(tmp_path, "confirm.db")
+    draft = Draft(
+        draft_id=new_draft_id(),
+        option_snapshot=_OPT,
+        fingerprint=fingerprint(_OPT),
+        created_at=_NOW,
+        expires_at=_NOW,
+    )
+    booking = await sim.confirm(draft, idempotency_key="K-unsaved")
+    assert booking.draft_id == draft.draft_id  # noqa: S101 pytest assertion
+    assert booking.summary == draft.option_snapshot  # noqa: S101 pytest assertion
+    assert store.get_booking(booking.booking_id) is None  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_prepare_then_confirm_returns_booking(sim: UberSimAdapter) -> None:
     intent = RideIntent(
         pickup=AddressRef(raw="A", formatted="A", lat=37.7749, lng=-122.4194, confidence=1.0),
@@ -98,7 +115,7 @@ async def test_prepare_then_confirm_returns_booking(sim: UberSimAdapter) -> None
     options = await sim.discover(intent)
     opt = options[0]
     draft = await sim.prepare(opt.option_id)
-    booking = await sim.confirm(draft.draft_id, idempotency_key="K1")
+    booking = await sim.confirm(draft, idempotency_key="K1")
     # P3: sim starts booking at "requested" (state machine initial state)
     assert booking.status == "requested"  # noqa: S101 pytest assertion
     assert booking.draft_id == draft.draft_id  # noqa: S101 pytest assertion
