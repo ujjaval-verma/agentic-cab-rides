@@ -81,7 +81,7 @@ GEOCODE_CACHE_DIR := $(or $(AGENTIC_CAB_GEOCODE_CACHE_DIR),$(DATA_DIR)/geocode)
 web: ## FastAPI + browser UI on 127.0.0.1:$WEB_PORT (WebConfirmationChannel)
 	AGENTIC_CAB_WEB_HOST=$(WEB_HOST) AGENTIC_CAB_WEB_PORT=$(WEB_PORT) $(UV) run uvicorn agentic_cab.web.app:create_app --factory --host $(WEB_HOST) --port $(WEB_PORT) --reload
 
-transcripts: ## Regenerate all 6 transcripts from scenarios/
+transcripts: ## Regenerate all transcripts from scenarios/
 	$(UV) run python -m agentic_cab render-transcripts
 
 transcripts-ci: ## Run scenarios and assert invariants only (no LLM, no markdown re-render)

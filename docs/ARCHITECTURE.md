@@ -190,10 +190,10 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 
 | Port | File | Responsibility | Implementations today |
 |------|------|----------------|----------------------|
-| `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `cancel`. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
+| `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking_id) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise; an unknown `booking_id` raises `ValueError`). Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
 | `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
 | `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row per session close (outside the per-action contract). PII redacted at the boundary. | `JSONLActionLog` |
-| `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. | `SqliteStateStore` |
+| `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
 | `Clock` | `core/ports.py` | Now-source plus a monotonic counter (`monotonic_ns`) for call-latency timing. Real time in interactive mode, frozen/deterministic in scenario mode. | `SystemClock`, `FrozenClock` |
 | `GeocoderPort` | `core/ports.py` | Address → `{formatted, lat, lng, confidence}`. Cached. | `InMemoryGeocoder`, `MapboxGeocoderAdapter` |
 
@@ -245,6 +245,19 @@ that the architecture leans on:
   the booking row (written via `store.set_booking_intent_hash`) so the
   cross-session dedup path can look up active bookings by intent without
   touching the model surface.
+- **`BookingStatus`** is the single status vocabulary, a `StrEnum` (members
+  compare equal to, and serialise as, their string values): `requested` →
+  `matched` → `driver_arriving` → `in_progress` → `completed`, plus `cancelled`
+  and `failed`. `TERMINAL_STATUSES` is `{completed, cancelled, failed}`.
+  `SqliteStateStore.get_booking` maps the retired words still in older rows
+  (`confirmed` → `requested`, `driver_assigned` → `matched`, `en_route` /
+  `arrived` → `driver_arriving`).
+- **`CancelQuote(booking_id, fee, status_at_quote)` | `NotCancellable(booking_id,
+  status_at_quote, reason)`** is what a cancel quote returns. Cancel eligibility
+  and fees live in one place, `core/cancel_policy.py::quote_for_status`, used by
+  both providers and so by `cancel_booking`: `requested` / `matched` free,
+  `driver_arriving` $5.00, `in_progress` / `completed` not cancellable,
+  `cancelled` / `failed` already terminal.
 - **`Money(amount_cents: int, currency: str)`** — never floats (invariant 10).
 
 ## Core flow: `confirm_booking`
@@ -295,7 +308,20 @@ The gated tool is where most invariants compose. The algorithm
    but finds it fresh — declines do not become poison pills.
 
 `cancel_booking` is one tool, two-phase under the hood: quote fee → gate on
-fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quote)`.
+fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quote)`,
+taken from the typed quote (`status_at_quote` as its plain string value; a
+`NotCancellable` quote contributes `fee_cents=0`). A `NotCancellable` quote rejects
+after the idempotency recall check and before the gate, so the action still closes
+with `requested`, `verified(rejected)`, `outcome(rejected)`.
+
+`track_booking` is not gated, but it is not purely read-only: when the provider
+reports a status different from the stored one, it records the change through
+`StateStore.update_booking_status` as a compare-and-set on the status it read, plus
+one `booking_events` row `{"from": <status>, "to": <status>}` stamped by the
+injected clock. A lost compare-and-set (a concurrent cancel won) is logged and does
+not change the result. The action log still gets `requested` + `outcome` only. This
+is what lets the `driver_arriving` fee apply in real flows (scenario
+`07_track_then_cancel_fee`).
 The gate summary (`cancel_summary`) is rendered from the stored `booking.summary`
 snapshot — `Cancel {title}?`, then `Pickup:`, `Dropoff:`, `Pickup time:` and
 `Party size:` from its route, then `Fee:` formatted with integer arithmetic only —
