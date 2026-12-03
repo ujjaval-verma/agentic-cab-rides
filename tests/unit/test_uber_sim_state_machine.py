@@ -52,10 +52,10 @@ def test_advance_through_full_lifecycle_under_frozen_clock() -> None:
     b = advance(booking, clock, avail, start)
     assert b.status == "matched"  # noqa: S101 pytest assertion
 
-    # At t=61s → en_route
+    # At t=61s → driver_arriving
     clock.tick(timedelta(seconds=30))
     b = advance(booking, clock, avail, start)
-    assert b.status == "en_route"  # noqa: S101 pytest assertion
+    assert b.status == "driver_arriving"  # noqa: S101 pytest assertion
 
     # At t=181s → in_progress
     clock.tick(timedelta(seconds=120))

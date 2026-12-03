@@ -10,7 +10,15 @@ import pytest
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.core.types import Booking, Draft, Intent, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    Draft,
+    Intent,
+    Money,
+    Option,
+    RideOptionDetails,
+)
 from agentic_cab.tools.track import TrackArgs, track_booking
 
 # ---------------------------------------------------------------------------
@@ -55,7 +63,7 @@ def _make_booking(booking_id: str = "BID-001") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="DRAFT-001",
-        status="en_route",
+        status=BookingStatus.DRIVER_ARRIVING,
         provider="uber_sim",
         summary=Option(
             option_id="OPT-001",
@@ -93,7 +101,7 @@ async def test_happy_path_returns_booking_dict(tmp_path: Path) -> None:
 
     expected = {
         "booking_id": "BID-001",
-        "status": "en_route",
+        "status": "driver_arriving",
         "summary_title": "UberX",
         "price_cents": 1850,
     }
@@ -156,7 +164,7 @@ async def test_runner_kwargs_with_clock_no_type_error(tmp_path: Path) -> None:
     )
 
     assert result["booking_id"] == "BID-REG"  # noqa: S101 pytest assertion
-    assert result["status"] == "en_route"  # noqa: S101 pytest assertion
+    assert result["status"] == "driver_arriving"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.state_store import SqliteStateStore
-from agentic_cab.core.types import Booking, Money, Option, RideOptionDetails
+from agentic_cab.core.types import Booking, BookingStatus, Money, Option, RideOptionDetails
 from agentic_cab.tools.list_active import ListActiveArgs, list_active_bookings
 
 # ---------------------------------------------------------------------------
@@ -21,19 +21,10 @@ from agentic_cab.tools.list_active import ListActiveArgs, list_active_bookings
 _EXPIRES = datetime(2026, 5, 20, 12, 0, 0, tzinfo=UTC)
 _FROZEN_CLOCK = FrozenClock(start=datetime(2026, 5, 20, 12, 0, 0, tzinfo=UTC))
 
-_BookingStatus = Literal[
-    "confirmed",
-    "driver_assigned",
-    "en_route",
-    "arrived",
-    "in_progress",
-    "completed",
-    "cancelled",
-    "failed",
-]
 
-
-def _make_booking(booking_id: str, status: _BookingStatus = "en_route") -> Booking:
+def _make_booking(
+    booking_id: str, status: BookingStatus = BookingStatus.DRIVER_ARRIVING
+) -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id=f"DRAFT-{booking_id}",
@@ -162,7 +153,11 @@ async def test_filters_completed_cancelled_failed(tmp_path: Path) -> None:
     The SQL filter itself is exercised by SqliteStateStore's own contract test.
     """
     terminal_statuses: list[str] = ["completed", "cancelled", "failed"]
-    active_statuses: list[_BookingStatus] = ["en_route", "confirmed", "driver_assigned"]
+    active_statuses: list[BookingStatus] = [
+        BookingStatus.DRIVER_ARRIVING,
+        BookingStatus.REQUESTED,
+        BookingStatus.MATCHED,
+    ]
 
     active_bookings = [
         _make_booking(f"BID-ACTIVE-{i:03d}", status=s) for i, s in enumerate(active_statuses)

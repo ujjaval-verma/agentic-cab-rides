@@ -27,6 +27,7 @@ from agentic_cab.core.ports import Clock
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
+    BookingStatus,
     CancellationInfo,
     Draft,
     Intent,
@@ -188,7 +189,7 @@ class UberSimAdapter:
         booking = Booking(
             booking_id="bk-" + idempotency_key[:8],
             draft_id=draft_id,
-            status="requested",
+            status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
@@ -207,15 +208,14 @@ class UberSimAdapter:
     def _compute_fee(status: str) -> Money:
         """Single source of truth for cancel-fee policy.
 
-        confirmed | requested | matched → $0.00 (free cancel before driver en route)
-        en_route | driver_assigned |
-          arrived                  → $5.00 flat
+        requested | matched        → $0.00 (free cancel before driver en route)
+        driver_arriving            → $5.00 flat
         in_progress | completed    → raises ValueError (cannot cancel)
         cancelled | failed         → $0.00 (no-op cancel)
         """
-        if status in {"confirmed", "requested", "matched"}:
+        if status in {"requested", "matched"}:
             return Money(amount_cents=0, currency="USD")
-        if status in {"driver_assigned", "en_route", "arrived"}:
+        if status == "driver_arriving":
             return Money(amount_cents=500, currency="USD")
         if status in {"in_progress", "completed"}:
             raise ValueError(f"cannot cancel; ride already in progress (status={status!r})")
@@ -237,7 +237,7 @@ class UberSimAdapter:
         cancelled = Booking(
             booking_id=b.booking_id,
             draft_id=b.draft_id,
-            status="cancelled",
+            status=BookingStatus.CANCELLED,
             provider=b.provider,
             summary=b.summary,
             events=b.events,

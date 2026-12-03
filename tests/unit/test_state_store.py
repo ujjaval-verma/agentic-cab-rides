@@ -7,6 +7,7 @@ import pytest
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.core.types import (
     Booking,
+    BookingStatus,
     Draft,
     Money,
     Option,
@@ -41,7 +42,7 @@ def _booking(booking_id: str = "B1") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="D1",
-        status="confirmed",
+        status=BookingStatus.REQUESTED,
         provider="uber-sim",
         summary=_opt(),
     )
@@ -113,6 +114,28 @@ def test_close_closes_the_connection_and_is_idempotent(tmp_path: Path, thread_mo
     with pytest.raises(sqlite3.ProgrammingError):
         s.list_pending_confirmations(now=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
     s.close()  # second close is a no-op
+
+
+@pytest.mark.parametrize(
+    ("legacy", "expected"),
+    [
+        ("confirmed", BookingStatus.REQUESTED),
+        ("driver_assigned", BookingStatus.MATCHED),
+        ("en_route", BookingStatus.DRIVER_ARRIVING),
+        ("arrived", BookingStatus.DRIVER_ARRIVING),
+    ],
+)
+def test_get_booking_maps_legacy_status_words(
+    store: SqliteStateStore, legacy: str, expected: BookingStatus
+) -> None:
+    """Rows written before the single vocabulary stay loadable."""
+    store.put_draft(_draft())
+    store.put_booking(_booking())
+    store._conn.execute("UPDATE bookings SET status = ? WHERE booking_id = ?", (legacy, "B1"))
+    store._conn.commit()
+    got = store.get_booking("B1")
+    assert got is not None  # noqa: S101 pytest assertion
+    assert got.status is expected  # noqa: S101 pytest assertion
 
 
 def test_schema_apply_is_idempotent(store: SqliteStateStore) -> None:

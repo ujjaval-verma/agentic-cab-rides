@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from agentic_cab.adapters.state_store import SqliteStateStore
-from agentic_cab.core.types import Booking, Draft, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    Draft,
+    Money,
+    Option,
+    RideOptionDetails,
+)
 
 
 def _opt() -> Option:
@@ -43,7 +50,7 @@ def _booking(booking_id: str = "B-ip-1", draft_id: str = "D-ip-1") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id=draft_id,
-        status="confirmed",
+        status=BookingStatus.REQUESTED,
         provider="uber-sim",
         summary=_opt(),
     )

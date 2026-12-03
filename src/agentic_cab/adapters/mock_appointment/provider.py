@@ -24,6 +24,7 @@ from agentic_cab.core.types import (
     AppointmentIntent,
     AppointmentOptionDetails,
     Booking,
+    BookingStatus,
     CancellationInfo,
     Draft,
     Intent,
@@ -132,7 +133,7 @@ class MockAppointmentProvider:
         booking = Booking(
             booking_id=f"appt-bk-{new_idempotency_key()}",
             draft_id=draft_id,
-            status="confirmed",
+            status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
@@ -168,7 +169,7 @@ class MockAppointmentProvider:
         cancelled = Booking(
             booking_id=b.booking_id,
             draft_id=b.draft_id,
-            status="cancelled",
+            status=BookingStatus.CANCELLED,
             provider=b.provider,
             summary=b.summary,
             events=b.events,

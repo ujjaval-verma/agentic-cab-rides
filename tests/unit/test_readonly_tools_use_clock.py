@@ -19,6 +19,7 @@ from agentic_cab.core.ports import ClaimResult
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
+    BookingStatus,
     Draft,
     Intent,
     Money,
@@ -145,7 +146,7 @@ def _make_booking(booking_id: str = "BID-001") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="DRAFT-001",
-        status="en_route",
+        status=BookingStatus.DRIVER_ARRIVING,
         provider="uber_sim",
         summary=Option(
             option_id="OPT-001",

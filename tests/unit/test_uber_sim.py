@@ -152,10 +152,9 @@ def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAd
 @pytest.mark.parametrize(
     ("status", "expected_fee_cents"),
     [
-        ("confirmed", 0),
-        ("driver_assigned", 500),
-        ("en_route", 500),
-        ("arrived", 500),
+        ("requested", 0),
+        ("matched", 0),
+        ("driver_arriving", 500),
         ("cancelled", 0),
         ("failed", 0),
     ],

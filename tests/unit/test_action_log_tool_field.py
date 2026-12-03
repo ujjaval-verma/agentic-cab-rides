@@ -19,7 +19,15 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.core.types import Booking, Draft, Intent, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    Draft,
+    Intent,
+    Money,
+    Option,
+    RideOptionDetails,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -65,7 +73,7 @@ def _make_booking(booking_id: str = "BID-001") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="DRAFT-001",
-        status="en_route",
+        status=BookingStatus.DRIVER_ARRIVING,
         provider="stub",
         summary=Option(
             option_id="OPT-001",

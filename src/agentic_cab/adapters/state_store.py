@@ -16,6 +16,7 @@ from agentic_cab.core.types import (
     AppointmentIntent,
     Booking,
     BookingEvent,
+    BookingStatus,
     Draft,
     Intent,
     Option,
@@ -23,6 +24,15 @@ from agentic_cab.core.types import (
 )
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+# Status words written before the single BookingStatus vocabulary; mapped on read so
+# existing `data/state.db` rows stay loadable. Nothing writes these words any more.
+_LEGACY_STATUS: dict[str, BookingStatus] = {
+    "confirmed": BookingStatus.REQUESTED,
+    "driver_assigned": BookingStatus.MATCHED,
+    "en_route": BookingStatus.DRIVER_ARRIVING,
+    "arrived": BookingStatus.DRIVER_ARRIVING,
+}
 
 
 class SqliteStateStore:
@@ -160,7 +170,7 @@ class SqliteStateStore:
                     booking.booking_id,
                     booking.draft_id,
                     booking.provider,
-                    booking.status,
+                    booking.status.value,
                     booking.summary.model_dump_json(),
                     now,
                     now,
@@ -177,11 +187,13 @@ class SqliteStateStore:
         ).fetchone()
         if row is None:
             return None
+        raw_status: str = row[3]
+        status = _LEGACY_STATUS.get(raw_status)
         return Booking(
             booking_id=row[0],
             draft_id=row[1],
             provider=row[2],
-            status=row[3],
+            status=status if status is not None else BookingStatus(raw_status),
             summary=Option.model_validate_json(row[4]),
         )
 

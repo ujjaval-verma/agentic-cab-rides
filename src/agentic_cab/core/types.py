@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -131,15 +132,26 @@ class Option(BaseModel):
 
 VehicleClass = Literal["uberx", "comfort", "uberxl", "black"]
 
-BookingStatus = Literal[
-    "requested",
-    "matched",
-    "en_route",
-    "in_progress",
-    "completed",
-    "cancelled",
-    "failed",
-]
+
+class BookingStatus(StrEnum):
+    """The single booking-status vocabulary shared by every layer.
+
+    A ``StrEnum`` so members compare equal to their string values and JSON-serialise
+    unchanged (canonical JSON, action-log rows, SQLite ``bookings.status``).
+    """
+
+    REQUESTED = "requested"
+    MATCHED = "matched"
+    DRIVER_ARRIVING = "driver_arriving"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+TERMINAL_STATUSES: frozenset[BookingStatus] = frozenset(
+    {BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.FAILED}
+)
 
 
 class Draft(BaseModel):
@@ -167,19 +179,7 @@ class CancellationInfo(BaseModel):
 class Booking(BaseModel):
     booking_id: str
     draft_id: str
-    status: Literal[
-        "confirmed",
-        "driver_assigned",
-        "en_route",
-        "arrived",
-        "in_progress",
-        "completed",
-        "cancelled",
-        "failed",
-        # sim state-machine statuses (BookingStatus)
-        "requested",
-        "matched",
-    ]
+    status: BookingStatus
     provider: str
     summary: Option
     events: list[BookingEvent] = Field(default_factory=list[BookingEvent])
