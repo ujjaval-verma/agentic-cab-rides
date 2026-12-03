@@ -156,6 +156,7 @@ async def test_track_handler_persists_through_session_store(
     dropoff = AddressRef(raw="B", formatted="B", lat=37.7849, lng=-122.4094, confidence=1.0)
     options = await sim.discover(RideIntent(pickup=pickup, dropoff=dropoff, when="now"))
     draft = await sim.prepare(options[0].option_id)
+    store.put_draft(draft)
     booking = await sim.confirm(draft, idempotency_key="K-catalog-track")
     store.put_booking(booking)
     clock.tick(timedelta(seconds=90))

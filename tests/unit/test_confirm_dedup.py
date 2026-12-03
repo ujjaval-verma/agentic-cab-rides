@@ -50,7 +50,9 @@ async def _prepare_draft(
         for o in options
         if isinstance(o.details, RideOptionDetails) and o.details.vehicle_class == "uberx"
     )
-    return await sim.prepare(uberx.option_id)
+    draft = await sim.prepare(uberx.option_id)
+    store.put_draft(draft)
+    return draft
 
 
 @pytest.mark.asyncio

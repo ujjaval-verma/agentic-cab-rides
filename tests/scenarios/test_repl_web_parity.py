@@ -251,6 +251,7 @@ async def _run_happy_path_sequence(
     prepare_result = await prepare_booking(
         PrepareArgs(option_id=option_id),
         provider=store._sim,  # type: ignore[attr-defined]
+        store=store,
         log=log,  # type: ignore[arg-type]
         clock=clock,
         session_id=session_id,

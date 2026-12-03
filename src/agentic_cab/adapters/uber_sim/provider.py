@@ -170,7 +170,6 @@ class UberSimAdapter:
             expires_at=now + timedelta(minutes=3),
             intent_snapshot=intent_snap,
         )
-        self._store.put_draft(draft)
         self._any_draft_prepared = True  # signal re-quote context for subsequent discover calls
         return draft
 

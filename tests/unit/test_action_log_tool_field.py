@@ -118,6 +118,7 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
     p_result = await prepare_booking(
         PrepareArgs(option_id=d_result["options"][0]["option_id"]),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",

@@ -51,7 +51,7 @@ def harness(tmp_path: Path):
     return store, log, clock, sim
 
 
-async def _prepare(sim, log, clock) -> str:
+async def _prepare(sim, store, log, clock) -> str:
     geocodes = GeocodeLedger()
     d_result = await discover_options(
         seed_stops(geocodes),
@@ -66,6 +66,7 @@ async def _prepare(sim, log, clock) -> str:
     p_result = await prepare_booking(
         PrepareArgs(option_id=opt_id),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",
@@ -75,7 +76,7 @@ async def _prepare(sim, log, clock) -> str:
 
 
 async def _book(sim, store, log, clock, meter) -> str:
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -101,7 +102,7 @@ def _outcome_row(log: JSONLActionLog, session_id: str, action_id: str) -> dict:
 async def test_confirm_happy_path_carries_cost_fields(harness) -> None:
     store, log, clock, sim = harness
     meter = InMemoryCostMeter()
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     meter.record(_call(1000))
     meter.record(_call(2500))
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
@@ -158,7 +159,7 @@ async def test_confirm_provider_raises_still_carries_cost_fields(
     to a single outcome emit point specifically so this path falls out for free."""
     store, log, clock, sim = harness
     meter = InMemoryCostMeter()
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     meter.record(_call(4200))
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
 
@@ -247,7 +248,7 @@ async def test_empty_drain_emits_empty_list_and_zero_total(harness) -> None:
     distinguish 'no calls attributed' from 'this build predates the ledger'."""
     store, log, clock, sim = harness
     meter = InMemoryCostMeter()
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
 
     result = await confirm_booking(
@@ -299,7 +300,7 @@ async def test_second_gated_action_sees_only_calls_since_previous_drain(harness)
     store, log, clock, sim = harness
     meter = InMemoryCostMeter()
 
-    draft_id = await _prepare(sim, log, clock)
+    draft_id = await _prepare(sim, store, log, clock)
     meter.record(_call(1000))
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
     r1 = await confirm_booking(

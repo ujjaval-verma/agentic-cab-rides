@@ -120,6 +120,7 @@ def _prepare_handler(d: HandlerDeps) -> ToolHandler:
         return await prepare_booking(
             PrepareArgs(**a),
             provider=d.sim,
+            store=d.store,
             log=d.log,
             clock=d.clock,
             session_id=d.session_id,

@@ -703,6 +703,7 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
         prepared = await prepare_booking(
             PrepareArgs(option_id=discovered["options"][0]["option_id"]),
             provider=state.sim,
+            store=store,
             log=log,
             clock=clock,
             session_id=sid,

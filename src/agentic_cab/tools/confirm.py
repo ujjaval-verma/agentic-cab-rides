@@ -431,6 +431,7 @@ async def confirm_booking(
             if abs(requote_drift_cents) > RE_QUOTE_DRIFT_THRESHOLD_CENTS:
                 # Mint a new draft for the agent to work with at the new price
                 new_draft = await provider.prepare(_matched.option_id)
+                store.put_draft(new_draft)
                 _new_draft_id_for_requote = new_draft.draft_id
                 price_changed_checks: dict[str, Any] = {
                     "draft_found": True,

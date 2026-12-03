@@ -90,6 +90,15 @@ async def test_prepare_fingerprint_covers_route(sim: UberSimAdapter) -> None:
 
 
 @pytest.mark.asyncio
+async def test_prepare_writes_no_draft(tmp_path: Path) -> None:
+    store, sim = _make_sim(tmp_path, "prepare.db")
+    stop = AddressRef(raw="A", formatted="A", lat=37.7749, lng=-122.4194, confidence=1.0)
+    options = await sim.discover(RideIntent(pickup=stop, dropoff=stop, when="now"))
+    draft = await sim.prepare(options[0].option_id)
+    assert store.get_draft(draft.draft_id) is None  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_confirm_writes_no_booking(tmp_path: Path) -> None:
     store, sim = _make_sim(tmp_path, "confirm.db")
     draft = Draft(

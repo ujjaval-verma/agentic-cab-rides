@@ -67,6 +67,7 @@ async def _book(
     p_result = await prepare_booking(
         PrepareArgs(option_id=opt_id),
         provider=sim,
+        store=store,
         log=log,
         clock=clock,
         session_id="S",

@@ -221,6 +221,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     p1 = await prepare_booking(
         PrepareArgs(option_id=d1["options"][0]["option_id"]),
         provider=sim_a,
+        store=store_a,
         log=log,
         clock=clock,
         session_id="S",
