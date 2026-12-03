@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from agentic_cab.core.ports import ConfirmationRequest
-from agentic_cab.web.app import _sessions, create_app
+from agentic_cab.web.app import create_app
 from agentic_cab.web.channel import WebConfirmationChannel
 
 _BASE_URL = "http://127.0.0.1:8000"
@@ -35,14 +35,6 @@ _FOREIGN_ORIGINS = [
     "https://127.0.0.1:8000",
 ]
 _ROUTES = ["sessions", "chat", "confirmation"]
-
-
-@pytest.fixture(autouse=True)
-def _isolated_sessions() -> Iterator[None]:
-    """`web.app._sessions` is process-global; clear it on both sides of every test."""
-    _sessions.clear()
-    yield
-    _sessions.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +101,7 @@ def test_foreign_origin_on_post_is_rejected_with_403(
 def test_foreign_origin_post_sessions_mints_nothing(client: TestClient) -> None:
     response = client.post("/sessions", headers={"origin": "http://evil.example"})
     assert response.status_code == 403  # noqa: S101 pytest assertion
-    assert not _sessions  # noqa: S101 pytest assertion
+    assert not client.app.state.sessions  # type: ignore[attr-defined]  # noqa: S101 pytest assertion
     assert "set-cookie" not in response.headers  # noqa: S101 pytest assertion
 
 
@@ -185,13 +177,14 @@ async def test_foreign_origin_confirmation_leaves_gate_pending(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("AGENTIC_CAB_WEB_HOST", raising=False)
+    fastapi_app = _new_app(tmp_path)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=_new_app(tmp_path)), base_url=_BASE_URL
+        transport=httpx.ASGITransport(app=fastapi_app), base_url=_BASE_URL
     ) as client:
         response = await client.post("/sessions")
         assert response.status_code == 200  # noqa: S101 pytest assertion
         sid = response.json()["session_id"]
-        channel = _sessions[sid].channel
+        channel = fastapi_app.state.sessions[sid].channel
         task = asyncio.ensure_future(
             channel.request(
                 ConfirmationRequest(

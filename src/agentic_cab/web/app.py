@@ -130,11 +130,8 @@ class ConfirmationRequest(BaseModel):
     approved: bool
 
 
-# ---------- Shared bus (module-level singleton per process) ----------
-
-_bus = SessionEventBus()
-
-# Bounded per-session state.
+# Bounded per-session state, held on `app.state.sessions` (one registry per app,
+# beside that app's `app.state.bus`).
 #
 # One dict, one lifetime, one eviction point. Five parallel dicts keyed
 # identically by session_id would make partial eviction a live hazard —
@@ -180,7 +177,8 @@ class _SessionState:
     token: str = field(repr=False)
 
 
-_sessions: dict[str, _SessionState] = {}
+# One app's session registry (`app.state.sessions`), keyed by session id.
+SessionRegistry = dict[str, _SessionState]
 
 _TOKEN_BYTES = 32  # 256 bits → 43 urlsafe-base64 chars
 
@@ -206,7 +204,9 @@ def _session_cookie_name(prefix: str, session_id: str) -> str:
     return f"{prefix}{session_id}"
 
 
-def _expire_dead_session_cookies(request: Request, response: Response, *, prefix: str) -> None:
+def _expire_dead_session_cookies(
+    request: Request, response: Response, *, prefix: str, sessions: SessionRegistry
+) -> None:
     """Tell the browser to drop cookies for sessions the server no longer holds.
 
     HttpOnly cookies are invisible to page JS, so the client cannot clean up
@@ -217,27 +217,30 @@ def _expire_dead_session_cookies(request: Request, response: Response, *, prefix
     never read.
     """
     for name in request.cookies:
-        if name.startswith(prefix) and name.removeprefix(prefix) not in _sessions:
+        if name.startswith(prefix) and name.removeprefix(prefix) not in sessions:
             response.delete_cookie(key=name, **_SESSION_COOKIE_ATTRS)
 
 
 def _create_session(
     session_id: str,
     *,
+    sessions: SessionRegistry,
+    bus: SessionEventBus,
     store: SqliteStateStore,
     clock: Clock,
 ) -> _SessionState:
-    """Create and register the full per-session state record.
+    """Create the full per-session state record and register it in `sessions`.
 
     One constructor owns all members so a session's state is never partially
     initialized or partially evicted. Mints the session's bearer token and its
-    approver principal; both are server-issued, never client-supplied.
+    approver principal; both are server-issued, never client-supplied. The
+    session's own `WebConfirmationChannel` publishes into the app's `bus`.
     """
     principal_id = new_principal_id()
     adapters = new_web_session_adapters(store=store, clock=clock)
     state = _SessionState(
         channel=WebConfirmationChannel(
-            bus=_bus,
+            bus=bus,
             session_id=session_id,
             principal_id=principal_id,
             store=store,
@@ -252,7 +255,7 @@ def _create_session(
         principal_id=principal_id,
         token=secrets.token_urlsafe(_TOKEN_BYTES),
     )
-    _sessions[session_id] = state
+    sessions[session_id] = state
     return state
 
 
@@ -264,7 +267,12 @@ _NO_PENDING_CONFIRMATION = "no pending confirmation"
 
 
 def _authorize(
-    request: Request, session_id: str, *, clock: Clock, cookie_prefix: str
+    request: Request,
+    session_id: str,
+    *,
+    sessions: SessionRegistry,
+    clock: Clock,
+    cookie_prefix: str,
 ) -> _SessionState:
     """Look up the caller's session (never creating one) and touch it, or 403.
 
@@ -273,7 +281,7 @@ def _authorize(
     sessions are never revived — the client must POST /sessions again.
     """
     presented = request.cookies.get(_session_cookie_name(cookie_prefix, session_id))
-    state = _sessions.get(session_id)
+    state = sessions.get(session_id)
     if (
         state is None
         or presented is None
@@ -285,7 +293,13 @@ def _authorize(
 
 
 def _evict_session(
-    sid: str, *, clock: Clock, log: ActionLog, reason: Literal["idle", "lru"]
+    sid: str,
+    *,
+    sessions: SessionRegistry,
+    bus: SessionEventBus,
+    clock: Clock,
+    log: ActionLog,
+    reason: Literal["idle", "lru"],
 ) -> None:
     """Drop one session: record its meter tail, then remove its state and bus entry.
 
@@ -296,15 +310,17 @@ def _evict_session(
     request whose sweep triggered this.
     """
     emit_session_cost(
-        meter=_sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"
+        meter=sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"
     )
-    del _sessions[sid]
-    _bus.close_session(sid)
+    del sessions[sid]
+    bus.close_session(sid)
     _log.info("web.session.evicted", session_id=sid, reason=reason)
 
 
-def _evict_stale_sessions(clock: Clock, *, log: ActionLog) -> None:
-    """Bound `_sessions` memory: idle TTL, then a hard LRU cap.
+def _evict_stale_sessions(
+    clock: Clock, *, sessions: SessionRegistry, bus: SessionEventBus, log: ActionLog
+) -> None:
+    """Bound one app's session registry: idle TTL, then a hard LRU cap.
 
     A session whose `WebConfirmationChannel` still holds an unresolved pending
     confirmation is pinned — never evicted by either rule — so a human waiting
@@ -319,22 +335,22 @@ def _evict_stale_sessions(clock: Clock, *, log: ActionLog) -> None:
 
     idle_ids = [
         sid
-        for sid, state in _sessions.items()
+        for sid, state in sessions.items()
         if now - state.last_used_at > _SESSION_IDLE_TTL and not state.channel.has_pending()
     ]
     for sid in idle_ids:
-        _evict_session(sid, clock=clock, log=log, reason="idle")
+        _evict_session(sid, sessions=sessions, bus=bus, clock=clock, log=log, reason="idle")
 
-    overflow = len(_sessions) - _MAX_SESSIONS
+    overflow = len(sessions) - _MAX_SESSIONS
     if overflow > 0:
         evictable = sorted(
-            ((sid, state) for sid, state in _sessions.items() if not state.channel.has_pending()),
+            ((sid, state) for sid, state in sessions.items() if not state.channel.has_pending()),
             key=lambda item: item[1].last_used_at,
         )
         for sid, _state in evictable[:overflow]:
-            _evict_session(sid, clock=clock, log=log, reason="lru")
+            _evict_session(sid, sessions=sessions, bus=bus, clock=clock, log=log, reason="lru")
 
-        remaining_overflow = len(_sessions) - _MAX_SESSIONS
+        remaining_overflow = len(sessions) - _MAX_SESSIONS
         if remaining_overflow > 0:
             _log.warning(
                 "web.session.cap_exceeded_pinned",
@@ -407,7 +423,16 @@ def create_app(
     _cookie_prefix = _session_cookie_prefix(_settings.web_port)
 
     def _auth(request: Request, session_id: str) -> _SessionState:
-        return _authorize(request, session_id, clock=_clock, cookie_prefix=_cookie_prefix)
+        return _authorize(
+            request,
+            session_id,
+            sessions=app.state.sessions,
+            clock=_clock,
+            cookie_prefix=_cookie_prefix,
+        )
+
+    def _evict_stale(log: ActionLog) -> None:
+        _evict_stale_sessions(_clock, sessions=app.state.sessions, bus=app.state.bus, log=log)
 
     _data_dir.mkdir(parents=True, exist_ok=True)
     _log_dir.mkdir(parents=True, exist_ok=True)
@@ -427,7 +452,7 @@ def create_app(
             )
             # Publish into the session's SSE channel so a reloaded browser tab
             # can render the confirmation modal.
-            _bus.publish(
+            a.state.bus.publish(
                 record.session_id,  # use the original session_id, not subject_id
                 {
                     "kind": "pending_confirmation",
@@ -441,6 +466,10 @@ def create_app(
         yield  # app runs here
 
     app = FastAPI(title="Agentic Cab Rides", lifespan=_lifespan)
+    # Per-app session registry and SSE bus, set at construction so they exist
+    # before (and outside) the lifespan; two apps in one process share neither.
+    app.state.sessions = SessionRegistry()
+    app.state.bus = SessionEventBus()
     # Order matters: the last middleware added is the outermost. The Host check
     # must run first (a foreign Host gets 400) because the Origin check trusts
     # `Host` to define the server's own origin.
@@ -492,7 +521,7 @@ def create_app(
         # ping=15 sends a `: ping` comment every 15s so browsers / proxies / OS
         # idle timers don't kill the stream when the agent is quiet. ping=0
         # disabled this and surfaced as spurious "connection lost" banners.
-        return EventSourceResponse(_event_stream(_bus, state.channel, session_id), ping=15)
+        return EventSourceResponse(_event_stream(app.state.bus, state.channel, session_id), ping=15)
 
     @app.post("/sessions")
     async def create_session(request: Request) -> JSONResponse:
@@ -503,14 +532,22 @@ def create_app(
         carries `session_id` alone. Cookies of sessions already evicted are
         expired in the same response.
         """
-        _evict_stale_sessions(_clock, log=JSONLActionLog(log_dir=_log_dir))
+        _evict_stale(JSONLActionLog(log_dir=_log_dir))
         store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
         store.apply_schema()
         session_id = new_session_id()
-        state = _create_session(session_id, store=store, clock=_clock)
+        state = _create_session(
+            session_id,
+            sessions=app.state.sessions,
+            bus=app.state.bus,
+            store=store,
+            clock=_clock,
+        )
         _log.info("web.session.created", session_id=session_id)
         response = JSONResponse({"session_id": session_id})
-        _expire_dead_session_cookies(request, response, prefix=_cookie_prefix)
+        _expire_dead_session_cookies(
+            request, response, prefix=_cookie_prefix, sessions=app.state.sessions
+        )
         response.set_cookie(
             key=_session_cookie_name(_cookie_prefix, session_id),
             value=state.token,
@@ -532,9 +569,10 @@ def create_app(
 
         # Bound session memory before this session's own state is touched; an
         # evicted session is then rejected by _authorize rather than revived.
-        _evict_stale_sessions(clock, log=JSONLActionLog(log_dir=_log_dir))
+        _evict_stale(JSONLActionLog(log_dir=_log_dir))
         state = _auth(request, session_id)
         _log.info("web.chat", session_id=session_id)
+        bus: SessionEventBus = app.state.bus
 
         store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
         store.apply_schema()
@@ -557,7 +595,7 @@ def create_app(
         class _BusActionLog:
             def emit(self: _BusActionLog, row: dict[str, Any]) -> None:
                 action_log.emit(row)
-                _bus.publish(_sid_cap, row)
+                bus.publish(_sid_cap, row)
 
             def read(self: _BusActionLog, sid: str) -> list[dict[str, Any]]:
                 return action_log.read(sid)
@@ -592,13 +630,13 @@ def create_app(
                 )
                 state.history = new_history
                 # Publish the final agent reply as an SSE event.
-                _bus.publish(session_id, {"kind": "agent_reply", "text": text})
+                bus.publish(session_id, {"kind": "agent_reply", "text": text})
             except Exception:
                 # The browser gets a fixed message plus an opaque id; the
                 # exception detail and traceback go to structlog only.
                 cid = correlation_ids()
                 _log.exception("web.chat.error", session_id=session_id, correlation_id=cid)
-                _bus.publish(
+                bus.publish(
                     session_id,
                     {"kind": "error", "message": _INTERNAL_ERROR, "correlation_id": cid},
                 )

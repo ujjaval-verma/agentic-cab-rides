@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -11,20 +10,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agentic_cab.core.settings import RuntimeSettings
-from agentic_cab.web.app import _build_geocoder, _sessions, create_app
+from agentic_cab.web.app import _build_geocoder, create_app
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 
 _NOMINATIM_PAYLOAD = [
     {"display_name": "1 Test St, Testville", "lat": "10.0", "lon": "20.0", "importance": 0.9}
 ]
-
-
-@pytest.fixture(autouse=True)
-def _isolated_sessions() -> Iterator[None]:
-    _sessions.clear()
-    yield
-    _sessions.clear()
 
 
 def _snapshot(d: Path) -> dict[str, int]:
