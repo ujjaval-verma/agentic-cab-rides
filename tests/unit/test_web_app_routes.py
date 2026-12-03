@@ -9,9 +9,10 @@ request on its channel, and calling POST /sessions/{sid}/confirmations/{subject_
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -20,19 +21,19 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.datastructures import State
 from structlog.testing import capture_logs
 
-import agentic_cab.web.app as app_module
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.ports import ActionLog, ConfirmationRequest
 from agentic_cab.web.app import (
     _MAX_SESSIONS,
     _SESSION_COOKIE_MAX_AGE,
     _SESSION_IDLE_TTL,
+    SessionRegistry,
     _create_session,
     _event_stream,
     _evict_stale_sessions,
-    _sessions,
     _SessionState,
     create_app,
 )
@@ -41,26 +42,12 @@ from tests.unit._web_helpers import await_pending as _await_pending
 from tests.unit._web_helpers import await_subscribers
 
 
-@pytest.fixture(autouse=True)
-def _isolated_sessions() -> Iterator[None]:
-    """Isolate the module-level `_sessions` registry around every test in this file.
+def _app_state(client: TestClient) -> State:
+    """The client's app state: its own session registry (`.sessions`) and SSE bus (`.bus`).
 
-    `web.app._sessions` is process-global. Clearing only on entry (the previous
-    pattern) leaves whatever this test created visible to the next one — order-dependent
-    global state in a suite that otherwise injects its dependencies. Clear on both
-    sides so neither direction can leak.
+    Each `create_app()` owns both, so a test's sessions and bus never leak into another.
     """
-    _sessions.clear()
-    yield
-    _sessions.clear()
-
-
-@pytest.fixture(autouse=True)
-def bus(monkeypatch: pytest.MonkeyPatch) -> SessionEventBus:
-    """A fresh module-level SSE bus per test, so bus state never leaks across tests."""
-    fresh = SessionEventBus()
-    monkeypatch.setattr(app_module, "_bus", fresh)
-    return fresh
+    return client.app.state  # type: ignore[attr-defined]
 
 
 # Loopback base URL for every web test client. Starlette's default Host
@@ -68,15 +55,73 @@ def bus(monkeypatch: pytest.MonkeyPatch) -> SessionEventBus:
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 
 
+class _Lifespans:
+    """The app lifespans one test started through `_client`; all shut down at teardown."""
+
+    def __init__(self) -> None:
+        self.stack = contextlib.ExitStack()
+        self.started: set[int] = set()
+
+
+_RUNNING: list[_Lifespans] = []
+
+
+@pytest.fixture(autouse=True)
+def _lifespans() -> Iterator[None]:
+    lifespans = _Lifespans()
+    _RUNNING.append(lifespans)
+    try:
+        with lifespans.stack:
+            yield
+    finally:
+        _RUNNING.remove(lifespans)
+
+
 def _client(fastapi_app: FastAPI, **kw: object) -> TestClient:
-    return TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, **kw)  # type: ignore[arg-type]
+    """A loopback TestClient; the first one per app starts that app's lifespan.
+
+    The lifespan builds the app's shared dependencies (store, HTTP client,
+    geocoder, model client, action log), so routes need it running. Later
+    clients of the same app reuse it rather than building a second set.
+    """
+    client = TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, **kw)  # type: ignore[arg-type]
+    lifespans = _RUNNING[-1]
+    if id(fastapi_app) not in lifespans.started:
+        lifespans.started.add(id(fastapi_app))
+        lifespans.stack.enter_context(client)
+    return client
 
 
-def _async_client(fastapi_app: FastAPI) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=fastapi_app),
-        base_url=_LOOPBACK_BASE_URL,
-    )
+@contextlib.asynccontextmanager
+async def _async_client(
+    fastapi_app: FastAPI, *, lifespan: bool = True
+) -> AsyncIterator[httpx.AsyncClient]:
+    """An ASGI client on the test's loop, inside the app's lifespan.
+
+    `lifespan=False` is for a second client of an app whose lifespan another
+    `_async_client` already runs.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        if lifespan:
+            await stack.enter_async_context(fastapi_app.router.lifespan_context(fastapi_app))
+        yield await stack.enter_async_context(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=fastapi_app),
+                base_url=_LOOPBACK_BASE_URL,
+            )
+        )
+
+
+def _offline_model_client() -> MagicMock:
+    """A model client whose every call ends the turn; no network, no API key."""
+    client = MagicMock()
+    client.messages.create.return_value = _end_turn_response()
+    return client
+
+
+def _offline_http_client() -> httpx.AsyncClient:
+    """Any geocode miss fails loudly instead of reaching Nominatim."""
+    return httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(503)))
 
 
 _ULID = "01KS5HMK9QJZ8PCJ92B9VM7BRA"
@@ -100,7 +145,7 @@ def test_chat_rejects_invalid_session_id(app: TestClient, tmp_path: Path, bad: s
     response = app.post("/chat", json={"session_id": bad, "message": "hi"})
     assert response.status_code == 422  # noqa: S101 pytest assertion
     assert not (tmp_path / "logs").exists() or list((tmp_path / "logs").iterdir()) == []  # noqa: S101 pytest assertion
-    assert not _sessions  # noqa: S101 pytest assertion
+    assert not _app_state(app).sessions  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("bad", _BAD_SESSION_IDS)
@@ -163,14 +208,7 @@ def test_post_sessions_sets_httponly_samesite_strict_session_cookie(app: TestCli
 
 def _make_clocked_client(tmp_path: Path) -> tuple[TestClient, FrozenClock]:
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    client = _client(
-        create_app(
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-            clock=clock,
-        )
-    )
+    client = _client(_app_with(tmp_path, clock=clock))
     return client, clock
 
 
@@ -178,14 +216,7 @@ def test_session_cookie_name_carries_the_served_port(tmp_path: Path) -> None:
     from agentic_cab.core.settings import RuntimeSettings
 
     settings = RuntimeSettings.from_env({"AGENTIC_CAB_WEB_PORT": "8101"})
-    client = _client(
-        create_app(
-            settings=settings,
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-        )
-    )
+    client = _client(_app_with(tmp_path, settings=settings))
     # Another instance's cookie on a port that is a prefix of ours: never swept.
     client.cookies.set(f"cab_session_810_{_ulid(1)}", "x")
     response = client.post("/sessions")
@@ -201,7 +232,7 @@ def test_post_sessions_expires_cookies_of_sessions_no_longer_live(tmp_path: Path
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
 
     response = client.post("/sessions")  # evicts stale_sid, then sweeps its cookie
-    assert stale_sid not in _sessions  # noqa: S101 pytest assertion
+    assert stale_sid not in _app_state(client).sessions  # noqa: S101 pytest assertion
     header = _session_cookie_header(response, stale_sid)
     attrs = {part.strip().lower() for part in header.split(";")[1:]}
     assert "max-age=0" in attrs  # noqa: S101 pytest assertion
@@ -244,7 +275,7 @@ def test_post_sessions_registers_state_with_token_and_principal(app: TestClient)
     from agentic_cab.core.ids import parse_session_id
 
     sid = app.post("/sessions").json()["session_id"]
-    state = _sessions[sid]
+    state = _app_state(app).sessions[sid]
     assert state.token == app.cookies.get(f"cab_session_8000_{sid}")  # noqa: S101 pytest assertion
     assert parse_session_id(state.principal_id)  # noqa: S101 pytest assertion
     assert state.principal_id != sid  # noqa: S101 pytest assertion
@@ -290,7 +321,8 @@ def test_session_route_with_wrong_cookie_is_forbidden(app: TestClient, route: st
 @pytest.mark.parametrize("route", _AUTH_ROUTES)
 def test_session_route_for_never_minted_session_is_forbidden(app: TestClient, route: str) -> None:
     assert _call(app, route, _ulid(42)).status_code == 403  # noqa: S101 pytest assertion
-    assert _ulid(42) not in _sessions, "an unknown session id must never be created on demand"  # noqa: S101 pytest assertion
+    sessions = _app_state(app).sessions
+    assert _ulid(42) not in sessions, "an unknown session id must never be created on demand"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("route", _AUTH_ROUTES)
@@ -300,33 +332,22 @@ def test_session_route_for_evicted_session_is_forbidden(tmp_path: Path, route: s
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    client = _client(
-        create_app(
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-            clock=clock,
-        )
-    )
+    client = _client(_app_with(tmp_path, clock=clock))
     sid = _mint(client)
     stale_token = client.cookies.get(f"cab_session_8000_{sid}")
     assert stale_token  # noqa: S101 pytest assertion
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
     _mint(client)  # the mint runs the eviction sweep (and expires the stale cookie)
-    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert sid not in _app_state(client).sessions  # noqa: S101 pytest assertion
     # Present the once-valid token anyway, as a client that ignored the expiry would.
     client.cookies.set(f"cab_session_8000_{sid}", stale_token)
     assert _call(client, route, sid).status_code == 403  # noqa: S101 pytest assertion
-    assert sid not in _sessions, "an evicted session id is never revived"  # noqa: S101 pytest assertion
+    assert sid not in _app_state(client).sessions, "an evicted session id is never revived"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("route", _AUTH_ROUTES)
 def test_session_a_cookie_cannot_reach_session_b(tmp_path: Path, route: str) -> None:
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     client_a = _client(fastapi_app)
     client_b = _client(fastapi_app)
     sid_a = _mint(client_a)
@@ -368,18 +389,14 @@ def test_app_js_posts_confirmations_to_session_route_without_approver() -> None:
 @pytest.fixture
 def app(tmp_path: Path) -> TestClient:
     """Create a TestClient with isolated filesystem dirs."""
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    return _client(fastapi_app, raise_server_exceptions=True)
+    return _client(_new_app(tmp_path), raise_server_exceptions=True)
 
 
-def test_test_client_targets_loopback_host(tmp_path: Path) -> None:
+async def test_test_client_targets_loopback_host(tmp_path: Path) -> None:
     """Every web test client talks to a loopback host, the production default allowlist."""
     assert _client(_new_app(tmp_path)).base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
-    assert _async_client(_new_app(tmp_path)).base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
+    async with _async_client(_new_app(tmp_path / "async")) as client:
+        assert client.base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
 
 
 # ---------- Host allowlist (DNS-rebinding defence) ----------
@@ -399,7 +416,7 @@ def test_foreign_host_is_rejected_with_400(
 ) -> None:
     response = app.request(method, path, json=body, headers={"host": host})
     assert response.status_code == 400  # noqa: S101 pytest assertion
-    assert not _sessions, "a foreign-Host request must never reach a route"  # noqa: S101 pytest assertion
+    assert not _app_state(app).sessions, "a foreign-Host request must never reach a route"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "localhost:8000", "127.0.0.1:8000"])
@@ -409,6 +426,9 @@ def test_loopback_hosts_are_accepted(app: TestClient, host: str) -> None:
 
 
 def _app_with(tmp_path: Path, **kw: object) -> FastAPI:
+    """An app over `tmp_path` dirs with an offline model and HTTP client unless `kw` says else."""
+    kw.setdefault("model_client_factory", _offline_model_client)
+    kw.setdefault("http_client_factory", _offline_http_client)
     return create_app(
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
@@ -527,18 +547,15 @@ def _confirmation_req(subject_id: str) -> ConfirmationRequest:
 
 
 def _new_app(tmp_path: Path) -> FastAPI:
-    return create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    return _app_with(tmp_path)
 
 
 async def test_session_scoped_confirmation_resolves_pending_future(tmp_path: Path) -> None:
     """POST /sessions/{sid}/confirmations/{subject_id} resolves that session's future."""
-    async with _async_client(_new_app(tmp_path)) as client:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
-        channel = _sessions[sid].channel
+        channel = fastapi_app.state.sessions[sid].channel
         task = asyncio.ensure_future(channel.request(_confirmation_req("draft-xyz")))
         await _await_pending(channel)
 
@@ -563,9 +580,10 @@ async def test_session_scoped_confirmation_returns_404_when_no_pending(tmp_path:
 
 
 async def test_session_scoped_confirmation_requires_session_token(tmp_path: Path) -> None:
-    async with _async_client(_new_app(tmp_path)) as client:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
-        channel = _sessions[sid].channel
+        channel = fastapi_app.state.sessions[sid].channel
         task = asyncio.ensure_future(channel.request(_confirmation_req("draft-tok")))
         await _await_pending(channel)
 
@@ -583,10 +601,13 @@ async def test_session_scoped_confirmation_requires_session_token(tmp_path: Path
 async def test_cross_session_approval_is_rejected(tmp_path: Path) -> None:
     """Session A can neither address B's route nor reach B's pending request via its own."""
     fastapi_app = _new_app(tmp_path)
-    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+    async with (
+        _async_client(fastapi_app) as client_a,
+        _async_client(fastapi_app, lifespan=False) as client_b,
+    ):
         sid_a = await _amint(client_a)
         sid_b = await _amint(client_b)
-        channel_b = _sessions[sid_b].channel
+        channel_b = fastapi_app.state.sessions[sid_b].channel
         task = asyncio.ensure_future(channel_b.request(_confirmation_req("draft-of-b")))
         await _await_pending(channel_b)
 
@@ -612,13 +633,14 @@ async def test_cross_session_approval_is_rejected(tmp_path: Path) -> None:
         assert response.status_code == 200  # noqa: S101 pytest assertion
         result = await asyncio.wait_for(task, timeout=3.0)
         assert result.approved is True  # noqa: S101 pytest assertion
-        assert result.approver_id == _sessions[sid_b].principal_id  # noqa: S101 pytest assertion
+        assert result.approver_id == fastapi_app.state.sessions[sid_b].principal_id  # noqa: S101 pytest assertion
 
 
 async def test_body_supplied_approver_is_ignored(tmp_path: Path) -> None:
-    async with _async_client(_new_app(tmp_path)) as client:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
-        channel = _sessions[sid].channel
+        channel = fastapi_app.state.sessions[sid].channel
         task = asyncio.ensure_future(channel.request(_confirmation_req("draft-mallory")))
         await _await_pending(channel)
 
@@ -630,7 +652,7 @@ async def test_body_supplied_approver_is_ignored(tmp_path: Path) -> None:
 
         result = await asyncio.wait_for(task, timeout=3.0)
         assert result.approver == "web-user"  # noqa: S101 pytest assertion
-        assert result.approver_id == _sessions[sid].principal_id  # noqa: S101 pytest assertion
+        assert result.approver_id == fastapi_app.state.sessions[sid].principal_id  # noqa: S101 pytest assertion
         assert result.channel == "web"  # noqa: S101 pytest assertion
         assert "mallory" not in result.model_dump_json()  # noqa: S101 pytest assertion
 
@@ -658,11 +680,12 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
     from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
     from tests._fakes import seed_stops
 
-    async with _async_client(_new_app(tmp_path)) as client:
+    fastapi_app = _new_app(tmp_path)
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
         token = client.cookies.get(f"cab_session_8000_{sid}")
         assert token  # noqa: S101 pytest assertion
-        state = _sessions[sid]
+        state = fastapi_app.state.sessions[sid]
         store = SqliteStateStore(db_path=tmp_path / "data" / "state.db", check_same_thread=False)
         log = JSONLActionLog(log_dir=tmp_path / "logs")
         clock = SystemClock()
@@ -739,11 +762,7 @@ def test_get_events_route_is_registered(tmp_path: Path) -> None:
     and is independently exercised by the SessionEventBus and
     WebConfirmationChannel unit tests.
     """
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     # Verify the /events route is registered in the app.
     route_paths = [getattr(r, "path", None) for r in fastapi_app.routes]
     assert "/events" in route_paths, f"Expected /events route; found: {route_paths}"  # noqa: S101 pytest assertion
@@ -751,12 +770,7 @@ def test_get_events_route_is_registered(tmp_path: Path) -> None:
 
 def test_get_session_log_returns_empty_for_fresh_session(tmp_path: Path) -> None:
     """GET /sessions/{id}/log returns an empty rows list for a freshly minted session."""
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    client = _client(fastapi_app, raise_server_exceptions=True)
+    client = _client(_new_app(tmp_path), raise_server_exceptions=True)
 
     sid = _mint(client)
     response = client.get(f"/sessions/{sid}/log")
@@ -766,7 +780,7 @@ def test_get_session_log_returns_empty_for_fresh_session(tmp_path: Path) -> None
     assert data["rows"] == []  # noqa: S101 pytest assertion
 
 
-def test_startup_flushes_pending_confirmations(tmp_path: Path, bus: SessionEventBus) -> None:
+def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
     """On startup, pending_confirmations rows are re-published to the SSE bus.
 
     We seed the pending_confirmations table directly (bypassing the channel)
@@ -804,13 +818,9 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path, bus: SessionEvent
     )
 
     # Creating the app triggers the startup hook when used as a context manager.
-    fastapi_app = create_app(
-        data_dir=data_dir,
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     # Entering the TestClient context runs lifespan startup.
-    with _client(fastapi_app, raise_server_exceptions=True):
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True):
         pass
 
     # The pending row is still in the DB (startup hook publishes but does NOT pop).
@@ -819,20 +829,19 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path, bus: SessionEvent
     assert "draft-startup-test" in ids  # noqa: S101 pytest assertion
     # Nobody is subscribed at startup: the flush publishes into an empty bus and
     # must not create an entry for the pre-restart session.
-    assert bus.session_count() == 0  # noqa: S101 pytest assertion
+    assert fastapi_app.state.bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
 def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> None:
     """Startup hook must call bus.publish(session_id, ...) — not publish(subject_id, ...).
 
-    We verify this by patching the module-level _bus with a recording stub,
+    We verify this by setting the app's bus (`app.state.bus`) to a recording stub,
     pre-seeding a pending_confirmations row, then forcing the lifespan startup
     to run via TestClient context manager.  The captured publish key must equal
     the session_id stored in the DB row, NOT the subject_id of the request.
     """
     from datetime import UTC, datetime, timedelta
 
-    import agentic_cab.web.app as _app_module
     from agentic_cab.adapters.state_store import SqliteStateStore
     from agentic_cab.core.ports import ConfirmationRequest
 
@@ -859,7 +868,7 @@ def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> 
         expires_at=req.expires_at,
     )
 
-    # Install a recording stub as the module-level bus.
+    # Install a recording stub as this app's bus.
     publish_calls: list[tuple[str, dict]] = []
 
     class _RecordingBus:
@@ -870,20 +879,11 @@ def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> 
             return
             yield  # make it a generator
 
-    original_bus = _app_module._bus
-    _app_module._bus = _RecordingBus()  # type: ignore[assignment]
-
-    try:
-        fastapi_app = create_app(
-            data_dir=data_dir,
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-        )
-        with _client(fastapi_app, raise_server_exceptions=True):
-            # Lifespan startup runs on __enter__.
-            pass
-    finally:
-        _app_module._bus = original_bus
+    fastapi_app = _new_app(tmp_path)
+    fastapi_app.state.bus = _RecordingBus()
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True):
+        # Lifespan startup runs on __enter__.
+        pass
 
     assert publish_calls, "Expected at least one publish call from the startup hook"  # noqa: S101 pytest assertion
     keys_used = [call[0] for call in publish_calls]
@@ -901,11 +901,12 @@ def test_get_sim_memoizes_per_session(app: TestClient) -> None:
     """
     sid_a = _mint(app)
     sid_b = _mint(app)
+    sessions = _app_state(app).sessions
 
-    sim_a1 = _sessions[sid_a].sim
+    sim_a1 = sessions[sid_a].sim
     assert app.post("/chat", json={"session_id": sid_a, "message": "hi"}).status_code == 200  # noqa: S101 pytest assertion
-    sim_a2 = _sessions[sid_a].sim
-    sim_b = _sessions[sid_b].sim
+    sim_a2 = sessions[sid_a].sim
+    sim_b = sessions[sid_b].sim
 
     assert sim_a1 is sim_a2, "same session must reuse the cached adapter"  # noqa: S101 pytest assertion
     assert sim_a1 is not sim_b, "different sessions must get distinct adapters"  # noqa: S101 pytest assertion
@@ -991,18 +992,15 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
         _end_turn_response(),
     ]
 
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
 
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
         patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
         patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
-        _client(fastapi_app, raise_server_exceptions=True) as client,
+        TestClient(
+            fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True
+        ) as client,
     ):
         sid = _mint(client)
         response = client.post(
@@ -1021,7 +1019,7 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
     assert "confirm_booking_meter" in captured, "the confirm_booking handler was not reached"  # noqa: S101 pytest assertion
     assert "cancel_booking_meter" in captured, "the cancel_booking handler was not reached"  # noqa: S101 pytest assertion
 
-    session_meter = _sessions[sid].meter
+    session_meter = fastapi_app.state.sessions[sid].meter
     assert captured["run_turn_meter"] is session_meter  # noqa: S101 pytest assertion
     assert captured["confirm_booking_meter"] is session_meter, (  # noqa: S101 pytest assertion
         "confirm_booking must receive the session's own CostMeter"
@@ -1115,20 +1113,17 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
         discovered.append(result)
         return result
 
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=fixtures,
-    )
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
         patch("agentic_cab.tools.catalog.discover_options", side_effect=_spy_discover),
-        _client(fastapi_app, raise_server_exceptions=True) as client,
+        TestClient(
+            fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True
+        ) as client,
     ):
         sid = _mint(client)
         turn_1 = client.post("/chat", json={"session_id": sid, "message": "A to B"})
         assert turn_1.status_code == 200  # noqa: S101 pytest assertion
-        _wait_until(lambda: bool(_sessions[sid].history))
+        _wait_until(lambda: bool(fastapi_app.state.sessions[sid].history))
         turn_2 = client.post("/chat", json={"session_id": sid, "message": "options?"})
         assert turn_2.status_code == 200  # noqa: S101 pytest assertion
         _wait_until(lambda: bool(discovered))
@@ -1148,11 +1143,12 @@ def test_get_meter_is_stable_per_session_and_distinct_across_sessions(app: TestC
     """
     sid_a = _mint(app)
     sid_b = _mint(app)
+    sessions = _app_state(app).sessions
 
-    meter_a1 = _sessions[sid_a].meter
+    meter_a1 = sessions[sid_a].meter
     assert app.post("/chat", json={"session_id": sid_a, "message": "hi"}).status_code == 200  # noqa: S101 pytest assertion
-    meter_a2 = _sessions[sid_a].meter
-    meter_b = _sessions[sid_b].meter
+    meter_a2 = sessions[sid_a].meter
+    meter_b = sessions[sid_b].meter
 
     assert meter_a1 is meter_a2, "same session must reuse the cached meter"  # noqa: S101 pytest assertion
     assert meter_a1 is not meter_b, "different sessions must get distinct meters"  # noqa: S101 pytest assertion
@@ -1164,24 +1160,156 @@ def test_post_chat_kicks_off_a_turn(tmp_path: Path) -> None:
     The agent loop integration is tested end-to-end in T32. Here we only verify
     the endpoint is wired and returns the session_id echo.
     """
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    client = _client(fastapi_app, raise_server_exceptions=False)
+    client = _client(_new_app(tmp_path), raise_server_exceptions=False)
 
     sid = _mint(client)
     response = client.post(
         "/chat",
         json={"session_id": sid, "message": "hello"},
     )
-    # 200 means the background task was kicked off; the agent error (no API key)
-    # will be emitted as an SSE error event, not as an HTTP error.
+    # 200 means the background task was kicked off; any agent error would be
+    # emitted as an SSE error event, not as an HTTP error.
     assert response.status_code == 200  # noqa: S101 pytest assertion
     data = response.json()
     assert data["status"] == "ok"  # noqa: S101 pytest assertion
     assert data["session_id"] == sid  # noqa: S101 pytest assertion
+
+
+# ---------- Per-app dependencies: built once in the lifespan, closed on shutdown ----------
+
+
+async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition never became true")
+        await asyncio.sleep(0.01)
+
+
+async def test_turns_of_every_session_share_one_store_geocoder_and_model_client(
+    tmp_path: Path,
+) -> None:
+    """Two sessions, one turn each: one model client, one store, one geocoder for all."""
+    import agentic_cab.web.app as app_mod
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    model_client = _offline_model_client()
+    model_client_factory = MagicMock(return_value=model_client)
+    turn_clients: list[object] = []
+    handler_deps: list[tuple[object, object]] = []
+    real_build_handlers = app_mod.build_handlers
+
+    async def _spy_run_turn(client: object, **_kwargs: object) -> tuple[str, list[object]]:
+        turn_clients.append(client)
+        return "ok", []
+
+    def _spy_build_handlers(**kwargs: object) -> object:
+        handler_deps.append((kwargs["store"], kwargs["geocoder"]))
+        return real_build_handlers(**kwargs)  # type: ignore[arg-type]
+
+    real_init = SqliteStateStore.__init__
+    fastapi_app = _app_with(tmp_path, model_client_factory=model_client_factory)
+    with (
+        patch.object(SqliteStateStore, "__init__", autospec=True, side_effect=real_init) as init,
+        patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
+        patch("agentic_cab.web.app.build_handlers", side_effect=_spy_build_handlers),
+    ):
+        async with _async_client(fastapi_app) as client:
+            for _ in range(2):
+                sid = await _amint(client)
+                response = await client.post("/chat", json={"session_id": sid, "message": "hi"})
+                assert response.status_code == 200  # noqa: S101 pytest assertion
+            await _until(lambda: len(turn_clients) == 2)
+            deps = fastapi_app.state.deps
+
+        assert init.call_count == 1, "one SqliteStateStore per app lifespan"  # noqa: S101 pytest assertion
+
+    model_client_factory.assert_called_once_with()
+    assert turn_clients == [model_client, model_client]  # noqa: S101 pytest assertion
+    assert handler_deps == [(deps.store, deps.geocoder)] * 2  # noqa: S101 pytest assertion
+
+
+async def test_shutdown_closes_the_http_client_store_and_model_client(tmp_path: Path) -> None:
+    import sqlite3
+
+    model_client = _offline_model_client()
+    http = _offline_http_client()
+    fastapi_app = _app_with(
+        tmp_path, model_client_factory=lambda: model_client, http_client_factory=lambda: http
+    )
+    async with _async_client(fastapi_app) as client:
+        await _amint(client)
+        deps = fastapi_app.state.deps
+        assert deps.http is http  # noqa: S101 pytest assertion
+        assert not http.is_closed  # noqa: S101 pytest assertion
+
+    assert http.is_closed  # noqa: S101 pytest assertion
+    with pytest.raises(sqlite3.ProgrammingError):
+        deps.store.list_active_bookings()
+    model_client.close.assert_called_once_with()
+
+
+def _geocode_then_end(**kwargs: object) -> MagicMock:
+    """Scripted model: geocode "A" (a read-only tool), then end the turn."""
+    last = kwargs["messages"][-1]  # type: ignore[index]
+    if isinstance(last["content"], list) and last["content"][0].get("type") == "tool_result":
+        return _end_turn_response()
+    return _tool_use(0, "geocode_address", {"query": "A"})
+
+
+async def test_one_action_log_per_app_still_writes_one_file_per_session(tmp_path: Path) -> None:
+    """Both sessions' turns go through the app's single log; rows never cross files."""
+    import agentic_cab.web.app as app_mod
+    from tests.unit._cost_helpers import seed_geocode_fixtures
+
+    seed_geocode_fixtures(tmp_path / "fixtures")
+    model_client = MagicMock()
+    model_client.messages.create.side_effect = _geocode_then_end
+    turn_logs: list[ActionLog] = []
+    real_build_handlers = app_mod.build_handlers
+
+    def _spy_build_handlers(**kwargs: object) -> object:
+        turn_logs.append(kwargs["log"])  # type: ignore[arg-type]
+        return real_build_handlers(**kwargs)  # type: ignore[arg-type]
+
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: model_client)
+    with patch("agentic_cab.web.app.build_handlers", side_effect=_spy_build_handlers):
+        async with _async_client(fastapi_app) as client:
+            shared_log = fastapi_app.state.deps.action_log
+            with patch.object(shared_log, "emit", wraps=shared_log.emit) as shared_emit:
+                sids = [await _amint(client) for _ in range(2)]
+                for sid in sids:
+                    response = await client.post("/chat", json={"session_id": sid, "message": "A"})
+                    assert response.status_code == 200  # noqa: S101 pytest assertion
+                    await _until(lambda sid=sid: bool(fastapi_app.state.sessions[sid].history))
+
+    assert len(turn_logs) == 2  # noqa: S101 pytest assertion
+    emitted_sids = [c.args[0]["session_id"] for c in shared_emit.call_args_list]
+    assert emitted_sids == [sids[0]] * 2 + [sids[1]] * 2, "both turns delegate to the one log"  # noqa: S101 pytest assertion
+    log_dir = tmp_path / "logs"
+    assert sorted(p.name for p in log_dir.iterdir()) == sorted(f"{sid}.jsonl" for sid in sids)  # noqa: S101 pytest assertion
+    for sid in sids:
+        rows = [json.loads(line) for line in (log_dir / f"{sid}.jsonl").read_text().splitlines()]
+        assert {r["session_id"] for r in rows} == {sid}  # noqa: S101 pytest assertion
+        assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+        assert rows[0]["action_id"] == rows[1]["action_id"]  # noqa: S101 pytest assertion
+
+
+def test_evicted_session_cost_row_goes_through_the_shared_log_to_its_own_file(
+    tmp_path: Path,
+) -> None:
+    client, clock = _make_clocked_client(tmp_path)
+    stale_sid = _mint(client)
+    _record_tail(_app_state(client).sessions[stale_sid])
+    clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
+    shared_log = _app_state(client).deps.action_log
+
+    with patch.object(shared_log, "emit", wraps=shared_log.emit) as shared_emit:
+        fresh_sid = _mint(client)  # runs the eviction sweep
+
+    assert [c.args[0]["kind"] for c in shared_emit.call_args_list] == ["session_cost"]  # noqa: S101 pytest assertion
+    _assert_one_evicted_session_cost_row(shared_log, stale_sid)
+    assert not (tmp_path / "logs" / f"{fresh_sid}.jsonl").exists()  # noqa: S101 pytest assertion
 
 
 # ---------- Session eviction (bounded per-session state) ----------
@@ -1199,23 +1327,18 @@ def test_idle_session_evicted_together(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     idle_sid = _mint(client)
     client.post("/chat", json={"session_id": idle_sid, "message": "hi"})
-    assert idle_sid in _sessions  # noqa: S101 pytest assertion
+    assert idle_sid in fastapi_app.state.sessions  # noqa: S101 pytest assertion
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
     # Any subsequent mint or /chat call runs the eviction sweep first.
     _mint(client)
 
-    assert idle_sid not in _sessions, "the whole session record must be gone"  # noqa: S101 pytest assertion
+    assert idle_sid not in fastapi_app.state.sessions, "the whole session record must be gone"  # noqa: S101 pytest assertion
 
 
 def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
@@ -1225,12 +1348,7 @@ def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     kept_sid = _mint(client)
@@ -1239,7 +1357,7 @@ def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
     other_sid = _mint(client)
     client.post("/chat", json={"session_id": other_sid, "message": "hi"})
 
-    assert kept_sid in _sessions  # noqa: S101 pytest assertion
+    assert kept_sid in fastapi_app.state.sessions  # noqa: S101 pytest assertion
 
 
 def test_exceeding_max_sessions_evicts_lru_first(tmp_path: Path) -> None:
@@ -1249,25 +1367,21 @@ def test_exceeding_max_sessions_evicts_lru_first(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
+    sessions = fastapi_app.state.sessions
 
     minted = []
     for _ in range(_MAX_SESSIONS):
         minted.append(_mint(client))
         clock.tick(timedelta(seconds=1))
-    assert len(_sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
+    assert len(sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
 
     # A brand-new session pushes the count to _MAX_SESSIONS + 1; the sweep at
     # its entry still saw exactly the cap, so no eviction happens yet.
     newest = _mint(client)
     clock.tick(timedelta(seconds=1))
-    assert len(_sessions) == _MAX_SESSIONS + 1  # noqa: S101 pytest assertion
+    assert len(sessions) == _MAX_SESSIONS + 1  # noqa: S101 pytest assertion
 
     # Touching an existing session runs the sweep again, which now sees
     # _MAX_SESSIONS + 1 and evicts the LRU session (the first minted, oldest
@@ -1275,9 +1389,9 @@ def test_exceeding_max_sessions_evicts_lru_first(tmp_path: Path) -> None:
     response = client.post("/chat", json={"session_id": newest, "message": "hi again"})
     assert response.status_code == 200  # noqa: S101 pytest assertion
 
-    assert minted[0] not in _sessions, "least-recently-used session should be evicted first"  # noqa: S101 pytest assertion
-    assert newest in _sessions  # noqa: S101 pytest assertion
-    assert len(_sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
+    assert minted[0] not in sessions, "least-recently-used session should be evicted first"  # noqa: S101 pytest assertion
+    assert newest in sessions  # noqa: S101 pytest assertion
+    assert len(sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
@@ -1301,7 +1415,9 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
 
-    state = _create_session("sess-pinned", store=store, clock=clock)
+    sessions: SessionRegistry = {}
+    bus = SessionEventBus()
+    state = _create_session("sess-pinned", sessions=sessions, bus=bus, store=store, clock=clock)
     req = ConfirmationRequest(
         subject_id="draft-pinned",
         subject_kind="draft",
@@ -1316,17 +1432,17 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
     # Push well past the idle TTL — the pinned session must survive.
     clock.tick(_SESSION_IDLE_TTL + timedelta(hours=1))
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    _evict_stale_sessions(clock, log=log)
-    assert "sess-pinned" in _sessions  # noqa: S101 pytest assertion
+    _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
+    assert "sess-pinned" in sessions  # noqa: S101 pytest assertion
 
     # It must also survive an LRU sweep even once the cap is exceeded — the
     # pinned session has the oldest last_used_at of the lot, so it would be
     # the first LRU candidate if it weren't filtered out.
     for i in range(_MAX_SESSIONS + 5):
-        _create_session(f"sess-filler-{i}", store=store, clock=clock)
-    _evict_stale_sessions(clock, log=log)
-    assert "sess-pinned" in _sessions  # noqa: S101 pytest assertion
-    assert len(_sessions) <= _MAX_SESSIONS + 1  # +1 for the pinned session itself  # noqa: S101 pytest assertion
+        _create_session(f"sess-filler-{i}", sessions=sessions, bus=bus, store=store, clock=clock)
+    _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
+    assert "sess-pinned" in sessions  # noqa: S101 pytest assertion
+    assert len(sessions) <= _MAX_SESSIONS + 1  # +1 for the pinned session itself  # noqa: S101 pytest assertion
 
     # Clean up: resolve so the awaited task doesn't dangle past the test.
     state.channel.resolve("draft-pinned", approved=False)
@@ -1340,12 +1456,7 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     sid = _mint(client)
@@ -1355,13 +1466,13 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
     _mint(client)
-    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert sid not in fastapi_app.state.sessions  # noqa: S101 pytest assertion
 
     # Even presenting the old, once-valid token, the session is gone for good.
     client.cookies.set(f"cab_session_8000_{sid}", stale_token)
     response = client.post("/chat", json={"session_id": sid, "message": "hi again"})
     assert response.status_code == 403  # noqa: S101 pytest assertion
-    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert sid not in fastapi_app.state.sessions  # noqa: S101 pytest assertion
 
 
 # ---------- SSE stream lifecycle and bus cleanup ----------
@@ -1371,10 +1482,12 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
 # test_get_events_route_is_registered).
 
 
-async def test_event_stream_close_removes_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
-    async with _async_client(_new_app(tmp_path)) as client:
+async def test_event_stream_close_removes_bus_entry(tmp_path: Path) -> None:
+    fastapi_app = _new_app(tmp_path)
+    bus = fastapi_app.state.bus
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
-        stream = _event_stream(bus, _sessions[sid].channel, sid)
+        stream = _event_stream(bus, fastapi_app.state.sessions[sid].channel, sid)
         first = asyncio.ensure_future(anext(stream))
         await await_subscribers(bus, sid, 1)
 
@@ -1387,12 +1500,14 @@ async def test_event_stream_close_removes_bus_entry(tmp_path: Path, bus: Session
 
 
 async def test_event_stream_replays_pending_confirmation_to_late_subscriber(
-    tmp_path: Path, bus: SessionEventBus
+    tmp_path: Path,
 ) -> None:
     """A prompt published while no stream was open still reaches the next stream."""
-    async with _async_client(_new_app(tmp_path)) as client:
+    fastapi_app = _new_app(tmp_path)
+    bus = fastapi_app.state.bus
+    async with _async_client(fastapi_app) as client:
         sid = await _amint(client)
-        channel = _sessions[sid].channel
+        channel = fastapi_app.state.sessions[sid].channel
         task = asyncio.ensure_future(channel.request(_confirmation_req("draft-late")))
         await _await_pending(channel)
         assert bus.session_count() == 0, "published into an empty bus"  # noqa: S101 pytest assertion
@@ -1412,18 +1527,20 @@ async def test_event_stream_replays_pending_confirmation_to_late_subscriber(
         await asyncio.wait_for(task, timeout=3.0)
 
 
-async def test_event_stream_never_replays_another_sessions_prompt(
-    tmp_path: Path, bus: SessionEventBus
-) -> None:
+async def test_event_stream_never_replays_another_sessions_prompt(tmp_path: Path) -> None:
     fastapi_app = _new_app(tmp_path)
-    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+    bus = fastapi_app.state.bus
+    async with (
+        _async_client(fastapi_app) as client_a,
+        _async_client(fastapi_app, lifespan=False) as client_b,
+    ):
         sid_a = await _amint(client_a)
         sid_b = await _amint(client_b)
-        channel_b = _sessions[sid_b].channel
+        channel_b = fastapi_app.state.sessions[sid_b].channel
         task = asyncio.ensure_future(channel_b.request(_confirmation_req("draft-of-b")))
         await _await_pending(channel_b)
 
-        stream_a = _event_stream(bus, _sessions[sid_a].channel, sid_a)
+        stream_a = _event_stream(bus, fastapi_app.state.sessions[sid_a].channel, sid_a)
         first = asyncio.ensure_future(anext(stream_a))
         await await_subscribers(bus, sid_a, 1)
         bus.publish(sid_a, {"kind": "marker"})
@@ -1445,17 +1562,18 @@ def _app_with_fixed_cid(tmp_path: Path) -> FastAPI:
 
 
 async def test_chat_turn_failure_publishes_generic_error_with_correlation_id(
-    tmp_path: Path, bus: SessionEventBus
+    tmp_path: Path,
 ) -> None:
     async def _failing_run_turn(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("internal-detail-x")
 
+    fastapi_app = _app_with_fixed_cid(tmp_path)
+    bus = fastapi_app.state.bus
     with (
         patch("agentic_cab.web.app.run_turn", new=_failing_run_turn),
-        patch("agentic_cab.web.app.Anthropic"),
         capture_logs() as logs,
     ):
-        async with _async_client(_app_with_fixed_cid(tmp_path)) as client:
+        async with _async_client(fastapi_app) as client:
             sid = await _amint(client)
             with bus.open(sid) as sub:
                 response = await client.post("/chat", json={"session_id": sid, "message": "hi"})
@@ -1488,7 +1606,7 @@ def test_unhandled_route_error_returns_generic_500_with_correlation_id(tmp_path:
     sid = _mint(client)
     with (
         patch(
-            "agentic_cab.web.app.JSONLActionLog.read",
+            "agentic_cab.adapters.action_log.JSONLActionLog.read",
             side_effect=RuntimeError("internal-detail-x"),
         ),
         capture_logs() as logs,
@@ -1517,8 +1635,9 @@ async def test_confirmation_404_does_not_echo_subject_id(tmp_path: Path) -> None
     assert "probe-subject-123" not in response.text  # noqa: S101 pytest assertion
 
 
-def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+def test_idle_eviction_closes_session_bus_entry(tmp_path: Path) -> None:
     client, clock = _make_clocked_client(tmp_path)
+    bus = _app_state(client).bus
     sid = _mint(client)
     bus.open(sid)
     bus.open(sid)
@@ -1526,28 +1645,32 @@ def test_idle_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEven
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
     _mint(client)  # runs the eviction sweep
 
-    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert sid not in _app_state(client).sessions  # noqa: S101 pytest assertion
     assert bus.subscriber_count(sid) == 0  # noqa: S101 pytest assertion
     assert bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
-def test_lru_eviction_closes_session_bus_entry(tmp_path: Path, bus: SessionEventBus) -> None:
+def test_lru_eviction_closes_session_bus_entry(tmp_path: Path) -> None:
     from agentic_cab.adapters.action_log import JSONLActionLog
     from agentic_cab.adapters.state_store import SqliteStateStore
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
+    sessions: SessionRegistry = {}
+    bus = SessionEventBus()
     sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
     for sid in sids:
-        _create_session(sid, store=store, clock=clock)
+        _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
         clock.tick(timedelta(seconds=1))
     bus.open(sids[0])  # least recently used: evicted
     bus.open(sids[1])  # survives
 
-    _evict_stale_sessions(clock, log=JSONLActionLog(log_dir=tmp_path / "logs"))
+    _evict_stale_sessions(
+        clock, sessions=sessions, bus=bus, log=JSONLActionLog(log_dir=tmp_path / "logs")
+    )
 
-    assert sids[0] not in _sessions  # noqa: S101 pytest assertion
+    assert sids[0] not in sessions  # noqa: S101 pytest assertion
     assert bus.subscriber_count(sids[0]) == 0  # noqa: S101 pytest assertion
     assert bus.subscriber_count(sids[1]) == 1  # noqa: S101 pytest assertion
     assert bus.session_count() == 1  # noqa: S101 pytest assertion
@@ -1594,13 +1717,15 @@ def test_idle_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> Non
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sessions: SessionRegistry = {}
+    bus = SessionEventBus()
     sid = _ulid(1)
-    _record_tail(_create_session(sid, store=store, clock=clock))
+    _record_tail(_create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock))
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
-    _evict_stale_sessions(clock, log=log)
+    _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
 
-    assert sid not in _sessions  # noqa: S101 pytest assertion
+    assert sid not in sessions  # noqa: S101 pytest assertion
     _assert_one_evicted_session_cost_row(log, sid)
 
 
@@ -1612,15 +1737,17 @@ def test_lru_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> None
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sessions: SessionRegistry = {}
+    bus = SessionEventBus()
     sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
     for sid in sids:
-        _create_session(sid, store=store, clock=clock)
+        _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
         clock.tick(timedelta(seconds=1))
-    _record_tail(_sessions[sids[0]])  # least recently used: evicted
+    _record_tail(sessions[sids[0]])  # least recently used: evicted
 
-    _evict_stale_sessions(clock, log=log)
+    _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
 
-    assert sids[0] not in _sessions  # noqa: S101 pytest assertion
+    assert sids[0] not in sessions  # noqa: S101 pytest assertion
     _assert_one_evicted_session_cost_row(log, sids[0])
     # Surviving sessions are not drained, and an empty meter writes no row.
     assert log.read(sids[1]) == []  # noqa: S101 pytest assertion
@@ -1635,8 +1762,10 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
     store = SqliteStateStore(db_path=tmp_path / "state.db", check_same_thread=False)
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
+    sessions: SessionRegistry = {}
+    bus = SessionEventBus()
     sid = _ulid(1)
-    state = _create_session(sid, store=store, clock=clock)
+    state = _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
     _record_tail(state)
     req = ConfirmationRequest(
         subject_id="draft-pinned",
@@ -1651,10 +1780,10 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(hours=1))
     for i in range(_MAX_SESSIONS + 5):
-        _create_session(_ulid(100 + i), store=store, clock=clock)
-    _evict_stale_sessions(clock, log=log)
+        _create_session(_ulid(100 + i), sessions=sessions, bus=bus, store=store, clock=clock)
+    _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
 
-    assert sid in _sessions  # noqa: S101 pytest assertion
+    assert sid in sessions  # noqa: S101 pytest assertion
     assert [r for r in log.read(sid) if r["kind"] == "session_cost"] == []  # noqa: S101 pytest assertion
     assert len(state.meter.drain()) == len(_TAIL_CALLS), "a pinned session keeps its meter"  # noqa: S101 pytest assertion
 
@@ -1664,7 +1793,7 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
 
 @pytest.mark.parametrize("route", ["sessions", "chat"])
 def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
-    tmp_path: Path, bus: SessionEventBus, route: str
+    tmp_path: Path, route: str
 ) -> None:
     """Eviction runs inside another user's request; a broken log must not 500 it.
 
@@ -1673,31 +1802,34 @@ def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
     """
     from tests.unit._cost_helpers import SessionCostFailingLog
 
-    client, clock = _make_clocked_client(tmp_path)
+    # The app's one action log is built in its lifespan, which the client starts.
+    with patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog):
+        client, clock = _make_clocked_client(tmp_path)
+    sessions, bus = _app_state(client).sessions, _app_state(client).bus
     stale_sid = _mint(client)
-    _record_tail(_sessions[stale_sid])
+    _record_tail(sessions[stale_sid])
     bus.open(stale_sid)
     clock.tick(_SESSION_IDLE_TTL)
     caller_sid = _mint(client)  # stale_sid is exactly at the TTL: not yet evicted
     clock.tick(timedelta(seconds=1))
-    assert stale_sid in _sessions  # noqa: S101 pytest assertion
+    assert stale_sid in sessions  # noqa: S101 pytest assertion
 
-    with patch("agentic_cab.web.app.JSONLActionLog", SessionCostFailingLog):
-        if route == "sessions":
-            response = client.post("/sessions")
-        else:
-            response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
+    if route == "sessions":
+        response = client.post("/sessions")
+    else:
+        response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
 
     assert response.status_code == 200  # noqa: S101 pytest assertion
-    assert stale_sid not in _sessions  # noqa: S101 pytest assertion
+    assert stale_sid not in sessions  # noqa: S101 pytest assertion
     assert bus.subscriber_count(stale_sid) == 0  # noqa: S101 pytest assertion
-    assert caller_sid in _sessions  # noqa: S101 pytest assertion
+    assert caller_sid in sessions  # noqa: S101 pytest assertion
 
 
-def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient, bus: SessionEventBus) -> None:
+def test_unknown_session_ids_do_not_grow_bus_memory(app: TestClient) -> None:
+    bus = _app_state(app).bus
     unknown = [_ulid(1000 + i) for i in range(50)]
     for sid in unknown:
         assert app.get("/events", params={"session_id": sid}).status_code == 403  # noqa: S101 pytest assertion
         bus.publish(sid, {"kind": "action_log"})
     assert bus.session_count() == 0  # noqa: S101 pytest assertion
-    assert not _sessions  # noqa: S101 pytest assertion
+    assert not _app_state(app).sessions  # noqa: S101 pytest assertion

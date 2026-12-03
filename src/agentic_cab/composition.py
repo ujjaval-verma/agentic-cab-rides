@@ -5,6 +5,12 @@ tool handlers here, so each surface wires the same seven tools the same way.
 The REPL entry point `run_repl` lives here too; it drives `agent/chat.py`'s
 loop and owns the `repl_exit` session-cost emission.
 
+Web lifetimes: `build_web_dependencies` builds what one web app shares across
+all its sessions (store, HTTP client, the geocoder over that client, model
+client, action log). The app's lifespan holds it and closes it with
+`WebDependencies.aclose`. `new_web_session_adapters` builds the per-session
+pieces.
+
 This module sits at the shell level beside `__main__.py`, `web/` and
 `scenarios/`: it imports adapters, tools and agent, and nothing below it imports
 it (invariant 1).
@@ -23,7 +29,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -107,11 +113,19 @@ def _urandom_seed() -> int:
 
 
 def build_geocoder(
-    *, cache_dir: Path, read_only_dirs: Sequence[Path], http: httpx.AsyncClient
+    *,
+    cache_dir: Path,
+    read_only_dirs: Sequence[Path],
+    http: httpx.AsyncClient,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> NominatimGeocoder:
-    """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written."""
+    """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written.
+
+    `monotonic`/`sleep` drive the 1 req/s throttle; `None` keeps the adapter's defaults.
+    """
     cache = GeocodeCache(cache_dir=cache_dir, read_only_dirs=tuple(read_only_dirs))
-    return NominatimGeocoder(cache=cache, http=http)
+    return NominatimGeocoder(cache=cache, http=http, monotonic=monotonic, sleep=sleep)
 
 
 def _runtime(
@@ -288,6 +302,95 @@ def build_scenario_runtime(
         geocoder=build_geocoder(
             cache_dir=run_cache_dir, read_only_dirs=(geocode_fixtures_dir,), http=http
         ),
+    )
+
+
+@dataclass(frozen=True)
+class WebDependencies:
+    """What one web app builds once in its lifespan and shares across every session.
+
+    `aclose` releases the resources that hold handles: the model client, the
+    HTTP client (which the geocoder uses, so its throttle dies with it) and the
+    SQLite connection. The action log holds no handle (it opens its file per
+    `emit`), so there is nothing to close for it.
+    """
+
+    store: SqliteStateStore
+    http: httpx.AsyncClient
+    geocoder: NominatimGeocoder
+    model_client: Anthropic
+    action_log: JSONLActionLog
+
+    async def aclose(self) -> None:
+        """Close each resource; a failure is logged and the rest are still closed."""
+        try:
+            self.model_client.close()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="model_client")
+        try:
+            await self.http.aclose()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="http")
+        try:
+            self.store.close()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="store")
+
+
+def _web_geocode_cache(settings: RuntimeSettings) -> GeocodeCache:
+    """Live cache writable under the data dir; fixtures are read-only. Creates the cache dir."""
+    return GeocodeCache(
+        cache_dir=settings.geocode_cache_dir, read_only_dirs=(settings.geocode_fixtures_dir,)
+    )
+
+
+def build_web_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
+    """The web geocoder: live cache writable under the data dir; fixtures are read-only."""
+    return NominatimGeocoder(cache=_web_geocode_cache(settings), http=http)
+
+
+def _default_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=10)
+
+
+def build_web_dependencies(
+    settings: RuntimeSettings,
+    *,
+    http_factory: Callable[[], httpx.AsyncClient] | None = None,
+    model_client_factory: Callable[[], Anthropic] | None = None,
+) -> WebDependencies:
+    """Build one web app's shared store, HTTP client, geocoder, model client and log.
+
+    `None` factories mean production: `httpx.AsyncClient(timeout=10)` and
+    `Anthropic()` (which makes no request until a turn runs). The geocoder uses
+    the same HTTP client, so the app has one Nominatim throttle for all its
+    sessions. The store allows cross-thread use and its schema is applied once.
+    Every step that can fail (schema, the geocode cache and action log dirs, the
+    model client) runs before the HTTP client is built; if one fails, the store
+    and model client already opened are closed before the error propagates. The
+    HTTP client comes last, so it is never left open and never needs an await here.
+    """
+    store = SqliteStateStore(db_path=settings.data_dir / "state.db", check_same_thread=False)
+    try:
+        store.apply_schema()
+        geocode_cache = _web_geocode_cache(settings)
+        action_log = JSONLActionLog(log_dir=settings.log_dir)
+        model_client = (model_client_factory or Anthropic)()
+    except BaseException:
+        store.close()
+        raise
+    try:
+        http = (http_factory or _default_http_client)()
+    except BaseException:
+        model_client.close()
+        store.close()
+        raise
+    return WebDependencies(
+        store=store,
+        http=http,
+        geocoder=NominatimGeocoder(cache=geocode_cache, http=http),
+        model_client=model_client,
+        action_log=action_log,
     )
 
 

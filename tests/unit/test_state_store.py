@@ -1,3 +1,4 @@
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -98,6 +99,20 @@ def test_claim_or_recall_in_progress_returns_in_progress(store: SqliteStateStore
     second = store.claim_or_recall(key, scope="confirm")
     assert second.status == "in_progress"  # noqa: S101 pytest assertion
     assert second.booking_id is None  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("thread_mode", ["same_thread", "shared_with_write_lock"])
+def test_close_closes_the_connection_and_is_idempotent(tmp_path: Path, thread_mode: str) -> None:
+    s = SqliteStateStore(
+        db_path=tmp_path / "state.db", check_same_thread=thread_mode == "same_thread"
+    )
+    s.apply_schema()
+
+    s.close()
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        s.list_pending_confirmations(now=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    s.close()  # second close is a no-op
 
 
 def test_schema_apply_is_idempotent(store: SqliteStateStore) -> None:

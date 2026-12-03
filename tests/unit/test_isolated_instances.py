@@ -1,13 +1,12 @@
 """Two instances with different AGENTIC_CAB_* values never share files or a port.
 
-No model, no network, no API key. Limit: two apps built in one process still
-share the module-level `_sessions` registry and `_bus` in web/app.py; real
-instances are separate uvicorn processes (see README "Running two instances").
+No model, no network, no API key. Real instances are separate uvicorn processes
+(see README "Running two instances"); two apps built in one process also share
+no session registry or SSE bus, since both live on each app's `state`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -19,18 +18,12 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from agentic_cab import __main__ as cli
+from agentic_cab.composition import build_web_geocoder
 from agentic_cab.core.settings import RuntimeSettings
-from agentic_cab.web.app import _build_geocoder, _sessions, create_app
+from agentic_cab.web.app import create_app
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 _PAYLOAD = [{"display_name": "1 Test St", "lat": "1.0", "lon": "2.0", "importance": 0.9}]
-
-
-@pytest.fixture(autouse=True)
-def _isolated_sessions() -> Iterator[None]:
-    _sessions.clear()
-    yield
-    _sessions.clear()
 
 
 def _env(root: Path, port: int) -> dict[str, str]:
@@ -113,8 +106,8 @@ async def test_each_geocoder_caches_only_under_its_own_data_dir(
         )
 
     with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        await _build_geocoder(a, http=_http()).geocode("query for a")
-        await _build_geocoder(b, http=_http()).geocode("query for b")
+        await build_web_geocoder(a, http=_http()).geocode("query for a")
+        await build_web_geocoder(b, http=_http()).geocode("query for b")
 
     a_files = _files_under(tmp_path / "a")
     b_files = _files_under(tmp_path / "b")
@@ -126,13 +119,38 @@ async def test_each_geocoder_caches_only_under_its_own_data_dir(
     assert _snapshot(fixtures) == before  # noqa: S101 pytest assertion
 
 
+def test_two_apps_in_one_process_share_no_session_state(tmp_path: Path) -> None:
+    """Each app owns its session registry and SSE bus; neither sees the other's sessions.
+
+    Both apps serve the same port, so A's cookie carries the exact name B would
+    look up: only B's own registry can refuse it.
+    """
+    a = RuntimeSettings.from_env(_env(tmp_path / "a", 8101))
+    b = RuntimeSettings.from_env(_env(tmp_path / "b", 8101))
+    app_a, app_b = create_app(settings=a), create_app(settings=b)
+    with (
+        TestClient(app_a, base_url=_LOOPBACK_BASE_URL) as ca,
+        TestClient(app_b, base_url=_LOOPBACK_BASE_URL) as cb,
+    ):
+        assert app_a.state.sessions is not app_b.state.sessions  # noqa: S101 pytest assertion
+        assert app_a.state.bus is not app_b.state.bus  # noqa: S101 pytest assertion
+
+        sid_a = ca.post("/sessions").json()["session_id"]
+        assert sid_a in app_a.state.sessions  # noqa: S101 pytest assertion
+        assert sid_a not in app_b.state.sessions  # noqa: S101 pytest assertion
+
+        for name, value in ca.cookies.items():
+            cb.cookies.set(name, value)  # one browser jar
+        assert cb.get(f"/sessions/{sid_a}/log").status_code == 403  # noqa: S101 pytest assertion
+        assert ca.get(f"/sessions/{sid_a}/log").status_code == 200  # noqa: S101 pytest assertion
+
+
 def test_one_apps_cookie_sweep_leaves_the_other_apps_session_cookies_alone(
     instances: tuple[RuntimeSettings, RuntimeSettings, Path],
 ) -> None:
     """Browsers share cookies across ports, so tab B sends tab A's session cookie.
 
-    Separate processes do not share `_sessions`; A's entry is set aside while B
-    mints to model that, then restored to show A's tab still authorizes.
+    B's sweep must not expire A's cookie, and A's tab still authorizes afterwards.
     """
     a, b, _ = instances
     with (
@@ -144,7 +162,6 @@ def test_one_apps_cookie_sweep_leaves_the_other_apps_session_cookies_alone(
         assert a_cookies  # noqa: S101 pytest assertion
         for name, value in a_cookies.items():
             cb.cookies.set(name, value)  # one browser jar, two ports
-        state_a = _sessions.pop(sid_a)  # B's process cannot see A's sessions
 
         response = cb.post("/sessions")
         assert response.status_code == 200  # noqa: S101 pytest assertion
@@ -152,7 +169,6 @@ def test_one_apps_cookie_sweep_leaves_the_other_apps_session_cookies_alone(
         assert not any(h.split("=", 1)[0] in a_cookies for h in swept), swept  # noqa: S101 pytest assertion
         assert {n: cb.cookies.get(n) for n in a_cookies} == a_cookies  # noqa: S101 pytest assertion
 
-        _sessions[sid_a] = state_a
         ca.cookies.clear()
         for name, value in cb.cookies.items():
             ca.cookies.set(name, value)

@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -272,66 +272,107 @@ def test_formatted_string_is_cached_as_alias_after_seed_hit(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# Throttle — sleep is called AFTER the network call, first call is immediate
+# Throttle — sleep only when the next call is < 1 s after the last one
 # ---------------------------------------------------------------------------
 
 
-def test_throttle_sleep_called_after_network_call(tmp_path: Path) -> None:
-    """asyncio.sleep(1.0) is called after the HTTP call, not before."""
+class _FakeClock:
+    """Monotonic seconds the test advances by hand; the sleeper advances it too."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+def _throttled_geocoder(tmp_path: Path, http: AsyncMock, clock: _FakeClock) -> NominatimGeocoder:
+    return NominatimGeocoder(
+        cache=GeocodeCache(cache_dir=tmp_path),
+        http=http,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+
+
+def test_first_miss_never_sleeps(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+
+    asyncio.run(g.geocode("query alpha"))
+
+    assert clock.sleeps == []  # noqa: S101 pytest assertion
+
+
+def test_second_miss_within_one_second_sleeps_the_remainder(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+
+    async def run() -> None:
+        await g.geocode("query alpha")
+        clock.now += 0.3
+        await g.geocode("query beta")
+
+    asyncio.run(run())
+
+    assert clock.sleeps == [pytest.approx(0.7)]  # noqa: S101 pytest assertion
+
+
+def test_miss_more_than_one_second_after_the_last_does_not_sleep(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+
+    async def run() -> None:
+        await g.geocode("query alpha")
+        clock.now += 1.5
+        await g.geocode("query beta")
+
+    asyncio.run(run())
+
+    assert clock.sleeps == []  # noqa: S101 pytest assertion
+
+
+def test_concurrent_misses_are_serialised_and_the_second_sleeps(tmp_path: Path) -> None:
+    """Two misses racing via gather go one at a time; the second waits out the second."""
+    clock = _FakeClock()
     http = _make_http_mock(_SINGLE_RESULT)
-    g = _make_geocoder(tmp_path, http)
-
-    call_order: list[str] = []
-
+    call_times: list[float] = []
     original_get = http.get
 
-    async def tracked_get(*args: object, **kwargs: object) -> object:
-        call_order.append("http_get")
+    async def timed_get(*args: object, **kwargs: object) -> object:
+        call_times.append(clock.now)
+        await asyncio.sleep(0)  # yield inside the lock so the other miss can contend
         return await original_get(*args, **kwargs)
 
-    http.get = AsyncMock(side_effect=tracked_get)
+    http.get = AsyncMock(side_effect=timed_get)
+    g = _throttled_geocoder(tmp_path, http, clock)
 
     async def run() -> None:
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-
-            async def tracked_sleep(delay: float) -> None:
-                call_order.append(f"sleep({delay:.1f})")
-
-            mock_sleep.side_effect = tracked_sleep
-            await g.geocode("Market & Powell, San Francisco")
-            # The sleep should have been called with ~1.0
-            mock_sleep.assert_called_once()
-            assert mock_sleep.call_args[0][0] == pytest.approx(1.0)  # noqa: S101 pytest assertion
-
-        # http_get must appear before sleep
-        http_idx = call_order.index("http_get")
-        sleep_idx = next(i for i, v in enumerate(call_order) if v.startswith("sleep"))
-        assert http_idx < sleep_idx, f"Expected http before sleep; got {call_order}"  # noqa: S101 pytest assertion
+        await asyncio.gather(g.geocode("query alpha"), g.geocode("query beta"))
 
     asyncio.run(run())
 
+    assert clock.sleeps == [pytest.approx(1.0)]  # noqa: S101 pytest assertion
+    assert call_times[1] - call_times[0] == pytest.approx(1.0)  # noqa: S101 pytest assertion
 
-def test_second_call_within_one_second_waits(tmp_path: Path) -> None:
-    """If two calls arrive within 1 s of each other the second is delayed."""
-    http = _make_http_mock(_SINGLE_RESULT * 2)  # two different results to avoid cache hit
-    # Two separate geocoders share the same underlying lock — simulate via
-    # a single geocoder with two different un-cached queries.
-    cache = GeocodeCache(cache_dir=tmp_path)
-    g = NominatimGeocoder(cache=cache, http=http)
 
-    sleep_calls: list[float] = []
+def test_cache_hits_never_touch_the_throttle(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    http = _make_http_mock(_SINGLE_RESULT)
+    g = _throttled_geocoder(tmp_path, http, clock)
 
     async def run() -> None:
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-
-            async def record_sleep(delay: float) -> None:
-                sleep_calls.append(delay)
-
-            mock_sleep.side_effect = record_sleep
-
-            # First call — no delay before, sleep(1) after
-            await g.geocode("query alpha unique")
-            first_sleep_count = len(sleep_calls)
-            assert first_sleep_count >= 1  # noqa: S101 pytest assertion
+        await g.geocode("query alpha")
+        clock.now += 0.1
+        await g.geocode("query alpha")
+        await g.geocode("query alpha")
 
     asyncio.run(run())
+
+    assert clock.sleeps == []  # noqa: S101 pytest assertion
+    assert http.get.call_count == 1  # noqa: S101 pytest assertion

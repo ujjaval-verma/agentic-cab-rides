@@ -14,9 +14,16 @@ Confidence-mapping rationale (spec §10 low-confidence structural signal):
     alternates=[], independent of how many results Nominatim returned.
 
 Throttle (Nominatim ToS — max 1 req/sec):
-  - One asyncio.Lock guards the HTTP call.
-  - The pattern is: acquire lock → call HTTP → sleep(1.0) → release.
-  - First call is immediate (no pre-sleep). The sleep always happens AFTER the call.
+  - One asyncio.Lock guards the HTTP call, so concurrent misses go one at a time.
+  - Inside the lock: if less than 1 s has passed since the last call finished
+    (`_last_call_at`), sleep the remainder; then call HTTP and, once it finishes
+    (success or failure), record `_last_call_at`. No sleep after. Spacing is thus
+    measured from the end of one call to the start of the next, never start to start.
+  - The first call, and any call 1 s or more since the last call finished, is
+    immediate. Cache hits never touch the throttle.
+  - The time source (`monotonic`) and `sleep` are injected (defaults `time.monotonic`
+    and `asyncio.sleep`, bound at construction) so tests drive it without real sleeps.
+  - The throttle is per instance: every caller sharing one geocoder shares its spacing.
 
 PII: raw query text is never logged. Only the SHA-1 hash prefix is safe to log.
 """
@@ -24,6 +31,8 @@ PII: raw query text is never logged. Only the SHA-1 hash prefix is safe to log.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any, Self
 
 import httpx
@@ -49,13 +58,25 @@ class NominatimGeocoder:
     Args:
         cache: GeocodeCache instance for fixture storage.
         http: httpx.AsyncClient (real or mocked).
+        monotonic: seconds source for the throttle (default `time.monotonic`).
+        sleep: awaitable sleeper for the throttle (default `asyncio.sleep`).
     """
 
-    def __init__(self: Self, cache: GeocodeCache, http: httpx.AsyncClient) -> None:
+    def __init__(
+        self: Self,
+        cache: GeocodeCache,
+        http: httpx.AsyncClient,
+        *,
+        monotonic: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
         self._cache = cache
         self._http = http
+        self._monotonic: Callable[[], float] = monotonic or time.monotonic
+        self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
         self._lock = asyncio.Lock()
-        self._last_call_at: float = 0.0
+        # None until the first HTTP call, so the first call never waits.
+        self._last_call_at: float | None = None
 
     async def geocode(self: Self, query: str) -> AddressRef:
         """Geocode *query*, returning a cached result if available.
@@ -83,22 +104,27 @@ class NominatimGeocoder:
     async def _fetch(self: Self, query: str) -> AddressRef:
         """Make a throttled Nominatim HTTP request and map to AddressRef."""
         async with self._lock:
+            if self._last_call_at is not None:
+                elapsed = self._monotonic() - self._last_call_at
+                if elapsed < _THROTTLE_SECS:
+                    await self._sleep(_THROTTLE_SECS - elapsed)
             params: dict[str, str] = {
                 "q": query,
                 "format": "json",
                 "addressdetails": "1",
                 "limit": str(_MAX_ALTERNATES + 1),
             }
-            response = await self._http.get(
-                _NOMINATIM_URL,
-                params=params,
-                headers={"User-Agent": _USER_AGENT},
-            )
+            try:
+                response = await self._http.get(
+                    _NOMINATIM_URL,
+                    params=params,
+                    headers={"User-Agent": _USER_AGENT},
+                )
+            finally:
+                # Recorded even when the request fails: a failed request still counts.
+                self._last_call_at = self._monotonic()
             response.raise_for_status()
             results: list[dict[str, Any]] = response.json()
-
-            # Throttle: sleep AFTER the call so the first call is immediate.
-            await asyncio.sleep(_THROTTLE_SECS)
 
         if not results:
             msg = "Nominatim returned no results"
