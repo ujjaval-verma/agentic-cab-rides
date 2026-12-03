@@ -5,6 +5,12 @@ tool handlers here, so each surface wires the same seven tools the same way.
 The REPL entry point `run_repl` lives here too; it drives `agent/chat.py`'s
 loop and owns the `repl_exit` session-cost emission.
 
+Web lifetimes: `build_web_dependencies` builds what one web app shares across
+all its sessions (store, HTTP client, the geocoder over that client, model
+client, action log). The app's lifespan holds it and closes it with
+`WebDependencies.aclose`. `new_web_session_adapters` builds the per-session
+pieces.
+
 This module sits at the shell level beside `__main__.py`, `web/` and
 `scenarios/`: it imports adapters, tools and agent, and nothing below it imports
 it (invariant 1).

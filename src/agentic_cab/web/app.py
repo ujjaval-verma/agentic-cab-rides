@@ -28,11 +28,20 @@ Errors: a failed chat turn (SSE `error` event) and any unhandled route
 exception (500) carry only `"internal error"` plus a ULID `correlation_id`; the
 exception detail is logged to structlog under that id and never sent.
 
+State: everything lives on the app, so two `create_app()` instances share
+nothing. `app.state.sessions` (the session registry) and `app.state.bus` (the
+SSE bus) exist from construction. The lifespan builds `app.state.deps` once
+(`composition.build_web_dependencies`): the store, HTTP client, geocoder,
+model client and action log every session's turns share. On shutdown it
+closes them (`WebDependencies.aclose`). No route builds any of these per
+request.
+
 Layer: web/* may import from composition, agent/, tools/, adapters/. Nothing in
 agent/, tools/ or adapters/ may import from here (invariant 1). Per-session sim,
 meter and geocode ledger come from `composition.new_web_session_adapters`, the
-geocoder from `composition.build_geocoder`, and the tool definitions and handlers
-from `tools/catalog.py`; each session's `WebConfirmationChannel` is built here.
+shared dependencies from `composition.build_web_dependencies`, and the tool
+definitions and handlers from `tools/catalog.py`. Each session's
+`WebConfirmationChannel` is built here.
 """
 
 from __future__ import annotations

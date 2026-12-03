@@ -146,9 +146,33 @@ reconnect gap still reaches the human. Seeing a prompt grants nothing: one
 `resolve()` decides, once, with the session's principal. A bus entry exists
 only while it has a subscriber: `publish` with no subscriber drops the row and
 creates nothing, the stream's subscription is closed when the client
-disconnects, and session eviction (idle or LRU) calls `_bus.close_session(sid)`
-to end that session's streams. Publishes to unknown or evicted ids therefore
-cannot grow memory; the JSONL action log stays the durable record.
+disconnects, and session eviction (idle or LRU) calls
+`app.state.bus.close_session(sid)` to end that session's streams. Publishes to
+unknown or evicted ids therefore cannot grow memory; the JSONL action log stays
+the durable record.
+
+Dependency lifetime: each `create_app()` owns its state on `app.state`, so two
+apps in one process share nothing. The session registry (`app.state.sessions`)
+and SSE bus (`app.state.bus`) are set when the app is built. The app lifespan
+calls `composition.build_web_dependencies` once and keeps the result on
+`app.state.deps`: one `SqliteStateStore` (schema applied once, one connection
+whose write lock serialises every web writer), one `httpx.AsyncClient`, one
+`NominatimGeocoder` over that client, one model client (`Anthropic`; tests
+inject `model_client_factory` / `http_client_factory`), and one
+`JSONLActionLog`. That single log still writes one file per session: it routes
+each row by its own `session_id` to `logs/<session_id>.jsonl` and opens the
+file per `emit`. On shutdown, `WebDependencies.aclose()` closes the model
+client, the HTTP client and the store, each tried even if an earlier close
+fails. The log holds no file handle, so it has nothing to close. Per-session
+pieces (sim, cost meter, geocode ledger, `WebConfirmationChannel`) are still
+built per session in `_create_session`.
+
+Nominatim throttle (at most 1 request/second, per its usage policy): the
+geocoder keeps one lock and `_last_call_at` (monotonic). A cache miss waits
+only for the rest of the second since the previous request. The first request,
+and any request a second or more after the last, goes straight out, with no
+sleep afterwards. The geocoder is per app, so every session of an app shares
+one spacing. Separate processes each have their own.
 
 Error contract: the browser never sees exception text. A failed chat turn
 publishes `{"kind": "error", "message": "internal error", "correlation_id": …}`
