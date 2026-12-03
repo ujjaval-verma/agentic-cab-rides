@@ -7,14 +7,16 @@ that one meter is shared by every consumer in a session.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
+from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock, SystemClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
@@ -23,9 +25,11 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.composition import (
     Runtime,
+    WebDependencies,
     build_geocoder,
     build_repl_runtime,
     build_scenario_runtime,
+    build_web_dependencies,
     new_web_session_adapters,
 )
 from agentic_cab.core.settings import RuntimeSettings
@@ -195,6 +199,66 @@ def test_build_geocoder_passes_cache_kwargs(tmp_path: Path) -> None:
             cache_dir=tmp_path / "cache", read_only_dirs=(tmp_path / "fx",), http=_mock_http()
         )
     assert calls == [((), {"cache_dir": tmp_path / "cache", "read_only_dirs": (tmp_path / "fx",)})]  # noqa: S101 pytest assertion
+
+
+# ---------- Web (per-app dependencies) ----------
+
+
+def _web_deps(tmp_path: Path, model_client: MagicMock | None = None) -> WebDependencies:
+    client = model_client if model_client is not None else MagicMock()
+    return build_web_dependencies(
+        _settings(tmp_path), http_factory=_mock_http, model_client_factory=lambda: client
+    )
+
+
+@pytest.mark.asyncio
+async def test_web_dependencies_geocoder_goes_through_the_shared_http_client(
+    tmp_path: Path,
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_NOMINATIM_PAYLOAD)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    deps = build_web_dependencies(
+        _settings(tmp_path), http_factory=lambda: http, model_client_factory=MagicMock
+    )
+    try:
+        assert deps.http is http  # noqa: S101 pytest assertion
+        await deps.geocoder.geocode("somewhere new")
+        assert len(seen) == 1  # noqa: S101 pytest assertion
+        assert deps.store.list_active_bookings() == []  # noqa: S101 pytest assertion schema applied
+        assert isinstance(deps.action_log, JSONLActionLog)  # noqa: S101 pytest assertion
+    finally:
+        await deps.aclose()
+
+
+@pytest.mark.asyncio
+async def test_web_dependencies_aclose_closes_every_resource(tmp_path: Path) -> None:
+    model_client = MagicMock()
+    deps = _web_deps(tmp_path, model_client)
+
+    await deps.aclose()
+
+    assert deps.http.is_closed  # noqa: S101 pytest assertion
+    with pytest.raises(sqlite3.ProgrammingError):
+        deps.store.list_active_bookings()
+    model_client.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_web_dependencies_aclose_continues_past_a_failing_close(tmp_path: Path) -> None:
+    model_client = MagicMock()
+    model_client.close.side_effect = RuntimeError("boom")
+    deps = _web_deps(tmp_path, model_client)
+
+    await deps.aclose()
+
+    assert deps.http.is_closed  # noqa: S101 pytest assertion
+    with pytest.raises(sqlite3.ProgrammingError):
+        deps.store.list_active_bookings()
 
 
 def test_new_web_session_adapters_are_fresh_per_session(tmp_path: Path) -> None:

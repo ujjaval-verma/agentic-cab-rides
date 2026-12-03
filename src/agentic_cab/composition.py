@@ -299,6 +299,83 @@ def build_scenario_runtime(
     )
 
 
+@dataclass(frozen=True)
+class WebDependencies:
+    """What one web app builds once in its lifespan and shares across every session.
+
+    `aclose` releases the resources that hold handles: the model client, the
+    HTTP client (which the geocoder uses, so its throttle dies with it) and the
+    SQLite connection. The action log holds no handle (it opens its file per
+    `emit`), so there is nothing to close for it.
+    """
+
+    store: SqliteStateStore
+    http: httpx.AsyncClient
+    geocoder: NominatimGeocoder
+    model_client: Anthropic
+    action_log: JSONLActionLog
+
+    async def aclose(self) -> None:
+        """Close each resource; a failure is logged and the rest are still closed."""
+        try:
+            self.model_client.close()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="model_client")
+        try:
+            await self.http.aclose()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="http")
+        try:
+            self.store.close()
+        except Exception:
+            _log.exception("web.deps.close_failed", resource="store")
+
+
+def _default_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=10)
+
+
+def build_web_dependencies(
+    settings: RuntimeSettings,
+    *,
+    http_factory: Callable[[], httpx.AsyncClient] | None = None,
+    model_client_factory: Callable[[], Anthropic] | None = None,
+) -> WebDependencies:
+    """Build one web app's shared store, HTTP client, geocoder, model client and log.
+
+    `None` factories mean production: `httpx.AsyncClient(timeout=10)` and
+    `Anthropic()` (which makes no request until a turn runs). The geocoder uses
+    the same HTTP client, so the app has one Nominatim throttle for all its
+    sessions. The store allows cross-thread use and its schema is applied once.
+    If a later step fails, what was already opened is closed before the error
+    propagates (the HTTP client is built last, so it never needs an await here).
+    """
+    store = SqliteStateStore(db_path=settings.data_dir / "state.db", check_same_thread=False)
+    try:
+        store.apply_schema()
+        model_client = (model_client_factory or Anthropic)()
+    except BaseException:
+        store.close()
+        raise
+    try:
+        http = (http_factory or _default_http_client)()
+    except BaseException:
+        model_client.close()
+        store.close()
+        raise
+    return WebDependencies(
+        store=store,
+        http=http,
+        geocoder=build_geocoder(
+            cache_dir=settings.geocode_cache_dir,
+            read_only_dirs=(settings.geocode_fixtures_dir,),
+            http=http,
+        ),
+        model_client=model_client,
+        action_log=JSONLActionLog(log_dir=settings.log_dir),
+    )
+
+
 def new_web_session_adapters(*, store: SqliteStateStore, clock: Clock) -> WebSessionAdapters:
     """Fresh per-session sim, meter and geocode ledger for one web session."""
     return WebSessionAdapters(
