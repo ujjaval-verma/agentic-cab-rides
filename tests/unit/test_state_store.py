@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,6 +8,7 @@ import pytest
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.core.types import (
     Booking,
+    BookingEvent,
     BookingStatus,
     Draft,
     Money,
@@ -136,6 +138,76 @@ def test_get_booking_maps_legacy_status_words(
     got = store.get_booking("B1")
     assert got is not None  # noqa: S101 pytest assertion
     assert got.status is expected  # noqa: S101 pytest assertion
+
+
+def _event_rows(store: SqliteStateStore, booking_id: str) -> list[tuple[str, str, str]]:
+    conn = sqlite3.connect(store.db_path)
+    try:
+        return conn.execute(
+            "SELECT ts, kind, payload FROM booking_events WHERE booking_id = ? ORDER BY id",
+            (booking_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+_EVENT_TS = datetime(2026, 5, 19, 12, 1, 30, tzinfo=UTC)
+
+
+def _status_event() -> BookingEvent:
+    return BookingEvent(
+        ts=_EVENT_TS, kind="status_changed", payload={"from": "requested", "to": "matched"}
+    )
+
+
+def test_update_booking_status_cas_applies_and_appends_event(store: SqliteStateStore) -> None:
+    store.put_draft(_draft())
+    store.put_booking(_booking())
+
+    applied = store.update_booking_status(
+        "B1", BookingStatus.MATCHED, _status_event(), expected_status=BookingStatus.REQUESTED
+    )
+
+    assert applied is True  # noqa: S101 pytest assertion
+    got = store.get_booking("B1")
+    assert got is not None  # noqa: S101 pytest assertion
+    assert got.status is BookingStatus.MATCHED  # noqa: S101 pytest assertion
+    rows = _event_rows(store, "B1")
+    assert len(rows) == 1  # noqa: S101 pytest assertion
+    ts, kind, payload = rows[0]
+    assert ts == _EVENT_TS.isoformat()  # noqa: S101 pytest assertion
+    assert kind == "status_changed"  # noqa: S101 pytest assertion
+    assert json.loads(payload) == {"from": "requested", "to": "matched"}  # noqa: S101 pytest assertion
+
+
+def test_update_booking_status_cas_loses_race_to_cancel(store: SqliteStateStore) -> None:
+    """A track that read `requested` must not overwrite a concurrent cancel."""
+    store.put_draft(_draft())
+    store.put_booking(_booking())
+    store.put_booking(_booking().model_copy(update={"status": BookingStatus.CANCELLED}))
+
+    applied = store.update_booking_status(
+        "B1", BookingStatus.MATCHED, _status_event(), expected_status=BookingStatus.REQUESTED
+    )
+
+    assert applied is False  # noqa: S101 pytest assertion
+    got = store.get_booking("B1")
+    assert got is not None  # noqa: S101 pytest assertion
+    assert got.status is BookingStatus.CANCELLED  # noqa: S101 pytest assertion
+    assert _event_rows(store, "B1") == []  # noqa: S101 pytest assertion
+
+
+def test_update_booking_status_without_expected_is_unconditional(store: SqliteStateStore) -> None:
+    store.put_draft(_draft())
+    store.put_booking(_booking().model_copy(update={"status": BookingStatus.CANCELLED}))
+
+    applied = store.update_booking_status("B1", BookingStatus.MATCHED, _status_event())
+
+    assert applied is True  # noqa: S101 pytest assertion
+    got = store.get_booking("B1")
+    assert got is not None  # noqa: S101 pytest assertion
+    assert got.status is BookingStatus.MATCHED  # noqa: S101 pytest assertion
+    assert len(_event_rows(store, "B1")) == 1  # noqa: S101 pytest assertion
 
 
 def test_schema_apply_is_idempotent(store: SqliteStateStore) -> None:

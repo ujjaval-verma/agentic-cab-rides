@@ -78,7 +78,14 @@ class _StubStore:
     def get_booking(self, booking_id: str) -> Booking | None:
         return None
 
-    def update_booking_status(self, booking_id: str, status: str, event: Any) -> None:
+    def update_booking_status(
+        self,
+        booking_id: str,
+        status: BookingStatus,
+        event: Any,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
         raise NotImplementedError
 
     def list_active_bookings(self) -> list[Booking]:

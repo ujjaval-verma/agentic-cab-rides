@@ -111,7 +111,14 @@ class _StubStore:
     def get_booking(self, booking_id: str) -> Booking | None:
         return None
 
-    def update_booking_status(self, booking_id: str, status: str, event: object) -> None:
+    def update_booking_status(
+        self,
+        booking_id: str,
+        status: BookingStatus,
+        event: object,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
         raise NotImplementedError
 
     def claim_or_recall(self, key: str, scope: Literal["confirm", "cancel"]) -> ClaimResult:

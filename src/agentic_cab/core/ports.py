@@ -16,6 +16,7 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
+    BookingStatus,
     CancelQuote,
     Draft,
     Intent,
@@ -138,8 +139,16 @@ class StateStore(Protocol):
     def get_booking(self: Self, booking_id: str) -> Booking | None: ...
 
     def update_booking_status(
-        self: Self, booking_id: str, status: str, event: BookingEvent
-    ) -> None: ...
+        self: Self,
+        booking_id: str,
+        status: BookingStatus,
+        event: BookingEvent,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
+        """Set status + append ``event`` atomically; with ``expected_status``, a
+        compare-and-set. Returns whether the row changed (event written only then)."""
+        ...
 
     def list_active_bookings(self: Self) -> list[Booking]: ...
 

@@ -198,13 +198,29 @@ class SqliteStateStore:
         )
 
     def update_booking_status(
-        self: Self, booking_id: str, status: str, event: BookingEvent
-    ) -> None:
+        self: Self,
+        booking_id: str,
+        status: BookingStatus,
+        event: BookingEvent,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
+        """Set the status and append ``event``, in one transaction.
+
+        With ``expected_status`` this is a compare-and-set: the row changes only if its
+        stored status still equals ``expected_status`` (a track that lost a race to a
+        cancel must not resurrect the booking). The event row is written only when the
+        status row changed. Returns whether it did.
+        """
+        sql = "UPDATE bookings SET status = ?, updated_at = ? WHERE booking_id = ?"
+        params: tuple[str, ...] = (status.value, event.ts.isoformat(), booking_id)
+        if expected_status is not None:
+            sql += " AND status = ?"
+            params = (*params, expected_status.value)
         with self._write() as conn:
-            conn.execute(
-                "UPDATE bookings SET status = ?, updated_at = ? WHERE booking_id = ?",
-                (status, event.ts.isoformat(), booking_id),
-            )
+            cur = conn.execute(sql, params)
+            if cur.rowcount != 1:
+                return False
             conn.execute(
                 "INSERT INTO booking_events(booking_id, ts, kind, payload) VALUES (?, ?, ?, ?)",
                 (
@@ -214,6 +230,7 @@ class SqliteStateStore:
                     json.dumps(event.payload, default=str),
                 ),
             )
+        return True
 
     def list_active_bookings(self: Self) -> list[Booking]:
         rows = self._conn.execute(
