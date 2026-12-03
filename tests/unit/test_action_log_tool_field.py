@@ -152,10 +152,13 @@ async def test_every_row_kind_carries_tool_field_track(tmp_path: Path) -> None:
     """Both rows emitted by track_booking carry tool='track_booking'."""
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     provider = _StubProvider(_make_booking("BID-TRACK"))
+    store = SqliteStateStore(db_path=tmp_path / "s.db")
+    store.apply_schema()
 
     result = await track_booking(
         TrackArgs(booking_id="BID-TRACK"),
         provider=provider,
+        store=store,
         log=log,
         clock=FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC)),
         session_id="S",

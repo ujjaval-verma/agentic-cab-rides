@@ -186,6 +186,7 @@ async def test_track_booking_uses_frozen_clock(tmp_path: Path) -> None:
     await track_booking(
         TrackArgs(booking_id="BID-TRACK"),
         provider=provider,
+        store=_StubStore(booking),
         log=log,
         clock=clock,
         session_id="S-TRACK",
