@@ -631,9 +631,11 @@ async def test_cancel_quote_change_during_gate_aborts_before_provider(harness, m
     assert store.claim_or_recall(used_keys[0], scope="cancel").status == "new"  # noqa: S101 pytest assertion
 
 
-# Golden digests computed from the pre-typed-quote implementation (plain-str status). The
-# key and the gate fingerprint stay bound to (booking_id, fee_cents, status_at_quote) and
-# must stay byte-identical for every case that existed before (invariant 5).
+# The REQUESTED, MATCHED, CANCELLED and FAILED digests were computed from the
+# pre-typed-quote implementation (plain-str status) and must stay byte-identical
+# (invariant 5). The DRIVER_ARRIVING entry pins new behaviour (a status with no
+# pre-typed-quote equivalent). The key and the gate fingerprint stay bound to
+# (booking_id, fee_cents, status_at_quote).
 _PINNED: dict[BookingStatus, tuple[int, str, str | None]] = {
     BookingStatus.REQUESTED: (
         0,
