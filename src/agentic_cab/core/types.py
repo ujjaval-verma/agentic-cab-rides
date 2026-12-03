@@ -184,3 +184,24 @@ class Booking(BaseModel):
     summary: Option
     events: list[BookingEvent] = Field(default_factory=list[BookingEvent])
     cancellation: CancellationInfo | None = None
+
+
+class CancelQuote(BaseModel):
+    """A cancel the policy allows, at ``fee``, for the status the booking had when quoted."""
+
+    model_config = ConfigDict(frozen=True)
+    booking_id: str
+    fee: Money
+    status_at_quote: BookingStatus
+
+
+NotCancellableReason = Literal["ride_in_progress", "completed", "already_terminal"]
+
+
+class NotCancellable(BaseModel):
+    """A cancel the policy refuses. A quote outcome, not an error: quoting never raises."""
+
+    model_config = ConfigDict(frozen=True)
+    booking_id: str
+    status_at_quote: BookingStatus
+    reason: NotCancellableReason
