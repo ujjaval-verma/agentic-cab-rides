@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -107,11 +107,19 @@ def _urandom_seed() -> int:
 
 
 def build_geocoder(
-    *, cache_dir: Path, read_only_dirs: Sequence[Path], http: httpx.AsyncClient
+    *,
+    cache_dir: Path,
+    read_only_dirs: Sequence[Path],
+    http: httpx.AsyncClient,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> NominatimGeocoder:
-    """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written."""
+    """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written.
+
+    `monotonic`/`sleep` drive the 1 req/s throttle; `None` keeps the adapter's defaults.
+    """
     cache = GeocodeCache(cache_dir=cache_dir, read_only_dirs=tuple(read_only_dirs))
-    return NominatimGeocoder(cache=cache, http=http)
+    return NominatimGeocoder(cache=cache, http=http, monotonic=monotonic, sleep=sleep)
 
 
 def _runtime(
