@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+import claude_agent_sdk as sdk
 import httpx
 import pytest
 
@@ -247,27 +248,72 @@ async def test_real_server_factory_builds_an_in_process_server(tmp_path: Path) -
     assert server["name"] == "cab"  # noqa: S101 pytest assertion
 
 
-async def test_failed_turn_raises_after_recording_its_cost() -> None:
-    import claude_agent_sdk as sdk
-
-    async def _query(**_kwargs: Any) -> Any:
-        yield sdk.ResultMessage(
-            subtype="error_during_execution",
-            duration_ms=1,
-            duration_api_ms=1,
-            is_error=True,
-            num_turns=1,
-            session_id="s",
-            usage={"input_tokens": 3, "output_tokens": 0},
-        )
-
-    runtime = ClaudeAgentSdkRuntime(
+def _scripted_runtime(query: Any) -> ClaudeAgentSdkRuntime:
+    """A runtime over a hand-written `query` generator and a no-op server factory."""
+    return ClaudeAgentSdkRuntime(
         model=MODEL_ID,
         system_prompt=SYSTEM_PROMPT,
-        query=cast(Any, _query),
+        query=cast(Any, query),
         server_factory=cast(Any, lambda *_a, **_k: {}),
     )
+
+
+def _error_result() -> sdk.ResultMessage:
+    return sdk.ResultMessage(
+        subtype="error_during_execution",
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=True,
+        num_turns=1,
+        session_id="s",
+        usage={"input_tokens": 3, "output_tokens": 0},
+    )
+
+
+async def test_failed_turn_raises_after_recording_its_cost() -> None:
+    async def _query(**_kwargs: Any) -> Any:
+        yield _error_result()
+
     meter = InMemoryCostMeter()
     with pytest.raises(RuntimeError, match="error_during_execution"):
-        await runtime.run_turn(user_message="hi", **_no_tools_kwargs(meter=meter))
+        await _scripted_runtime(_query).run_turn(user_message="hi", **_no_tools_kwargs(meter=meter))
     assert len(meter.drain()) == 1  # noqa: S101 pytest assertion
+
+
+async def test_failed_turn_closes_the_query_stream_before_raising() -> None:
+    """The CLI subprocess is torn down at once, not left to garbage collection."""
+    closed: list[bool] = []
+
+    async def _query(**_kwargs: Any) -> Any:
+        try:
+            yield _error_result()
+            yield sdk.AssistantMessage(content=[], model=MODEL_ID)
+        finally:
+            closed.append(True)
+
+    with pytest.raises(RuntimeError, match="error_during_execution"):
+        await _scripted_runtime(_query).run_turn(user_message="hi", **_no_tools_kwargs())
+    assert closed == [True]  # noqa: S101 pytest assertion
+
+
+async def test_cancelled_turn_closes_the_query_stream() -> None:
+    closed: list[bool] = []
+    started = asyncio.Event()
+
+    async def _query(**_kwargs: Any) -> Any:
+        try:
+            yield sdk.AssistantMessage(content=[sdk.TextBlock(text="thinking")], model=MODEL_ID)
+            started.set()
+            await asyncio.Event().wait()
+            yield sdk.AssistantMessage(content=[], model=MODEL_ID)
+        finally:
+            closed.append(True)
+
+    task = asyncio.create_task(
+        _scripted_runtime(_query).run_turn(user_message="hi", **_no_tools_kwargs())
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed == [True]  # noqa: S101 pytest assertion

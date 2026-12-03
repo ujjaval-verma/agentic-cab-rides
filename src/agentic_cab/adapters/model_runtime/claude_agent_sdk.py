@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from typing import Any, Self
 
 import claude_agent_sdk as sdk
@@ -209,19 +209,27 @@ class ClaudeAgentSdkRuntime:
         new: list[dict[str, Any]] = []
         final_text: str | None = None
         start_ns = clock.monotonic_ns()
-        async for message in self._query(prompt=user_message, options=self._options(server)):
-            if isinstance(message, sdk.AssistantMessage):
-                _append(new, "assistant", _assistant_blocks(message))
-            elif isinstance(message, sdk.UserMessage):
-                _append(new, "user", _tool_result_blocks(message))
-            elif isinstance(message, sdk.ResultMessage):
-                self._record(message, meter=meter, latency_ns=clock.monotonic_ns() - start_ns)
-                if message.is_error:
-                    raise ClaudeAgentSdkTurnError(
-                        f"Claude Agent SDK turn failed: {message.subtype}"
-                    )
-                self._session_id = message.session_id
-                final_text = message.result
+        stream = self._query(prompt=user_message, options=self._options(server))
+        try:
+            async for message in stream:
+                if isinstance(message, sdk.AssistantMessage):
+                    _append(new, "assistant", _assistant_blocks(message))
+                elif isinstance(message, sdk.UserMessage):
+                    _append(new, "user", _tool_result_blocks(message))
+                elif isinstance(message, sdk.ResultMessage):
+                    self._record(message, meter=meter, latency_ns=clock.monotonic_ns() - start_ns)
+                    if message.is_error:
+                        raise ClaudeAgentSdkTurnError(
+                            f"Claude Agent SDK turn failed: {message.subtype}"
+                        )
+                    self._session_id = message.session_id
+                    final_text = message.result
+        finally:
+            # `async for` leaves its iterator open when the body raises, which
+            # would leave the Claude Code subprocess to garbage collection. The
+            # SDK types `query()` as an `AsyncIterator`; it is a generator.
+            if isinstance(stream, AsyncGenerator):
+                await stream.aclose()
         if final_text is None:
             final_text = _last_assistant_text(new)
         return final_text, [*history, {"role": "user", "content": user_message}, *new]
