@@ -41,11 +41,10 @@ class BookingProvider(Protocol):
 
     async def track(self: Self, booking_id: str) -> Booking: ...
 
-    async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking: ...
+    async def cancel(self: Self, booking: Booking, idempotency_key: str) -> Booking: ...
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
-        """Quote a cancel. Not-cancellable is an outcome, never a raise; an unknown
-        ``booking_id`` is a lookup error and raises ``ValueError``."""
+    async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
+        """Quote a cancel. Not-cancellable is an outcome, never a raise."""
         ...
 
 

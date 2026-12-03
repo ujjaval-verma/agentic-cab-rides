@@ -149,42 +149,35 @@ class MockAppointmentProvider:
             raise ValueError(f"unknown booking_id: {booking_id!r}")
         return b
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
-        b = self._bookings.get(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking_id: {booking_id!r}")
+    async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
         # Same shared policy as every provider; bookings here never leave `requested`,
         # so a live booking quotes free and a cancelled one is NotCancellable.
-        return quote_for_status(b.booking_id, b.status)
+        return quote_for_status(booking.booking_id, booking.status)
 
-    async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking:
+    async def cancel(self: Self, booking: Booking, idempotency_key: str) -> Booking:
         # Idempotency replay
         if idempotency_key in self._idempotency:
             return self._idempotency[idempotency_key]
 
-        b = self._bookings.get(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking_id: {booking_id!r}")
-
-        quote = quote_for_status(b.booking_id, b.status)
+        quote = quote_for_status(booking.booking_id, booking.status)
         if isinstance(quote, NotCancellable):
             if quote.reason == "already_terminal":
-                return b  # no-op: cancelling a cancelled/failed booking changes nothing
-            raise ValueError(f"cannot cancel; booking in status={b.status.value!r}")
+                return booking  # no-op: cancelling a cancelled/failed booking changes nothing
+            raise ValueError(f"cannot cancel; booking in status={booking.status.value!r}")
 
         cancelled = Booking(
-            booking_id=b.booking_id,
-            draft_id=b.draft_id,
+            booking_id=booking.booking_id,
+            draft_id=booking.draft_id,
             status=BookingStatus.CANCELLED,
-            provider=b.provider,
-            summary=b.summary,
-            events=b.events,
+            provider=booking.provider,
+            summary=booking.summary,
+            events=booking.events,
             cancellation=CancellationInfo(
                 cancelled_at=self._clock.now(),
                 fee=quote.fee,
                 reason=None,
             ),
         )
-        self._bookings[booking_id] = cancelled
+        self._bookings[booking.booking_id] = cancelled
         self._idempotency[idempotency_key] = cancelled
         return cancelled

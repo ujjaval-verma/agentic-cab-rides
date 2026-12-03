@@ -117,8 +117,8 @@ async def test_cancel_after_cancel_is_no_op(
     draft = await provider.prepare(options[0].option_id)
     booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-cancel-setup")
 
-    c1 = await provider.cancel(booking.booking_id, idempotency_key="contract-key-cancel")
-    c2 = await provider.cancel(booking.booking_id, idempotency_key="contract-key-cancel")
+    c1 = await provider.cancel(booking, idempotency_key="contract-key-cancel")
+    c2 = await provider.cancel(c1, idempotency_key="contract-key-cancel")
 
     assert c1.booking_id == c2.booking_id  # noqa: S101 pytest assertion
     assert c2.status == "cancelled"  # noqa: S101 pytest assertion
@@ -139,13 +139,13 @@ async def test_quote_cancel_fee_is_typed_and_never_raises(
     booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-quote-setup")
 
     tracked = await provider.track(booking.booking_id)
-    quote = await provider.quote_cancel_fee(booking.booking_id)
+    quote = await provider.quote_cancel_fee(booking)
     assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
     assert quote.booking_id == booking.booking_id  # noqa: S101 pytest assertion
     assert quote.status_at_quote == tracked.status  # noqa: S101 pytest assertion
 
-    await provider.cancel(booking.booking_id, idempotency_key="contract-key-quote-cancel")
-    after = await provider.quote_cancel_fee(booking.booking_id)
+    cancelled = await provider.cancel(booking, idempotency_key="contract-key-quote-cancel")
+    after = await provider.quote_cancel_fee(cancelled)
     assert isinstance(after, NotCancellable)  # noqa: S101 pytest assertion
     assert after.reason == "already_terminal"  # noqa: S101 pytest assertion
     assert after.status_at_quote == BookingStatus.CANCELLED  # noqa: S101 pytest assertion

@@ -54,10 +54,10 @@ class _StubProvider:
             raise self._result
         return self._result
 
-    async def cancel(self, booking_id: str, idempotency_key: str) -> Booking:
+    async def cancel(self, booking: Booking, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def quote_cancel_fee(self, booking_id: str) -> CancelQuote | NotCancellable:
+    async def quote_cancel_fee(self, booking: Booking) -> CancelQuote | NotCancellable:
         raise NotImplementedError
 
 

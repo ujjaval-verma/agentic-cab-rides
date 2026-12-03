@@ -207,35 +207,26 @@ class UberSimAdapter:
         created_at = self._booking_created_at.get(booking_id, self._clock.now())
         return advance(b, self._clock, self._availability, created_at)
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        return quote_for_status(b.booking_id, b.status)
+    async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
+        return quote_for_status(booking.booking_id, booking.status)
 
-    async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking:
-        b = self._store.get_booking(booking_id)
-        if b is None:
-            raise ValueError(f"unknown booking: {booking_id}")
-        quote = quote_for_status(b.booking_id, b.status)
+    async def cancel(self: Self, booking: Booking, idempotency_key: str) -> Booking:
+        quote = quote_for_status(booking.booking_id, booking.status)
         if isinstance(quote, NotCancellable):
             if quote.reason == "already_terminal":
-                return b  # no-op: cancelling a cancelled/failed booking changes nothing
+                return booking  # no-op: cancelling a cancelled/failed booking changes nothing
             # Adapter-boundary guard; cancel_booking rejects before reaching here.
-            raise ValueError(f"cannot cancel; ride in status={b.status.value!r}")
-        fee = quote.fee
-        cancelled = Booking(
-            booking_id=b.booking_id,
-            draft_id=b.draft_id,
+            raise ValueError(f"cannot cancel; ride in status={booking.status.value!r}")
+        return Booking(
+            booking_id=booking.booking_id,
+            draft_id=booking.draft_id,
             status=BookingStatus.CANCELLED,
-            provider=b.provider,
-            summary=b.summary,
-            events=b.events,
+            provider=booking.provider,
+            summary=booking.summary,
+            events=booking.events,
             cancellation=CancellationInfo(
                 cancelled_at=self._clock.now(),
-                fee=fee,
+                fee=quote.fee,
                 reason=None,
             ),
         )
-        self._store.put_booking(cancelled)
-        return cancelled

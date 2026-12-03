@@ -12,7 +12,6 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     CancelQuote,
-    Draft,
     Money,
     NotCancellable,
     Option,
@@ -122,26 +121,15 @@ _OPT = Option(
 )
 
 
-def _make_booking(store: SqliteStateStore, status: str) -> Booking:
-    """Persist a Draft + Booking with the given status, bypassing discover/prepare."""
-    draft_id = new_draft_id()
-    draft = Draft(
-        draft_id=draft_id,
-        option_snapshot=_OPT,
-        fingerprint=fingerprint(_OPT),
-        created_at=_NOW,
-        expires_at=_NOW,
-    )
-    store.put_draft(draft)
-    booking = Booking(
+def _make_booking(status: str) -> Booking:
+    """A booking the adapter has never seen, bypassing discover/prepare/confirm."""
+    return Booking(
         booking_id="bk-test-" + status,
-        draft_id=draft_id,
+        draft_id=new_draft_id(),
         status=status,  # type: ignore[arg-type]
         provider="uber-sim",
         summary=_OPT,
     )
-    store.put_booking(booking)
-    return booking
 
 
 def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAdapter]:
@@ -163,9 +151,8 @@ def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAd
 async def test_quote_cancel_fee_by_status(
     tmp_path: Path, status: str, expected_fee_cents: int
 ) -> None:
-    store, sim = _make_sim(tmp_path, "s2.db")
-    booking = _make_booking(store, status)
-    quote = await sim.quote_cancel_fee(booking.booking_id)
+    _, sim = _make_sim(tmp_path, "s2.db")
+    quote = await sim.quote_cancel_fee(_make_booking(status))
     assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
     assert quote.fee == Money(amount_cents=expected_fee_cents, currency="USD")  # noqa: S101 pytest assertion
     assert quote.status_at_quote == status  # noqa: S101 pytest assertion
@@ -184,26 +171,31 @@ async def test_quote_cancel_fee_by_status(
 async def test_quote_cancel_fee_not_cancellable_without_raising(
     tmp_path: Path, status: str, reason: str
 ) -> None:
-    store, sim = _make_sim(tmp_path, "s3.db")
-    booking = _make_booking(store, status)
-    quote = await sim.quote_cancel_fee(booking.booking_id)
+    _, sim = _make_sim(tmp_path, "s3.db")
+    quote = await sim.quote_cancel_fee(_make_booking(status))
     assert isinstance(quote, NotCancellable)  # noqa: S101 pytest assertion
     assert quote.reason == reason  # noqa: S101 pytest assertion
     assert quote.status_at_quote == status  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
-async def test_quote_cancel_fee_unknown_booking_still_raises(tmp_path: Path) -> None:
-    _, sim = _make_sim(tmp_path, "s4.db")
-    with pytest.raises(ValueError, match="unknown booking"):
-        await sim.quote_cancel_fee("bk-nope")
+async def test_quote_and_cancel_use_the_passed_booking_and_write_nothing(tmp_path: Path) -> None:
+    store, sim = _make_sim(tmp_path, "s4.db")
+    booking = _make_booking("driver_arriving")
+    quote = await sim.quote_cancel_fee(booking)
+    cancelled = await sim.cancel(booking, idempotency_key="K")
+    assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
+    assert cancelled.booking_id == booking.booking_id  # noqa: S101 pytest assertion
+    assert cancelled.status == "cancelled"  # noqa: S101 pytest assertion
+    assert cancelled.cancellation is not None  # noqa: S101 pytest assertion
+    assert cancelled.cancellation.fee == quote.fee  # noqa: S101 pytest assertion
+    assert store.get_booking(booking.booking_id) is None  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("status", ["in_progress", "completed"])
 @pytest.mark.asyncio
 async def test_cancel_refuses_not_cancellable_ride(tmp_path: Path, status: str) -> None:
     """Adapter-boundary guard; cancel_booking rejects before ever reaching it."""
-    store, sim = _make_sim(tmp_path, "s5.db")
-    booking = _make_booking(store, status)
+    _, sim = _make_sim(tmp_path, "s5.db")
     with pytest.raises(ValueError, match="cannot cancel"):
-        await sim.cancel(booking.booking_id, idempotency_key="K")
+        await sim.cancel(_make_booking(status), idempotency_key="K")

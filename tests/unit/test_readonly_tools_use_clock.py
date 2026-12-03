@@ -63,10 +63,10 @@ class _StubProvider:
     async def track(self, booking_id: str) -> Booking:
         return self._booking
 
-    async def cancel(self, booking_id: str, idempotency_key: str) -> Booking:
+    async def cancel(self, booking: Booking, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def quote_cancel_fee(self, booking_id: str) -> CancelQuote | NotCancellable:
+    async def quote_cancel_fee(self, booking: Booking) -> CancelQuote | NotCancellable:
         raise NotImplementedError
 
 

@@ -14,11 +14,12 @@ Algorithm:
   4. Reject a NotCancellable quote before the gate (after recall check): "already {status}"
      for cancelled/failed, "cannot cancel; ride in status='{status}'" otherwise.
   5. Gate via ConfirmationChannel on the quoted fee; abort on decline (invariant 2).
-  5a. Re-quote after approval; abort ("quote changed") on any fee or status change, so
-     provider.cancel never charges a fee the user did not approve. Releases the claim.
+  5a. Re-read the booking and re-quote after approval; abort ("quote changed") on any fee or
+     status change, so provider.cancel never charges a fee the user did not approve.
+     Releases the claim.
   6. Emit verified(ok).
-  7. Execute provider.cancel(); emit executed row.
-  8. put_booking + finalize_idempotency; emit outcome(cancelled).
+  7. Execute provider.cancel() on the re-read booking; put_booking; emit executed row.
+  8. finalize_idempotency; emit outcome(cancelled).
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -46,7 +47,7 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
-from agentic_cab.core.types import Money, NotCancellable, Option, RideOptionDetails
+from agentic_cab.core.types import Booking, Money, NotCancellable, Option, RideOptionDetails
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 DESCRIPTION: Final[str] = (
@@ -105,16 +106,27 @@ def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
-async def _requote_change(
-    provider: BookingProvider, booking_id: str, fee_cents: int, status_at_quote: str
-) -> dict[str, Any] | None:
-    """Re-quote; return the new ``{fee_cents, status}`` if either moved, else ``None``."""
-    requote = await provider.quote_cancel_fee(booking_id)
+async def _reread_and_requote(
+    provider: BookingProvider,
+    store: StateStore,
+    booking_id: str,
+    fee_cents: int,
+    status_at_quote: str,
+) -> tuple[Booking | None, dict[str, Any] | None]:
+    """Re-read the booking and re-quote that copy.
+
+    Returns ``(booking, None)`` when the approved quote still holds, else ``(None, change)``
+    with the new ``{fee_cents, status}`` (or ``{booking_found: False}``).
+    """
+    booking = store.get_booking(booking_id)
+    if booking is None:
+        return None, {"booking_found": False}
+    requote = await provider.quote_cancel_fee(booking)
     requote_fee_cents = 0 if isinstance(requote, NotCancellable) else requote.fee.amount_cents
     requote_status = requote.status_at_quote.value
     if requote_fee_cents == fee_cents and requote_status == status_at_quote:
-        return None
-    return {"fee_cents": requote_fee_cents, "status": requote_status}
+        return booking, None
+    return None, {"fee_cents": requote_fee_cents, "status": requote_status}
 
 
 async def cancel_booking(
@@ -193,7 +205,7 @@ async def cancel_booking(
     # (CancelQuote | NotCancellable) and never raises for a not-cancellable status.
     # quote_cancel_fee is a read-only provider call; calling it on a replay before
     # claim_or_recall is acceptable overhead; the dedup only guards the mutation (provider.cancel).
-    quote = await provider.quote_cancel_fee(args.booking_id)
+    quote = await provider.quote_cancel_fee(booking)
     # Plain str (not the StrEnum member) so the key's canonical JSON stays byte-identical.
     status_at_quote = quote.status_at_quote.value
     # A NotCancellable quote has no fee; 0 keeps terminal-status keys byte-identical (inv. 5).
@@ -275,11 +287,13 @@ async def cancel_booking(
         _emit_verified(base_checks, "rejected", "user declined")
         return _emit_outcome("rejected", {"reason": "user declined"})
 
-    # Step 5a: Re-quote after approval. The provider recomputes the fee from the live
-    # status, so a status move while the gate was open (e.g. a track from another session)
-    # would charge a fee the user never approved. Abort on any fee or status change.
-    requote_change = await _requote_change(provider, args.booking_id, fee_cents, status_at_quote)
-    if requote_change is not None:
+    # Step 5a: Re-read the booking and re-quote after approval. `booking` predates the gate;
+    # a status move while the gate was open (e.g. a track from another session) would charge
+    # a fee the user never approved. Abort on any fee or status change.
+    current, requote_change = await _reread_and_requote(
+        provider, store, args.booking_id, fee_cents, status_at_quote
+    )
+    if current is None:
         # Release the claim as on a decline: the approved intent was never executed.
         store.release_claim(key, scope="cancel")
         _emit_verified({**base_checks, "requote": requote_change}, "rejected", "quote changed")
@@ -290,7 +304,9 @@ async def cancel_booking(
 
     # Steps 7 + 8: Execute + persist (try/except so the action_id always closes).
     try:
-        updated_booking = await provider.cancel(args.booking_id, idempotency_key=key)
+        updated_booking = await provider.cancel(current, idempotency_key=key)
+        # Saved first, so a failure below never leaves a cancelled ride stored as active.
+        store.put_booking(updated_booking)
         log.emit(
             {
                 "ts": clock.now().isoformat(),
@@ -306,7 +322,6 @@ async def cancel_booking(
                 "replayed": False,
             }
         )
-        store.put_booking(updated_booking)
         store.finalize_idempotency(key, booking=updated_booking)
     except Exception as e:  # re-raise after closing the action_id in the log
         _emit_outcome("error", error=str(e))
