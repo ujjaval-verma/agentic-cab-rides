@@ -46,24 +46,22 @@ def _appointment_intent_factory() -> Intent:
     )
 
 
-def _make_uber_sim() -> BookingProvider:
-    clock = FrozenClock(start=_START)
-    return UberSimAdapter(clock=clock, rng_seed=42)
-
-
-def _make_mock_appointment() -> BookingProvider:
-    clock = FrozenClock(start=_START)
-    return MockAppointmentProvider(clock=clock, rng_seed=42)
+@pytest.fixture
+def clock() -> FrozenClock:
+    """The clock `provider_fixture`'s provider runs on."""
+    return FrozenClock(start=_START)
 
 
 @pytest.fixture(
     params=["uber_sim", "mock_appointment"],
 )
-def provider_fixture(request: Any) -> tuple[BookingProvider, Callable[[], Intent]]:
+def provider_fixture(
+    request: Any, clock: FrozenClock
+) -> tuple[BookingProvider, Callable[[], Intent]]:
     """Return (provider, intent_factory) for each registered BookingProvider."""
     name: str = request.param
     if name == "uber_sim":
-        return _make_uber_sim(), _ride_intent_factory
+        return UberSimAdapter(clock=clock, rng_seed=42), _ride_intent_factory
     if name == "mock_appointment":
-        return _make_mock_appointment(), _appointment_intent_factory
+        return MockAppointmentProvider(clock=clock, rng_seed=42), _appointment_intent_factory
     raise ValueError(f"unknown provider param: {name!r}")
