@@ -1249,6 +1249,69 @@ async def test_shutdown_closes_the_http_client_store_and_model_client(tmp_path: 
     model_client.close.assert_called_once_with()
 
 
+def _geocode_then_end(**kwargs: object) -> MagicMock:
+    """Scripted model: geocode "A" (a read-only tool), then end the turn."""
+    last = kwargs["messages"][-1]  # type: ignore[index]
+    if isinstance(last["content"], list) and last["content"][0].get("type") == "tool_result":
+        return _end_turn_response()
+    return _tool_use(0, "geocode_address", {"query": "A"})
+
+
+async def test_one_action_log_per_app_still_writes_one_file_per_session(tmp_path: Path) -> None:
+    """Both sessions' turns go through the app's single log; rows never cross files."""
+    import agentic_cab.web.app as app_mod
+    from tests.unit._cost_helpers import seed_geocode_fixtures
+
+    seed_geocode_fixtures(tmp_path / "fixtures")
+    model_client = MagicMock()
+    model_client.messages.create.side_effect = _geocode_then_end
+    turn_logs: list[ActionLog] = []
+    real_build_handlers = app_mod.build_handlers
+
+    def _spy_build_handlers(**kwargs: object) -> object:
+        turn_logs.append(kwargs["log"])  # type: ignore[arg-type]
+        return real_build_handlers(**kwargs)  # type: ignore[arg-type]
+
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: model_client)
+    with patch("agentic_cab.web.app.build_handlers", side_effect=_spy_build_handlers):
+        async with _async_client(fastapi_app) as client:
+            shared_log = fastapi_app.state.deps.action_log
+            with patch.object(shared_log, "emit", wraps=shared_log.emit) as shared_emit:
+                sids = [await _amint(client) for _ in range(2)]
+                for sid in sids:
+                    response = await client.post("/chat", json={"session_id": sid, "message": "A"})
+                    assert response.status_code == 200  # noqa: S101 pytest assertion
+                    await _until(lambda sid=sid: bool(fastapi_app.state.sessions[sid].history))
+
+    assert len(turn_logs) == 2  # noqa: S101 pytest assertion
+    emitted_sids = [c.args[0]["session_id"] for c in shared_emit.call_args_list]
+    assert emitted_sids == [sids[0]] * 2 + [sids[1]] * 2, "both turns delegate to the one log"  # noqa: S101 pytest assertion
+    log_dir = tmp_path / "logs"
+    assert sorted(p.name for p in log_dir.iterdir()) == sorted(f"{sid}.jsonl" for sid in sids)  # noqa: S101 pytest assertion
+    for sid in sids:
+        rows = [json.loads(line) for line in (log_dir / f"{sid}.jsonl").read_text().splitlines()]
+        assert {r["session_id"] for r in rows} == {sid}  # noqa: S101 pytest assertion
+        assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+        assert rows[0]["action_id"] == rows[1]["action_id"]  # noqa: S101 pytest assertion
+
+
+def test_evicted_session_cost_row_goes_through_the_shared_log_to_its_own_file(
+    tmp_path: Path,
+) -> None:
+    client, clock = _make_clocked_client(tmp_path)
+    stale_sid = _mint(client)
+    _record_tail(_app_state(client).sessions[stale_sid])
+    clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
+    shared_log = _app_state(client).deps.action_log
+
+    with patch.object(shared_log, "emit", wraps=shared_log.emit) as shared_emit:
+        fresh_sid = _mint(client)  # runs the eviction sweep
+
+    assert [c.args[0]["kind"] for c in shared_emit.call_args_list] == ["session_cost"]  # noqa: S101 pytest assertion
+    _assert_one_evicted_session_cost_row(shared_log, stale_sid)
+    assert not (tmp_path / "logs" / f"{fresh_sid}.jsonl").exists()  # noqa: S101 pytest assertion
+
+
 # ---------- Session eviction (bounded per-session state) ----------
 
 
@@ -1543,7 +1606,7 @@ def test_unhandled_route_error_returns_generic_500_with_correlation_id(tmp_path:
     sid = _mint(client)
     with (
         patch(
-            "agentic_cab.web.app.JSONLActionLog.read",
+            "agentic_cab.adapters.action_log.JSONLActionLog.read",
             side_effect=RuntimeError("internal-detail-x"),
         ),
         capture_logs() as logs,
@@ -1739,7 +1802,9 @@ def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
     """
     from tests.unit._cost_helpers import SessionCostFailingLog
 
-    client, clock = _make_clocked_client(tmp_path)
+    # The app's one action log is built in its lifespan, which the client starts.
+    with patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog):
+        client, clock = _make_clocked_client(tmp_path)
     sessions, bus = _app_state(client).sessions, _app_state(client).bus
     stale_sid = _mint(client)
     _record_tail(sessions[stale_sid])
@@ -1749,11 +1814,10 @@ def test_failing_session_cost_emit_still_evicts_and_does_not_fail_the_request(
     clock.tick(timedelta(seconds=1))
     assert stale_sid in sessions  # noqa: S101 pytest assertion
 
-    with patch("agentic_cab.web.app.JSONLActionLog", SessionCostFailingLog):
-        if route == "sessions":
-            response = client.post("/sessions")
-        else:
-            response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
+    if route == "sessions":
+        response = client.post("/sessions")
+    else:
+        response = client.post("/chat", json={"session_id": caller_sid, "message": "hi"})
 
     assert response.status_code == 200  # noqa: S101 pytest assertion
     assert stale_sid not in sessions  # noqa: S101 pytest assertion

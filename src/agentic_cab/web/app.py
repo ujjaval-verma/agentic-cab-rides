@@ -59,7 +59,6 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import SystemClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.state_store import SqliteStateStore
@@ -459,8 +458,15 @@ def create_app(
             cookie_prefix=_cookie_prefix,
         )
 
-    def _evict_stale(log: ActionLog) -> None:
-        _evict_stale_sessions(_clock, sessions=app.state.sessions, bus=app.state.bus, log=log)
+    def _deps() -> WebDependencies:
+        """The dependencies the running lifespan built for this app."""
+        return app.state.deps
+
+    def _evict_stale() -> None:
+        """Run the eviction sweep; tails go to the app's one action log, per session file."""
+        _evict_stale_sessions(
+            _clock, sessions=app.state.sessions, bus=app.state.bus, log=_deps().action_log
+        )
 
     _data_dir.mkdir(parents=True, exist_ok=True)
     _log_dir.mkdir(parents=True, exist_ok=True)
@@ -547,14 +553,13 @@ def create_app(
         carries `session_id` alone. Cookies of sessions already evicted are
         expired in the same response.
         """
-        _evict_stale(JSONLActionLog(log_dir=_log_dir))
-        deps: WebDependencies = app.state.deps
+        _evict_stale()
         session_id = new_session_id()
         state = _create_session(
             session_id,
             sessions=app.state.sessions,
             bus=app.state.bus,
-            store=deps.store,
+            store=_deps().store,
             clock=_clock,
         )
         _log.info("web.session.created", session_id=session_id)
@@ -583,13 +588,14 @@ def create_app(
 
         # Bound session memory before this session's own state is touched; an
         # evicted session is then rejected by _authorize rather than revived.
-        _evict_stale(JSONLActionLog(log_dir=_log_dir))
+        _evict_stale()
         state = _auth(request, session_id)
         _log.info("web.chat", session_id=session_id)
         bus: SessionEventBus = app.state.bus
-        deps: WebDependencies = app.state.deps
+        deps = _deps()
 
-        action_log = JSONLActionLog(log_dir=_log_dir)
+        # The app's one log; it routes each row to logs/<row session_id>.jsonl.
+        action_log = deps.action_log
         sim = state.sim
         channel = state.channel
         meter = state.meter
@@ -684,8 +690,7 @@ def create_app(
     async def session_log(session_id: SessionId, request: Request) -> JSONResponse:
         """Return the raw action-log rows for this session."""
         _auth(request, session_id)
-        action_log = JSONLActionLog(log_dir=_log_dir)
-        rows = action_log.read(session_id)
+        rows = _deps().action_log.read(session_id)
         return JSONResponse({"session_id": session_id, "rows": rows})
 
     return app
