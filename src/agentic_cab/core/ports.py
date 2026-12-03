@@ -16,10 +16,11 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
+    CancelQuote,
     Draft,
     Intent,
     LLMCall,
-    Money,
+    NotCancellable,
     Option,
 )
 
@@ -41,7 +42,10 @@ class BookingProvider(Protocol):
 
     async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking: ...
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> Money: ...
+    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
+        """Quote a cancel. Not-cancellable is an outcome, never a raise; an unknown
+        ``booking_id`` is a lookup error and raises ``ValueError``."""
+        ...
 
 
 # ---------- ConfirmationChannel ----------

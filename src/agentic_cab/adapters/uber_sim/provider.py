@@ -21,6 +21,7 @@ from agentic_cab.adapters.uber_sim.pricing import base_price
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability, advance
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.adapters.uber_sim.surge import evaluate as surge_evaluate
+from agentic_cab.core.cancel_policy import quote_for_status
 from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id
 from agentic_cab.core.ports import Clock
@@ -29,9 +30,11 @@ from agentic_cab.core.types import (
     Booking,
     BookingStatus,
     CancellationInfo,
+    CancelQuote,
     Draft,
     Intent,
     Money,
+    NotCancellable,
     Option,
     RideIntent,
     RideOptionDetails,
@@ -204,36 +207,23 @@ class UberSimAdapter:
         created_at = self._booking_created_at.get(booking_id, self._clock.now())
         return advance(b, self._clock, self._availability, created_at)
 
-    @staticmethod
-    def _compute_fee(status: str) -> Money:
-        """Single source of truth for cancel-fee policy.
-
-        requested | matched        → $0.00 (free cancel before driver en route)
-        driver_arriving            → $5.00 flat
-        in_progress | completed    → raises ValueError (cannot cancel)
-        cancelled | failed         → $0.00 (no-op cancel)
-        """
-        if status in {"requested", "matched"}:
-            return Money(amount_cents=0, currency="USD")
-        if status == "driver_arriving":
-            return Money(amount_cents=500, currency="USD")
-        if status in {"in_progress", "completed"}:
-            raise ValueError(f"cannot cancel; ride already in progress (status={status!r})")
-        # cancelled | failed
-        return Money(amount_cents=0, currency="USD")
-
-    async def quote_cancel_fee(self: Self, booking_id: str) -> Money:
+    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
         b = self._store.get_booking(booking_id)
         if b is None:
             raise ValueError(f"unknown booking: {booking_id}")
-        return self._compute_fee(b.status)
+        return quote_for_status(b.booking_id, b.status)
 
     async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking:
         b = self._store.get_booking(booking_id)
         if b is None:
             raise ValueError(f"unknown booking: {booking_id}")
-        status_at_cancel = b.status
-        fee = self._compute_fee(status_at_cancel)
+        quote = quote_for_status(b.booking_id, b.status)
+        if isinstance(quote, NotCancellable):
+            if quote.reason == "already_terminal":
+                return b  # no-op: cancelling a cancelled/failed booking changes nothing
+            # Adapter-boundary guard; cancel_booking rejects before reaching here.
+            raise ValueError(f"cannot cancel; ride in status={b.status.value!r}")
+        fee = quote.fee
         cancelled = Booking(
             booking_id=b.booking_id,
             draft_id=b.draft_id,

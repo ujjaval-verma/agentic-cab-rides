@@ -12,9 +12,15 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
+from agentic_cab.core.cancel_policy import quote_for_status
+from agentic_cab.core.ids import cancel_idempotency_key
 from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import (
     AppointmentOptionDetails,
+    Booking,
+    BookingStatus,
+    CancelQuote,
+    Draft,
     Money,
     Option,
     RideOptionDetails,
@@ -349,8 +355,6 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
       requires the "in_progress" claim status from T30 (restart-survival semantics).
       See docs/FOLLOWUPS.md — "Restart-survival semantics for claim_or_recall".
     """
-    from agentic_cab.core.ids import cancel_idempotency_key
-
     store, log, clock, sim = harness
     booking_id = await _book(sim, store, log, clock, meter)
 
@@ -359,7 +363,9 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
     status_at_quote = booking.status
 
     # Quote the fee before the cancel so we can independently derive the expected key.
-    fee_before_cancel = await sim.quote_cancel_fee(booking_id)
+    quote_before_cancel = await sim.quote_cancel_fee(booking_id)
+    assert isinstance(quote_before_cancel, CancelQuote)  # noqa: S101 pytest assertion
+    fee_before_cancel = quote_before_cancel.fee
     expected_key = cancel_idempotency_key(
         booking_id, fee_before_cancel.amount_cents, status_at_quote
     )
@@ -431,7 +437,7 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
 
 @pytest.mark.asyncio
 async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
-    """Spy channel captures req.summary; assert it contains the dollar amount from _compute_fee."""
+    """Spy channel captures req.summary; assert it contains the fee from the cancel policy."""
     store, log, clock, sim = harness
     booking_id = await _book(sim, store, log, clock, meter)
 
@@ -458,12 +464,193 @@ async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
     assert result["status"] == "cancelled"  # noqa: S101 pytest assertion
     assert len(captured_summary) == 1  # noqa: S101 pytest assertion
 
-    # Booking status at quote time is "confirmed" → _compute_fee returns $0.00
-    expected_fee: Money = UberSimAdapter._compute_fee("confirmed")
-    c = expected_fee.amount_cents
+    # Booking status at quote time is "requested" → the shared policy quotes $0.00
+    expected = quote_for_status(booking_id, BookingStatus.REQUESTED)
+    assert isinstance(expected, CancelQuote)  # noqa: S101 pytest assertion
+    c = expected.fee.amount_cents
     fee_str = f"${c // 100}.{c % 100:02d}"
     summary = captured_summary[0]
     assert fee_str in summary, f"Expected fee {fee_str!r} in summary {summary!r}"  # noqa: S101 pytest assertion
+
+
+class _SpyChannel:
+    """Approves every request, records it; `calls` counts gate invocations."""
+
+    def __init__(self, clock: FrozenClock) -> None:
+        self._clock = clock
+        self.requests: list[ConfirmationRequest] = []
+
+    @property
+    def calls(self) -> int:
+        return len(self.requests)
+
+    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+        self.requests.append(req)
+        return ConfirmationResult(
+            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
+        )
+
+
+def _set_status(store: SqliteStateStore, booking_id: str, status: BookingStatus) -> None:
+    booking = store.get_booking(booking_id)
+    assert booking is not None  # noqa: S101 pytest assertion
+    store.put_booking(booking.model_copy(update={"status": status}))
+
+
+@pytest.mark.asyncio
+async def test_cancel_in_progress_rejects_without_raising(harness, meter) -> None:
+    """A NotCancellable quote rejects before the gate and closes the action in the log."""
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    _set_status(store, booking_id, BookingStatus.IN_PROGRESS)
+
+    ch = _SpyChannel(clock)
+    result = await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+    )
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert "in_progress" in result["reason"]  # noqa: S101 pytest assertion
+    assert "BookingStatus" not in result["reason"]  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert rows[2]["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert ch.calls == 0, "gate must NOT be invoked for a ride in progress"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
+    """The key and the gate bind (booking_id, fee_cents, status_at_quote) from the quote."""
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    _set_status(store, booking_id, BookingStatus.DRIVER_ARRIVING)
+
+    key_args: list[tuple[str, int, str]] = []
+
+    def spy_factory(bid: str, fee_cents: int, status: str) -> str:
+        key_args.append((bid, fee_cents, status))
+        return cancel_idempotency_key(bid, fee_cents, status)
+
+    ch = _SpyChannel(clock)
+    result = await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+        key_factory=spy_factory,
+    )
+    assert result["status"] == "cancelled"  # noqa: S101 pytest assertion
+    assert key_args == [(booking_id, 500, "driver_arriving")]  # noqa: S101 pytest assertion
+    assert type(key_args[0][2]) is str, "status_at_quote must be passed as a plain str"  # noqa: S101 pytest assertion
+    assert ch.calls == 1  # noqa: S101 pytest assertion
+    details = ch.requests[0].details
+    assert details["fee_cents"] == 500  # noqa: S101 pytest assertion
+    assert details["status_at_quote"] == "driver_arriving"  # noqa: S101 pytest assertion
+    assert ch.requests[0].summary.splitlines()[-1] == "Fee: $5.00 USD"  # noqa: S101 pytest assertion
+
+
+# Golden digests computed from the pre-typed-quote implementation (plain-str status). The
+# key and the gate fingerprint stay bound to (booking_id, fee_cents, status_at_quote) and
+# must stay byte-identical for every case that existed before (invariant 5).
+_PINNED: dict[BookingStatus, tuple[int, str, str | None]] = {
+    BookingStatus.REQUESTED: (
+        0,
+        "a544ea2f823f3b5fcb1afe90b698a5ab90522e2b67461ff819f5b84b89a8e24e",
+        "ff8cce8dd523e4a7d08a4fc1c11e09d64fd9cb7fe36988a061d63d609aa25471",
+    ),
+    BookingStatus.MATCHED: (
+        0,
+        "70a00a8686fb6ec42d3a21b23d877f5c6d85c7cc1c20dbfc1f05504bcd6795c9",
+        "072f20bd0c5c1824b7cc55817161133e07980ddae086fb8ba027053488aa941e",
+    ),
+    BookingStatus.DRIVER_ARRIVING: (
+        500,
+        "7c2873e4da7e5b20057c20fef660bf99a38917a2fe0c3fb29b932a5d305efa0b",
+        "ab2d4e4a5b9d9658b9999b60e3adb0db20caba9388387aa98b6df2a23da840fd",
+    ),
+    # Terminal: rejected before the gate, so no fingerprint; key derived with fee_cents=0.
+    BookingStatus.CANCELLED: (
+        0,
+        "36394112d52f3e4671eb4457b7a716acd2c90e333837c3f3facbb910e0b037ec",
+        None,
+    ),
+    BookingStatus.FAILED: (
+        0,
+        "df89e755936f0b80fc878569e905c4c7107c6e341ca61e559733eca124d95fc8",
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("status", list(_PINNED))
+@pytest.mark.asyncio
+async def test_cancel_key_and_fingerprint_are_byte_identical(
+    tmp_path: Path, meter, status: BookingStatus
+) -> None:
+    store = SqliteStateStore(db_path=tmp_path / "pin.db")
+    store.apply_schema()
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    option = _cancel_option()
+    store.put_draft(
+        Draft(
+            draft_id="D-pin",
+            option_snapshot=option,
+            fingerprint="f" * 64,
+            created_at=clock.now(),
+            expires_at=clock.now(),
+        )
+    )
+    store.put_booking(
+        Booking(
+            booking_id="bk-pin",
+            draft_id="D-pin",
+            status=status,
+            provider="uber-sim",
+            summary=option,
+        )
+    )
+    fee_cents, golden_key, golden_fp = _PINNED[status]
+
+    used_keys: list[str] = []
+
+    def spy_factory(bid: str, fee: int, st: str) -> str:
+        assert (bid, fee, st) == ("bk-pin", fee_cents, status.value)  # noqa: S101 pytest assertion
+        used_keys.append(cancel_idempotency_key(bid, fee, st))
+        return used_keys[-1]
+
+    ch = _SpyChannel(clock)
+    await cancel_booking(
+        CancelArgs(booking_id="bk-pin"),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+        key_factory=spy_factory,
+    )
+    assert used_keys == [golden_key]  # noqa: S101 pytest assertion
+    if golden_fp is None:
+        assert ch.calls == 0  # noqa: S101 pytest assertion
+    else:
+        assert [r.fingerprint for r in ch.requests] == [golden_fp]  # noqa: S101 pytest assertion
 
 
 class _CapturingApprover:
@@ -486,7 +673,9 @@ async def test_cancel_gate_summary_shows_route_from_booking_snapshot(harness, me
     booking_id = await _book(sim, store, log, clock, meter)
     booking = store.get_booking(booking_id)
     assert booking is not None  # noqa: S101 pytest assertion
-    fee = await sim.quote_cancel_fee(booking_id)
+    quote = await sim.quote_cancel_fee(booking_id)
+    assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
+    fee = quote.fee
 
     ch = _CapturingApprover(clock)
     result = await cancel_booking(

@@ -2,15 +2,18 @@
 
 Algorithm:
   1. Load booking; reject if missing.
-  2. quote_cancel_fee → need fee + status BEFORE key derivation (key includes both).
-     Note: this is a read-only provider call; calling it on a replay before claim_or_recall
-     is acceptable. The dedup only needs to guard the mutation (provider.cancel).
+  2. quote_cancel_fee → typed CancelQuote | NotCancellable (rules: core/cancel_policy.py).
+     fee_cents + status_at_quote come from the quote BEFORE key derivation (key includes
+     both); a NotCancellable quote contributes fee_cents=0. The quote never raises for a
+     not-cancellable status. Note: this is a read-only provider call; calling it on a
+     replay before claim_or_recall is acceptable. The dedup only guards provider.cancel.
   3. Derive intent-bound idempotency key from (booking_id, fee_cents, status_at_quote);
      claim_or_recall BEFORE status guard — a replay on a booking that already transitioned
      to "cancelled" via the first call must short-circuit here, not fall through to the
      "already cancelled" rejection path (spec §10a). Original approval is canonical.
-  4. Reject if booking status is already terminal or not cancellable (after recall check).
-  5. Gate via ConfirmationChannel; abort on decline (invariant 2).
+  4. Reject a NotCancellable quote before the gate (after recall check): "already {status}"
+     for cancelled/failed, "cannot cancel; ride in status='{status}'" otherwise.
+  5. Gate via ConfirmationChannel on the quoted fee; abort on decline (invariant 2).
   6. Emit verified(ok).
   7. Execute provider.cancel(); emit executed row.
   8. put_booking + finalize_idempotency; emit outcome(cancelled).
@@ -41,18 +44,13 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
-from agentic_cab.core.types import Money, Option, RideOptionDetails
+from agentic_cab.core.types import Money, NotCancellable, Option, RideOptionDetails
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 DESCRIPTION: Final[str] = (
     "Cancel an existing booking_id. Gated — user will be asked to approve"
     " the cancellation fee. The fee depends on current ride status."
 )
-
-# Statuses that are already terminal and need no gate (no-op cancel path).
-_ALREADY_TERMINAL = {"cancelled", "failed"}
-# Statuses where cancellation is not permitted.
-_NOT_CANCELLABLE = {"in_progress", "completed"}
 
 
 class CancelArgs(BaseModel):
@@ -175,19 +173,23 @@ async def cancel_booking(
         _emit_verified({"booking_found": False}, "rejected", "unknown booking")
         return _emit_outcome("rejected", {"reason": "unknown booking"})
 
-    # Step 2: Quote cancellation fee BEFORE deriving the idempotency key. The key is
-    # bound to (booking_id, fee_cents, status_at_quote) so the user's fee-consent is
-    # captured in the key — two cancels quoted at different fees are different intents.
+    # Step 2: Quote BEFORE deriving the idempotency key. The key is bound to
+    # (booking_id, fee_cents, status_at_quote) so the user's fee-consent is captured in the
+    # key — two cancels quoted at different fees are different intents. The quote is typed
+    # (CancelQuote | NotCancellable) and never raises for a not-cancellable status.
     # quote_cancel_fee is a read-only provider call; calling it on a replay before
     # claim_or_recall is acceptable overhead; the dedup only guards the mutation (provider.cancel).
-    fee = await provider.quote_cancel_fee(args.booking_id)
-    status_at_quote = booking.status
+    quote = await provider.quote_cancel_fee(args.booking_id)
+    # Plain str (not the StrEnum member) so the key's canonical JSON stays byte-identical.
+    status_at_quote = quote.status_at_quote.value
+    # A NotCancellable quote has no fee; 0 keeps terminal-status keys byte-identical (inv. 5).
+    fee_cents = 0 if isinstance(quote, NotCancellable) else quote.fee.amount_cents
 
     # Step 3: Derive intent-bound key; claim_or_recall BEFORE the status guard (invariant 5 +
     # spec §10a). A second cancel call on the same intent must short-circuit here even if the
     # booking is now "cancelled" (because the first call put it there). Original approval is
     # canonical.
-    key = key_factory(args.booking_id, fee.amount_cents, status_at_quote)
+    key = key_factory(args.booking_id, fee_cents, status_at_quote)
     claim = store.claim_or_recall(key, scope="cancel")
     if claim.status == "recalled" and claim.booking_id is not None:
         # Re-fetch from the store so events and status are current (closes Booking.events
@@ -196,7 +198,7 @@ async def cancel_booking(
         _emit_verified(
             {
                 "booking_found": True,
-                "status": booking.status,
+                "status": booking.status.value,
                 "idempotency": "recalled",
             },
             "ok",
@@ -219,27 +221,19 @@ async def cancel_booking(
         booking_id_out = recalled_booking.booking_id if recalled_booking else claim.booking_id
         return _emit_outcome("cancelled", {"booking_id": booking_id_out})
 
-    # Step 4: Reject terminal / non-cancellable statuses (AFTER idempotency recall check).
-    if booking.status in _ALREADY_TERMINAL:
-        _emit_verified(
-            {"booking_found": True, "status": booking.status},
-            "rejected",
-            f"already {booking.status}",
+    # Step 4: A NotCancellable quote rejects BEFORE the gate (AFTER the recall check).
+    if isinstance(quote, NotCancellable):
+        reason = (
+            f"already {status_at_quote}"
+            if quote.reason == "already_terminal"
+            else f"cannot cancel; ride in status={status_at_quote!r}"
         )
-        return _emit_outcome("rejected", {"reason": f"already {booking.status}"})
-
-    if booking.status in _NOT_CANCELLABLE:
-        _emit_verified(
-            {"booking_found": True, "status": booking.status},
-            "rejected",
-            f"cannot cancel; ride in status={booking.status!r}",
-        )
-        return _emit_outcome(
-            "rejected", {"reason": f"cannot cancel; ride in status={booking.status!r}"}
-        )
+        _emit_verified({"booking_found": True, "status": status_at_quote}, "rejected", reason)
+        return _emit_outcome("rejected", {"reason": reason})
 
     # Step 5: Gate (invariant 2) — ConfirmationChannel owns the y/n decision.
-    fp = _cancel_fingerprint(args.booking_id, fee.amount_cents, status_at_quote)
+    fee = quote.fee
+    fp = _cancel_fingerprint(args.booking_id, fee_cents, status_at_quote)
     req = ConfirmationRequest(
         subject_id=args.booking_id,
         subject_kind="booking",
@@ -247,7 +241,7 @@ async def cancel_booking(
         fingerprint=fp,
         details={
             "booking_id": args.booking_id,
-            "fee_cents": fee.amount_cents,
+            "fee_cents": fee_cents,
             "status_at_quote": status_at_quote,
         },
         expires_at=clock.now() + timedelta(seconds=60),
@@ -256,7 +250,7 @@ async def cancel_booking(
     base_checks: dict[str, Any] = {
         "booking_found": True,
         "status": status_at_quote,
-        "fee_cents": fee.amount_cents,
+        "fee_cents": fee_cents,
         "confirmation": confirmation.model_dump(mode="json"),
     }
     if not confirmation.approved:

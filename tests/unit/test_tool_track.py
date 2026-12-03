@@ -13,9 +13,11 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.types import (
     Booking,
     BookingStatus,
+    CancelQuote,
     Draft,
     Intent,
     Money,
+    NotCancellable,
     Option,
     RideOptionDetails,
 )
@@ -51,7 +53,7 @@ class _StubProvider:
     async def cancel(self, booking_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def quote_cancel_fee(self, booking_id: str) -> Money:
+    async def quote_cancel_fee(self, booking_id: str) -> CancelQuote | NotCancellable:
         raise NotImplementedError
 
 

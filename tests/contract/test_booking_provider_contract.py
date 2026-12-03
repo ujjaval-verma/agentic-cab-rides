@@ -13,6 +13,7 @@ Tests:
   - test_option_expiry_honored
   - test_draft_expiry_honored
   - test_cancel_after_cancel_is_no_op
+  - test_quote_cancel_fee_is_typed_and_never_raises
   - test_fingerprint_stable_under_no_op_re_quote
   - test_force_surge_on_confirm_produces_price_changed (skipped unless provider exposes hook)
 """
@@ -24,7 +25,7 @@ from collections.abc import Callable
 import pytest
 
 from agentic_cab.core.ports import BookingProvider
-from agentic_cab.core.types import Intent
+from agentic_cab.core.types import BookingStatus, CancelQuote, Intent, NotCancellable
 
 
 @pytest.mark.contract
@@ -121,6 +122,33 @@ async def test_cancel_after_cancel_is_no_op(
 
     assert c1.booking_id == c2.booking_id  # noqa: S101 pytest assertion
     assert c2.status == "cancelled"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.contract
+@pytest.mark.asyncio
+async def test_quote_cancel_fee_is_typed_and_never_raises(
+    provider_fixture: tuple[BookingProvider, Callable[[], Intent]],
+) -> None:
+    """quote_cancel_fee returns CancelQuote | NotCancellable; a terminal booking is a
+    NotCancellable outcome, never a raise (cancel_booking quotes before claim_or_recall)."""
+    provider, intent_factory = provider_fixture
+    intent = intent_factory()
+
+    options = await provider.discover(intent)
+    draft = await provider.prepare(options[0].option_id)
+    booking = await provider.confirm(draft.draft_id, idempotency_key="contract-key-quote-setup")
+
+    tracked = await provider.track(booking.booking_id)
+    quote = await provider.quote_cancel_fee(booking.booking_id)
+    assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
+    assert quote.booking_id == booking.booking_id  # noqa: S101 pytest assertion
+    assert quote.status_at_quote == tracked.status  # noqa: S101 pytest assertion
+
+    await provider.cancel(booking.booking_id, idempotency_key="contract-key-quote-cancel")
+    after = await provider.quote_cancel_fee(booking.booking_id)
+    assert isinstance(after, NotCancellable)  # noqa: S101 pytest assertion
+    assert after.reason == "already_terminal"  # noqa: S101 pytest assertion
+    assert after.status_at_quote == BookingStatus.CANCELLED  # noqa: S101 pytest assertion
 
 
 @pytest.mark.contract
