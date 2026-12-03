@@ -16,13 +16,12 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from anthropic import Anthropic
 from rich.console import Console
 from rich.panel import Panel
 
 from agentic_cab.agent.loop import ToolHandler, run_turn
 from agentic_cab.core.ids import new_turn_id
-from agentic_cab.core.ports import Clock, CostMeter
+from agentic_cab.core.ports import Clock, CostMeter, ModelRuntime
 
 _log = structlog.get_logger(__name__)
 
@@ -45,7 +44,7 @@ def _cli_input_source(console: Console) -> InputSource:
 
 async def repl_loop(
     *,
-    client: Anthropic,
+    runtime: ModelRuntime,
     handlers: dict[str, ToolHandler],
     tools: list[dict[str, Any]],
     console: Console,
@@ -91,7 +90,7 @@ async def repl_loop(
 
         try:
             text, history = await run_turn(
-                client,
+                runtime,
                 user_message=user_input,
                 history=history,
                 tools=tools,

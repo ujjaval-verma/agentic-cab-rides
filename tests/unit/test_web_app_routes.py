@@ -38,6 +38,7 @@ from agentic_cab.web.app import (
     create_app,
 )
 from agentic_cab.web.sse import SessionEventBus
+from tests._fakes import api_runtime
 from tests.unit._web_helpers import await_pending as _await_pending
 from tests.unit._web_helpers import await_subscribers
 
@@ -999,7 +1000,7 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
     )
 
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
+        patch("agentic_cab.web.app.build_model_runtime", return_value=api_runtime(stub_client)),
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
         patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
         patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
@@ -1122,7 +1123,7 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
         geocode_fixtures_dir=fixtures,
     )
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
+        patch("agentic_cab.web.app.build_model_runtime", return_value=api_runtime(stub_client)),
         patch("agentic_cab.tools.catalog.discover_options", side_effect=_spy_discover),
         _client(fastapi_app, raise_server_exceptions=True) as client,
     ):
@@ -1453,7 +1454,7 @@ async def test_chat_turn_failure_publishes_generic_error_with_correlation_id(
 
     with (
         patch("agentic_cab.web.app.run_turn", new=_failing_run_turn),
-        patch("agentic_cab.web.app.Anthropic"),
+        patch("agentic_cab.web.app.build_model_runtime"),
         capture_logs() as logs,
     ):
         async with _async_client(_app_with_fixed_cid(tmp_path)) as client:

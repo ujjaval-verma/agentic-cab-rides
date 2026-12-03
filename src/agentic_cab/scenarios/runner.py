@@ -3,24 +3,31 @@
 The deterministic adapters (FrozenClock, seeded sim, ScriptedConfirmationChannel,
 fixture-only geocoding) and the tool handlers come from
 `composition.build_scenario_runtime`, the same catalog wiring the REPL and web
-use. Each user turn gets a fresh ULID `turn_id` (invariant 11).
+use. Each user turn gets a fresh ULID `turn_id` (invariant 11). The model runtime
+is injectable; by default it is the one `AGENTIC_CAB_MODEL_RUNTIME` selects.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
-from anthropic import Anthropic
 
 from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
-from agentic_cab.composition import SCENARIO_GEOCODE_SUBDIR, build_scenario_runtime
+from agentic_cab.composition import (
+    SCENARIO_GEOCODE_SUBDIR,
+    build_model_runtime,
+    build_scenario_runtime,
+)
 from agentic_cab.core.ids import new_turn_id
 from agentic_cab.core.paths import session_chat_path
+from agentic_cab.core.ports import ModelRuntime
+from agentic_cab.core.settings import RuntimeSettings
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -38,6 +45,7 @@ async def run_scenario(
     data_dir: Path,
     log_dir: Path,
     geocode_fixtures_dir: Path | None = None,
+    model_runtime: ModelRuntime | None = None,
 ) -> str:
     """Run a scenario end-to-end. Returns session_id."""
     scn = _load(scenario_path)
@@ -54,13 +62,15 @@ async def run_scenario(
             ),
             http=http_client,
         )
-        client = Anthropic()
+        runtime = model_runtime or build_model_runtime(
+            RuntimeSettings.from_env(os.environ), environ=os.environ
+        )
         history: list[dict[str, Any]] = []
         try:
             for user_msg in scn["user_turns"]:
                 rt.turn_id_ref[0] = new_turn_id()
                 _text, history = await run_turn(
-                    client,
+                    runtime,
                     user_message=user_msg,
                     history=history,
                     tools=rt.tools,

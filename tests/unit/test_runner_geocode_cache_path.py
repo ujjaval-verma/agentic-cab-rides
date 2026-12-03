@@ -80,7 +80,7 @@ async def test_run_scenario_cache_is_per_run_and_isolated_from_the_live_cache(
         raise _StopBeforeModelError
 
     monkeypatch.setattr(composition, "GeocodeCache", _record_cache)
-    monkeypatch.setattr(runner, "Anthropic", MagicMock())
+    monkeypatch.setattr(runner, "build_model_runtime", MagicMock())
     monkeypatch.setattr(runner, "run_turn", _stop)
 
     data_dir = tmp_path / "data"

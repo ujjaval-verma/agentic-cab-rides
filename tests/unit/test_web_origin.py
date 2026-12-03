@@ -25,6 +25,7 @@ from structlog.testing import capture_logs
 from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.web.app import _sessions, create_app
 from agentic_cab.web.channel import WebConfirmationChannel
+from tests._fakes import api_runtime
 
 _BASE_URL = "http://127.0.0.1:8000"
 _OWN_ORIGIN = _BASE_URL
@@ -53,7 +54,7 @@ def _offline_turns() -> Iterator[None]:
         return "ok", []
 
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=MagicMock()),
+        patch("agentic_cab.web.app.build_model_runtime", return_value=api_runtime(MagicMock())),
         patch("agentic_cab.web.app.run_turn", side_effect=_stub_run_turn),
     ):
         yield

@@ -29,6 +29,7 @@ import pytest
 import yaml
 
 from agentic_cab.scenarios.runner import run_scenario
+from tests._fakes import api_runtime
 
 _SCENARIO: dict[str, Any] = {
     "name": "unit_meter_identity",
@@ -116,7 +117,10 @@ async def test_run_scenario_uses_one_meter_instance_for_run_turn_and_both_gated_
         return await real_cancel_booking(*args, **kwargs)
 
     with (
-        patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client),
+        patch(
+            "agentic_cab.scenarios.runner.build_model_runtime",
+            return_value=api_runtime(stub_client),
+        ),
         patch("agentic_cab.scenarios.runner.run_turn", side_effect=_spy_run_turn),
         patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
         patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),

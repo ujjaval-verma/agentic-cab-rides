@@ -19,7 +19,8 @@ _SRC = Path(__file__).resolve().parents[2] / "src" / "agentic_cab"
 
 _SHELL = ("agentic_cab.composition", "agentic_cab.web", "agentic_cab.scenarios")
 _FORBIDDEN: dict[str, tuple[str, ...]] = {
-    "agent": ("agentic_cab.adapters", *_SHELL),
+    # The agent drives the model only through the ModelRuntime port.
+    "agent": ("agentic_cab.adapters", "anthropic", "claude_agent_sdk", *_SHELL),
     "tools": ("agentic_cab.adapters", "agentic_cab.agent", *_SHELL),
     "adapters": ("agentic_cab.agent", "agentic_cab.tools", *_SHELL),
 }
@@ -50,6 +51,20 @@ def test_layer_imports_point_down(layer: str) -> None:
         for path in _modules(layer)
         for lineno, module in _imported_modules(path)
         if any(_is_under(module, prefix) for prefix in _FORBIDDEN[layer])
+    ]
+    assert violations == []  # noqa: S101 pytest assertion
+
+
+def test_no_module_imports_the_sync_anthropic_client() -> None:
+    """A sync `anthropic.Anthropic` call would block the web event loop; use `AsyncAnthropic`."""
+    violations = [
+        f"{path.relative_to(_SRC)}:{node.lineno} imports {node.module}.Anthropic"
+        for path in sorted(_SRC.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and _is_under(node.module, "anthropic")
+        and any(alias.name == "Anthropic" for alias in node.names)
     ]
     assert violations == []  # noqa: S101 pytest assertion
 
@@ -105,6 +120,8 @@ _COMPOSED_ADAPTERS = (
     "CLIConfirmationChannel",
     "ScriptedConfirmationChannel",
     "FrozenClock",
+    "ClaudeAgentSdkRuntime",
+    "AnthropicApiRuntime",
 )
 
 

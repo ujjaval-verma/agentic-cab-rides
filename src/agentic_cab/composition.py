@@ -17,13 +17,18 @@ per-session `WebConfirmationChannel` in `web/app.py`.
 
 Invariant 9: interactive runs use `SystemClock` and an `os.urandom` sim seed;
 scenario runs use `FrozenClock` at `clock.start` and the scenario's `rng_seed`.
+
+The model runtime (`build_model_runtime`) is built here too: the Agent SDK on the
+user's Claude Code login by default, or the Anthropic API with
+`AGENTIC_CAB_MODEL_RUNTIME=api`. Both get the pinned `MODEL_ID` and the agent's
+`SYSTEM_PROMPT`, so the adapters import nothing from `agent/` (invariant 1).
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +36,7 @@ from typing import Any
 
 import httpx
 import structlog
-from anthropic import Anthropic
+from anthropic import AsyncAnthropic
 from rich.console import Console
 
 from agentic_cab.adapters.action_log import JSONLActionLog
@@ -42,12 +47,16 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.agent.chat import InputSource, repl_loop
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import (
@@ -57,6 +66,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     CostMeter,
     GeocoderPort,
+    ModelRuntime,
     StateStore,
 )
 from agentic_cab.core.settings import RuntimeSettings
@@ -67,6 +77,8 @@ _log = structlog.get_logger(__name__)
 
 # Per-scenario writable geocode layers live under `<data_dir>/scenario-geocode/<name>`.
 SCENARIO_GEOCODE_SUBDIR = "scenario-geocode"
+
+_API_KEY_ENV = "ANTHROPIC_API_KEY"
 
 
 @dataclass(frozen=True)
@@ -112,6 +124,26 @@ def build_geocoder(
     """Geocoder over a writable cache layer; `read_only_dirs` are seed layers never written."""
     cache = GeocodeCache(cache_dir=cache_dir, read_only_dirs=tuple(read_only_dirs))
     return NominatimGeocoder(cache=cache, http=http)
+
+
+def build_model_runtime(settings: RuntimeSettings, *, environ: Mapping[str, str]) -> ModelRuntime:
+    """The model runtime `settings.model_runtime` selects, pinned to `MODEL_ID`.
+
+    `sdk` (default) drives the user's own Claude Code login and needs no key.
+    Claude Code bills `ANTHROPIC_API_KEY` instead when it is exported, so its
+    presence (never its value) is logged. `api` runs on the key via
+    `AsyncAnthropic`. Neither constructor does I/O.
+    """
+    if settings.model_runtime == "api":
+        return AnthropicApiRuntime(
+            AsyncAnthropic(),
+            model=MODEL_ID,
+            system_prompt=SYSTEM_PROMPT,
+            max_tokens=AGENT_MAX_TOKENS,
+        )
+    if environ.get(_API_KEY_ENV):
+        _log.warning("model_runtime.sdk.api_key_present", variable=_API_KEY_ENV)
+    return ClaudeAgentSdkRuntime(model=MODEL_ID, system_prompt=SYSTEM_PROMPT)
 
 
 def _runtime(
@@ -196,25 +228,27 @@ async def run_repl(
     input_source: InputSource | None = None,
     channel: ConfirmationChannel | None = None,
     settings: RuntimeSettings | None = None,
+    model_runtime: ModelRuntime | None = None,
 ) -> None:
     """Entry point for the interactive REPL.
 
     All parameters are dependency-injectable for testing. When omitted, production
     defaults are used (SystemClock, /dev/tty, `RuntimeSettings.from_env(os.environ)`
-    read at call time). Explicit path kwargs win over `settings`.
+    read at call time, and the model runtime those settings select). Explicit path
+    kwargs win over `settings`.
     """
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
         data_dir=data_dir, log_dir=log_dir, geocode_fixtures_dir=geocode_fixtures_dir
     )
     rt = build_repl_runtime(_settings, channel=channel)
-    client = Anthropic()
+    runtime = model_runtime or build_model_runtime(_settings, environ=os.environ)
     chat_log_path = session_chat_path(_settings.chat_dir, rt.session_id)
 
     _log.info("repl.start", session_id=rt.session_id)
 
     try:
         await repl_loop(
-            client=client,
+            runtime=runtime,
             handlers=rt.handlers,
             tools=rt.tools,
             console=console or Console(),

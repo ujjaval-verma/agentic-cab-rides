@@ -14,20 +14,26 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from agentic_cab.adapters.clock import FrozenClock, SystemClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
+from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
 from agentic_cab.composition import (
     Runtime,
     build_geocoder,
+    build_model_runtime,
     build_repl_runtime,
     build_scenario_runtime,
     new_web_session_adapters,
 )
+from agentic_cab.core.constants import MODEL_ID
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import CATALOG, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -195,6 +201,42 @@ def test_build_geocoder_passes_cache_kwargs(tmp_path: Path) -> None:
             cache_dir=tmp_path / "cache", read_only_dirs=(tmp_path / "fx",), http=_mock_http()
         )
     assert calls == [((), {"cache_dir": tmp_path / "cache", "read_only_dirs": (tmp_path / "fx",)})]  # noqa: S101 pytest assertion
+
+
+# ---------- Model runtime ----------
+
+_FAKE_KEY_VALUE = "not-a-real-key-value"
+
+
+def test_default_settings_build_the_sdk_runtime_with_no_api_key() -> None:
+    """No ANTHROPIC_API_KEY, no error, no I/O: the SDK runtime is lazy."""
+    with capture_logs() as logs:
+        runtime = build_model_runtime(RuntimeSettings.from_env({}), environ={})
+    assert isinstance(runtime, ClaudeAgentSdkRuntime)  # noqa: S101 pytest assertion
+    assert runtime.model == MODEL_ID  # noqa: S101 pytest assertion
+    assert runtime.system_prompt == SYSTEM_PROMPT  # noqa: S101 pytest assertion
+    assert [e for e in logs if e["event"] == "model_runtime.sdk.api_key_present"] == []  # noqa: S101 pytest assertion
+
+
+def test_api_setting_builds_the_api_runtime() -> None:
+    settings = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "api"})
+    with patch("agentic_cab.composition.AsyncAnthropic") as client_cls:
+        runtime = build_model_runtime(settings, environ={})
+    assert isinstance(runtime, AnthropicApiRuntime)  # noqa: S101 pytest assertion
+    client_cls.assert_called_once_with()
+
+
+def test_api_key_present_warning_fires_in_sdk_mode_only_without_the_value() -> None:
+    environ = {"ANTHROPIC_API_KEY": _FAKE_KEY_VALUE}
+    with capture_logs() as sdk_logs:
+        build_model_runtime(RuntimeSettings.from_env({}), environ=environ)
+    [event] = [e for e in sdk_logs if e["event"] == "model_runtime.sdk.api_key_present"]
+    assert _FAKE_KEY_VALUE not in repr(event)  # noqa: S101 pytest assertion
+
+    api = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "api"})
+    with capture_logs() as api_logs, patch("agentic_cab.composition.AsyncAnthropic"):
+        build_model_runtime(api, environ=environ)
+    assert [e for e in api_logs if e["event"] == "model_runtime.sdk.api_key_present"] == []  # noqa: S101 pytest assertion
 
 
 def test_new_web_session_adapters_are_fresh_per_session(tmp_path: Path) -> None:

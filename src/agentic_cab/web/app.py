@@ -31,8 +31,11 @@ exception detail is logged to structlog under that id and never sent.
 Layer: web/* may import from composition, agent/, tools/, adapters/. Nothing in
 agent/, tools/ or adapters/ may import from here (invariant 1). Per-session sim,
 meter and geocode ledger come from `composition.new_web_session_adapters`, the
-geocoder from `composition.build_geocoder`, and the tool definitions and handlers
-from `tools/catalog.py`; each session's `WebConfirmationChannel` is built here.
+geocoder from `composition.build_geocoder`, each session's model runtime from
+`composition.build_model_runtime` (built lazily on its first POST /chat), and the
+tool definitions and handlers from `tools/catalog.py`; each session's
+`WebConfirmationChannel` is built here. Model calls are awaited on the event
+loop (the SDK and `AsyncAnthropic` are both async), so a turn never blocks it.
 """
 
 from __future__ import annotations
@@ -51,7 +54,6 @@ from typing import Any, Literal
 
 import httpx
 import structlog
-from anthropic import Anthropic
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -67,7 +69,11 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
-from agentic_cab.composition import build_geocoder, new_web_session_adapters
+from agentic_cab.composition import (
+    build_geocoder,
+    build_model_runtime,
+    new_web_session_adapters,
+)
 from agentic_cab.core.ids import (
     SessionId,
     new_correlation_id,
@@ -75,7 +81,7 @@ from agentic_cab.core.ids import (
     new_session_id,
     new_turn_id,
 )
-from agentic_cab.core.ports import ActionLog, Clock
+from agentic_cab.core.ports import ActionLog, Clock, ModelRuntime
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -163,6 +169,8 @@ class _SessionState:
     must be the same instance `run_turn` fills and the gated tools drain (P8).
     The geocode ledger likewise outlives each turn's handler rebuild, so a
     geocode_id minted in one turn resolves in discover_options in the next.
+    The model runtime is created on the session's first POST /chat and reused
+    after, so the SDK runtime keeps resuming the same Claude Code session.
     """
 
     channel: WebConfirmationChannel
@@ -178,6 +186,7 @@ class _SessionState:
     # Session bearer secret, delivered only via an HttpOnly cookie. Never logged,
     # never returned in a body, never in repr (invariant 15).
     token: str = field(repr=False)
+    runtime: ModelRuntime | None = None
 
 
 _sessions: dict[str, _SessionState] = {}
@@ -384,6 +393,7 @@ def create_app(
     bind_host: str | None = None,
     settings: RuntimeSettings | None = None,
     correlation_ids: Callable[[], str] = new_correlation_id,
+    model_runtime_factory: Callable[[], ModelRuntime] | None = None,
 ) -> FastAPI:
     """Create and return the FastAPI application.
 
@@ -395,7 +405,9 @@ def create_app(
     `bind_host` (else `AGENTIC_CAB_WEB_HOST`) joins loopback on the Host
     allowlist; all-interfaces addresses add nothing and `"*"` raises `ValueError`.
     `correlation_ids` mints the id returned with every generic error (and logged
-    with its detail); tests inject a constant.
+    with its detail); tests inject a constant. `model_runtime_factory` builds one
+    session's model runtime (default: `composition.build_model_runtime` on these
+    settings); tests inject a fake.
     """
     _hosts = _allowed_hosts(bind_host)
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
@@ -405,6 +417,11 @@ def create_app(
     _log_dir = _settings.log_dir
     _clock: Clock = clock or SystemClock()
     _cookie_prefix = _session_cookie_prefix(_settings.web_port)
+
+    def _default_runtime() -> ModelRuntime:
+        return build_model_runtime(_settings, environ=os.environ)
+
+    _new_runtime = model_runtime_factory or _default_runtime
 
     def _auth(request: Request, session_id: str) -> _SessionState:
         return _authorize(request, session_id, clock=_clock, cookie_prefix=_cookie_prefix)
@@ -577,12 +594,14 @@ def create_app(
             turn_id_ref=turn_id_ref,
         )
 
-        client = Anthropic()
+        if state.runtime is None:
+            state.runtime = _new_runtime()
+        runtime = state.runtime
 
         async def _run_turn() -> None:
             try:
                 text, new_history = await run_turn(
-                    client,
+                    runtime,
                     user_message=body.message,
                     history=history,
                     tools=tool_defs(),

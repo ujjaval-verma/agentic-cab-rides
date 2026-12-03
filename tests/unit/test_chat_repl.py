@@ -32,6 +32,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.composition import run_repl
 from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
+from tests._fakes import api_runtime
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -167,7 +168,10 @@ async def test_repl_exits_on_quit(tmp_path: Path, quit_cmd: str) -> None:
     deps = _make_deps(tmp_path)
 
     with (
-        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
+        patch(
+            "agentic_cab.composition.build_model_runtime",
+            return_value=api_runtime(_stub_client_end_message()),
+        ),
         patch(
             "agentic_cab.composition.UberSimAdapter",
             return_value=deps["sim"],
@@ -252,7 +256,10 @@ async def test_repl_uses_runtime_settings_paths(tmp_path: Path) -> None:
 
     loop_spy = AsyncMock()
     with (
-        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
+        patch(
+            "agentic_cab.composition.build_model_runtime",
+            return_value=api_runtime(_stub_client_end_message()),
+        ),
         patch("agentic_cab.composition.GeocodeCache", side_effect=_record_cache),
         patch("agentic_cab.composition.repl_loop", loop_spy),
     ):
@@ -293,7 +300,9 @@ async def test_repl_one_turn_persists_chat_log(tmp_path: Path) -> None:
 
     stub_client = _stub_client_end_message("You have no active bookings.")
 
-    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
+    with patch(
+        "agentic_cab.composition.build_model_runtime", return_value=api_runtime(stub_client)
+    ):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -391,7 +400,9 @@ async def test_repl_handler_dispatch_discover_options(tmp_path: Path) -> None:
     stub_client = MagicMock()
     stub_client.messages.create.side_effect = _create
 
-    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
+    with patch(
+        "agentic_cab.composition.build_model_runtime", return_value=api_runtime(stub_client)
+    ):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -447,7 +458,9 @@ async def test_repl_exit_records_the_session_tail_as_session_cost(
     stub_client = MagicMock()
     stub_client.messages.create.side_effect = [list_response, final_response]
 
-    with patch("agentic_cab.composition.Anthropic", return_value=stub_client):
+    with patch(
+        "agentic_cab.composition.build_model_runtime", return_value=api_runtime(stub_client)
+    ):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",
@@ -495,7 +508,10 @@ async def _run_repl_with_failing_session_cost_log(tmp_path: Path, input_source: 
     from tests.unit._cost_helpers import SessionCostFailingLog
 
     with (
-        patch("agentic_cab.composition.Anthropic", return_value=_stub_client_end_message()),
+        patch(
+            "agentic_cab.composition.build_model_runtime",
+            return_value=api_runtime(_stub_client_end_message()),
+        ),
         patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog),
     ):
         await run_repl(
@@ -607,7 +623,7 @@ async def test_repl_uses_one_meter_instance_for_run_turn_and_both_gated_tools(
         return await real_cancel_booking(*args, **kwargs)
 
     with (
-        patch("agentic_cab.composition.Anthropic", return_value=stub_client),
+        patch("agentic_cab.composition.build_model_runtime", return_value=api_runtime(stub_client)),
         patch("agentic_cab.agent.chat.run_turn", side_effect=_spy_run_turn),
         patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
         patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),

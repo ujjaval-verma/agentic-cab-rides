@@ -18,6 +18,7 @@ import yaml
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.core.ids import SESSION_ID_PATTERN
 from agentic_cab.scenarios.runner import run_scenario
+from tests._fakes import api_runtime
 
 _SCENARIO: dict[str, Any] = {
     "name": "unit_turn_ids",
@@ -74,7 +75,9 @@ async def test_each_user_turn_gets_its_own_turn_id(tmp_path: Path) -> None:
         _end_turn_response(),
     ]
 
-    with patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client):
+    with patch(
+        "agentic_cab.scenarios.runner.build_model_runtime", return_value=api_runtime(stub_client)
+    ):
         session_id = await run_scenario(
             scenario_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs"
         )

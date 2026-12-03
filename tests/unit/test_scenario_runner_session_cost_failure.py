@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from agentic_cab.scenarios.runner import run_scenario
+from tests._fakes import api_runtime
 from tests.unit._cost_helpers import SessionCostFailingLog
 
 _SCENARIO: dict[str, Any] = {
@@ -65,7 +66,10 @@ async def test_failing_session_cost_emit_still_closes_client_and_keeps_run_error
     http_client.aclose = AsyncMock()
 
     with (
-        patch("agentic_cab.scenarios.runner.Anthropic", return_value=stub_client),
+        patch(
+            "agentic_cab.scenarios.runner.build_model_runtime",
+            return_value=api_runtime(stub_client),
+        ),
         patch("agentic_cab.composition.JSONLActionLog", SessionCostFailingLog),
         patch("agentic_cab.scenarios.runner.httpx.AsyncClient", return_value=http_client),
         pytest.raises(RuntimeError, match=_RUN_ERROR),
