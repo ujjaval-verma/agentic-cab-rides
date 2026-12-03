@@ -14,6 +14,8 @@ Algorithm:
   4. Reject a NotCancellable quote before the gate (after recall check): "already {status}"
      for cancelled/failed, "cannot cancel; ride in status='{status}'" otherwise.
   5. Gate via ConfirmationChannel on the quoted fee; abort on decline (invariant 2).
+  5a. Re-quote after approval; abort ("quote changed") on any fee or status change, so
+     provider.cancel never charges a fee the user did not approve. Releases the claim.
   6. Emit verified(ok).
   7. Execute provider.cancel(); emit executed row.
   8. put_booking + finalize_idempotency; emit outcome(cancelled).
@@ -101,6 +103,18 @@ def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -
     """
     payload = {"booking_id": booking_id, "fee_cents": fee_cents, "status_at_quote": status_at_quote}
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+async def _requote_change(
+    provider: BookingProvider, booking_id: str, fee_cents: int, status_at_quote: str
+) -> dict[str, Any] | None:
+    """Re-quote; return the new ``{fee_cents, status}`` if either moved, else ``None``."""
+    requote = await provider.quote_cancel_fee(booking_id)
+    requote_fee_cents = 0 if isinstance(requote, NotCancellable) else requote.fee.amount_cents
+    requote_status = requote.status_at_quote.value
+    if requote_fee_cents == fee_cents and requote_status == status_at_quote:
+        return None
+    return {"fee_cents": requote_fee_cents, "status": requote_status}
 
 
 async def cancel_booking(
@@ -260,6 +274,16 @@ async def cancel_booking(
         store.release_claim(key, scope="cancel")
         _emit_verified(base_checks, "rejected", "user declined")
         return _emit_outcome("rejected", {"reason": "user declined"})
+
+    # Step 5a: Re-quote after approval. The provider recomputes the fee from the live
+    # status, so a status move while the gate was open (e.g. a track from another session)
+    # would charge a fee the user never approved. Abort on any fee or status change.
+    requote_change = await _requote_change(provider, args.booking_id, fee_cents, status_at_quote)
+    if requote_change is not None:
+        # Release the claim as on a decline: the approved intent was never executed.
+        store.release_claim(key, scope="cancel")
+        _emit_verified({**base_checks, "requote": requote_change}, "rejected", "quote changed")
+        return _emit_outcome("rejected", {"reason": "quote changed"})
 
     # Step 6: Emit verified(ok) — after gate passes.
     _emit_verified(base_checks, "ok")

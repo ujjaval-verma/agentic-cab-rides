@@ -562,6 +562,75 @@ async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
     assert ch.requests[0].summary.splitlines()[-1] == "Fee: $5.00 USD"  # noqa: S101 pytest assertion
 
 
+class _ApproveAfterStatusMove:
+    """Approves, but first moves the stored booking on (a track from another session)."""
+
+    def __init__(self, clock: FrozenClock, store: SqliteStateStore, to: BookingStatus) -> None:
+        self._clock = clock
+        self._store = store
+        self._to = to
+
+    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+        _set_status(self._store, req.subject_id, self._to)
+        return ConfirmationResult(
+            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
+        )
+
+
+@pytest.mark.asyncio
+async def test_cancel_quote_change_during_gate_aborts_before_provider(harness, meter) -> None:
+    """User approved $0.00 at `matched`; the ride moved to `driver_arriving` ($5.00) while
+    the gate was open. The re-quote after approval must abort before provider.cancel."""
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    _set_status(store, booking_id, BookingStatus.MATCHED)
+
+    cancel_calls: list[str] = []
+    real_cancel = sim.cancel
+
+    async def spy_cancel(bid: str, idempotency_key: str) -> Booking:
+        cancel_calls.append(bid)
+        return await real_cancel(bid, idempotency_key=idempotency_key)
+
+    sim.cancel = spy_cancel  # type: ignore[method-assign]
+    used_keys: list[str] = []
+
+    def spy_factory(bid: str, fee_cents: int, status: str) -> str:
+        used_keys.append(cancel_idempotency_key(bid, fee_cents, status))
+        return used_keys[-1]
+
+    result = await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=_ApproveAfterStatusMove(clock, store, BookingStatus.DRIVER_ARRIVING),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+        key_factory=spy_factory,
+    )
+
+    assert cancel_calls == []  # noqa: S101 pytest assertion
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "quote changed"  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    verified = rows[1]
+    assert verified["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert verified["reason"] == "quote changed"  # noqa: S101 pytest assertion
+    assert verified["checks"]["requote"] == {  # noqa: S101 pytest assertion
+        "fee_cents": 500,
+        "status": "driver_arriving",
+    }
+    stored = store.get_booking(booking_id)
+    assert stored is not None  # noqa: S101 pytest assertion
+    assert stored.status is BookingStatus.DRIVER_ARRIVING  # noqa: S101 pytest assertion
+    # The claim is released, as on a decline: the same intent can be retried.
+    assert store.claim_or_recall(used_keys[0], scope="cancel").status == "new"  # noqa: S101 pytest assertion
+
+
 # Golden digests computed from the pre-typed-quote implementation (plain-str status). The
 # key and the gate fingerprint stay bound to (booking_id, fee_cents, status_at_quote) and
 # must stay byte-identical for every case that existed before (invariant 5).
