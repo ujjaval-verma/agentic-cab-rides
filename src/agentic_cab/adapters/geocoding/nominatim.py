@@ -15,10 +15,12 @@ Confidence-mapping rationale (spec §10 low-confidence structural signal):
 
 Throttle (Nominatim ToS — max 1 req/sec):
   - One asyncio.Lock guards the HTTP call, so concurrent misses go one at a time.
-  - Inside the lock: if the previous call finished less than 1 s ago (`_last_call_at`),
-    sleep the remainder; then call HTTP and record `_last_call_at`. No sleep after.
-  - The first call, and any call 1 s or more after the last, is immediate. Cache hits
-    never touch the throttle.
+  - Inside the lock: if less than 1 s has passed since the last call finished
+    (`_last_call_at`), sleep the remainder; then call HTTP and, once it finishes
+    (success or failure), record `_last_call_at`. No sleep after. Spacing is thus
+    measured from the end of one call to the start of the next, never start to start.
+  - The first call, and any call 1 s or more since the last call finished, is
+    immediate. Cache hits never touch the throttle.
   - The time source (`monotonic`) and `sleep` are injected (defaults `time.monotonic`
     and `asyncio.sleep`, bound at construction) so tests drive it without real sleeps.
   - The throttle is per instance: every caller sharing one geocoder shares its spacing.
