@@ -102,7 +102,7 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
 
     # discover → prepare to get a valid draft_id
     geocodes = GeocodeLedger()

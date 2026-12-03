@@ -41,7 +41,7 @@ def harness(tmp_path: Path):
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     return store, log, clock, sim
 
 
@@ -732,7 +732,7 @@ async def test_cancel_key_and_fingerprint_are_byte_identical(
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     option = _cancel_option()
     store.put_draft(
         Draft(

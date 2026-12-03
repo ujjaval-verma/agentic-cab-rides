@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
@@ -25,15 +23,11 @@ _SURGE_PEAK_START = datetime(2026, 5, 19, 11, 0, tzinfo=UTC)  # 1 hour before _S
 
 
 def _sim(
-    tmp_path: Path,
     surge_curve: SurgeCurve | None = None,
     availability: DriverAvailability | None = None,
 ) -> tuple[FrozenClock, UberSimAdapter]:
-    store = SqliteStateStore(db_path=tmp_path / "s.db")
-    store.apply_schema()
     clock = FrozenClock(start=_START)
     sim = UberSimAdapter(
-        store=store,
         clock=clock,
         rng_seed=42,
         surge_curve=surge_curve,
@@ -43,9 +37,9 @@ def _sim(
 
 
 @pytest.mark.asyncio
-async def test_discover_returns_all_four_vehicle_classes(tmp_path: Path) -> None:
+async def test_discover_returns_all_four_vehicle_classes() -> None:
     """With multi-class pricing, discover() returns uberx/comfort/uberxl/black."""
-    _, sim = _sim(tmp_path)
+    _, sim = _sim()
     options = await sim.discover(_INTENT)
     vehicle_classes = {
         o.details.vehicle_class for o in options if isinstance(o.details, RideOptionDetails)
@@ -54,9 +48,9 @@ async def test_discover_returns_all_four_vehicle_classes(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_discover_prices_ordered_uberx_cheapest(tmp_path: Path) -> None:
+async def test_discover_prices_ordered_uberx_cheapest() -> None:
     """uberx must be the cheapest option."""
-    _, sim = _sim(tmp_path)
+    _, sim = _sim()
     options = sorted(await sim.discover(_INTENT), key=lambda o: o.price.amount_cents)
     assert isinstance(options[0].details, RideOptionDetails)  # noqa: S101 pytest assertion
     assert options[0].details.vehicle_class == "uberx"  # noqa: S101 pytest assertion
@@ -65,15 +59,11 @@ async def test_discover_prices_ordered_uberx_cheapest(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_surge_curve_applied_on_discover(tmp_path: Path) -> None:
+async def test_surge_curve_applied_on_discover() -> None:
     """discover() without surge vs with surge → higher prices."""
-    store = SqliteStateStore(db_path=tmp_path / "no_surge.db")
-    store.apply_schema()
     clock_no = FrozenClock(start=_START)
-    sim_no = UberSimAdapter(store=store, clock=clock_no, rng_seed=42)
+    sim_no = UberSimAdapter(clock=clock_no, rng_seed=42)
 
-    store2 = SqliteStateStore(db_path=tmp_path / "surge.db")
-    store2.apply_schema()
     clock_surge = FrozenClock(start=_START)
     # Peak window covers _START so surge fires on discover
     peak_curve = SurgeCurve(
@@ -83,7 +73,7 @@ async def test_surge_curve_applied_on_discover(tmp_path: Path) -> None:
         peak_duration_min=60,
         force_surge_on_confirm=False,
     )
-    sim_surge = UberSimAdapter(store=store2, clock=clock_surge, rng_seed=42, surge_curve=peak_curve)
+    sim_surge = UberSimAdapter(clock=clock_surge, rng_seed=42, surge_curve=peak_curve)
 
     opts_no = {
         o.details.vehicle_class: o.price.amount_cents
@@ -101,7 +91,7 @@ async def test_surge_curve_applied_on_discover(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_confirm_final_price_uses_surge_on_confirm(tmp_path: Path) -> None:
+async def test_confirm_final_price_uses_surge_on_confirm() -> None:
     """With force_surge_on_confirm=True, confirm() re-prices at peak_multiplier."""
     curve = SurgeCurve(
         base_multiplier=Decimal("1.0"),
@@ -110,7 +100,7 @@ async def test_confirm_final_price_uses_surge_on_confirm(tmp_path: Path) -> None
         peak_duration_min=10,  # already ended
         force_surge_on_confirm=True,
     )
-    _, sim = _sim(tmp_path, surge_curve=curve)
+    _, sim = _sim(surge_curve=curve)
     opts = await sim.discover(_INTENT)
     uberx = next(
         o
@@ -127,9 +117,9 @@ async def test_confirm_final_price_uses_surge_on_confirm(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_track_uses_state_machine(tmp_path: Path) -> None:
+async def test_track_uses_state_machine() -> None:
     """track() advances booking status via the state machine."""
-    clock, sim = _sim(tmp_path)
+    clock, sim = _sim()
     opts = await sim.discover(_INTENT)
     uberx = next(
         o
@@ -150,10 +140,10 @@ async def test_track_uses_state_machine(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_force_no_availability_keeps_tracking_in_requested(tmp_path: Path) -> None:
+async def test_force_no_availability_keeps_tracking_in_requested() -> None:
     """With force_no_availability=True, track() always returns requested."""
     avail = DriverAvailability(available=True, force_no_availability=True)
-    clock, sim = _sim(tmp_path, availability=avail)
+    clock, sim = _sim(availability=avail)
     opts = await sim.discover(_INTENT)
     uberx = next(
         o

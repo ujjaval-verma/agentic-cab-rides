@@ -195,7 +195,7 @@ def build_repl_runtime(
         clock=clock,
         store=store,
         log=JSONLActionLog(log_dir=settings.log_dir),
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=_urandom_seed()),
+        sim=UberSimAdapter(clock=clock, rng_seed=_urandom_seed()),
         channel=channel or CLIConfirmationChannel(clock=clock, principal_id=new_principal_id()),
         geocoder=geocoder,
     )
@@ -281,7 +281,6 @@ def build_scenario_runtime(
     if "availability" in sim_cfg:
         availability = DriverAvailability.model_validate(sim_cfg["availability"])
     sim = UberSimAdapter(
-        store=store,
         clock=clock,
         rng_seed=sim_cfg.get("rng_seed", 0),
         surge_curve=surge_curve,
@@ -394,10 +393,10 @@ def build_web_dependencies(
     )
 
 
-def new_web_session_adapters(*, store: SqliteStateStore, clock: Clock) -> WebSessionAdapters:
+def new_web_session_adapters(*, clock: Clock) -> WebSessionAdapters:
     """Fresh per-session sim, meter and geocode ledger for one web session."""
     return WebSessionAdapters(
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=_urandom_seed()),
+        sim=UberSimAdapter(clock=clock, rng_seed=_urandom_seed()),
         meter=InMemoryCostMeter(),
         geocodes=GeocodeLedger(),
     )

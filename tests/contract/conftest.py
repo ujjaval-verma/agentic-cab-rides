@@ -2,25 +2,20 @@
 
 Each params entry is a provider name. The fixture returns a (provider, intent_factory)
 tuple:
-  - provider: a BookingProvider instance backed by an isolated in-memory or SQLite store
+  - provider: a fresh BookingProvider instance (providers persist nothing)
   - intent_factory: callable() -> Intent that returns a valid intent for that provider
-
-UberSimAdapter uses a SQLite-backed SqliteStateStore (tmp_path per test).
-MockAppointmentProvider is entirely in-memory.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.mock_appointment.provider import MockAppointmentProvider
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ports import BookingProvider
 from agentic_cab.core.types import AddressRef, AppointmentIntent, Intent, RideIntent
@@ -51,11 +46,9 @@ def _appointment_intent_factory() -> Intent:
     )
 
 
-def _make_uber_sim(tmp_path: Path) -> BookingProvider:
-    store = SqliteStateStore(db_path=tmp_path / "uber.db")
-    store.apply_schema()
+def _make_uber_sim() -> BookingProvider:
     clock = FrozenClock(start=_START)
-    return UberSimAdapter(store=store, clock=clock, rng_seed=42)
+    return UberSimAdapter(clock=clock, rng_seed=42)
 
 
 def _make_mock_appointment() -> BookingProvider:
@@ -66,11 +59,11 @@ def _make_mock_appointment() -> BookingProvider:
 @pytest.fixture(
     params=["uber_sim", "mock_appointment"],
 )
-def provider_fixture(request: Any, tmp_path: Path) -> tuple[BookingProvider, Callable[[], Intent]]:
+def provider_fixture(request: Any) -> tuple[BookingProvider, Callable[[], Intent]]:
     """Return (provider, intent_factory) for each registered BookingProvider."""
     name: str = request.param
     if name == "uber_sim":
-        return _make_uber_sim(tmp_path), _ride_intent_factory
+        return _make_uber_sim(), _ride_intent_factory
     if name == "mock_appointment":
         return _make_mock_appointment(), _appointment_intent_factory
     raise ValueError(f"unknown provider param: {name!r}")

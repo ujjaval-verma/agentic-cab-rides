@@ -8,7 +8,6 @@ import pytest
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.types import AddressRef, Intent, Option
 from agentic_cab.tools.discover import DiscoverArgs, discover_options
@@ -18,10 +17,8 @@ from tests._fakes import seed_stops
 _CLOCK = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
 
 
-def _sim(tmp_path: Path) -> UberSimAdapter:
-    store = SqliteStateStore(db_path=tmp_path / "s.db")
-    store.apply_schema()
-    return UberSimAdapter(store=store, clock=_CLOCK, rng_seed=1)
+def _sim() -> UberSimAdapter:
+    return UberSimAdapter(clock=_CLOCK, rng_seed=1)
 
 
 @pytest.mark.asyncio
@@ -30,7 +27,7 @@ async def test_discover_emits_requested_and_outcome(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     result = await discover_options(
         seed_stops(ledger),
-        provider=_sim(tmp_path),
+        provider=_sim(),
         ledger=ledger,
         log=log,
         clock=_CLOCK,
@@ -75,7 +72,7 @@ async def test_discover_intent_stops_are_exact_ledger_refs(tmp_path: Path) -> No
         confidence=0.93,
         provider_metadata={"alternates": []},
     )
-    spy = _SpyProvider(_sim(tmp_path))
+    spy = _SpyProvider(_sim())
 
     await discover_options(
         DiscoverArgs(
@@ -174,7 +171,7 @@ async def test_discover_outcome_route_is_log_safe(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     await discover_options(
         seed_stops(ledger),
-        provider=_sim(tmp_path),
+        provider=_sim(),
         ledger=ledger,
         log=log,
         clock=_CLOCK,

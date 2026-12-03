@@ -37,7 +37,7 @@ def harness(tmp_path: Path):
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(T0)
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=42)
+    sim = UberSimAdapter(clock=clock, rng_seed=42)
     return store, log, clock, sim
 
 

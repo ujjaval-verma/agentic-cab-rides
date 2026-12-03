@@ -185,37 +185,29 @@ async def test_force_surge_on_confirm_produces_price_changed(
         pytest.skip(f"not applicable to {provider.name}")
 
     # Re-create the provider with force_surge_on_confirm=True to exercise the price-changed path.
-    # We need a fresh tmp store for isolation.
-    import tempfile
     from datetime import timedelta
     from decimal import Decimal
-    from pathlib import Path
 
     from agentic_cab.adapters.clock import FrozenClock
-    from agentic_cab.adapters.state_store import SqliteStateStore
     from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        store = SqliteStateStore(db_path=tmp / "surge.db")
-        store.apply_schema()
-        start = FrozenClock(start=provider._clock.now())
-        curve = SurgeCurve(
-            base_multiplier=Decimal("1.0"),
-            peak_multiplier=Decimal("3.0"),
-            peak_start=provider._clock.now() - timedelta(hours=2),
-            peak_duration_min=10,  # already ended at discover time
-            force_surge_on_confirm=True,
-        )
-        surge_sim = UberSimAdapter(store=store, clock=start, rng_seed=42, surge_curve=curve)
+    start = FrozenClock(start=provider._clock.now())
+    curve = SurgeCurve(
+        base_multiplier=Decimal("1.0"),
+        peak_multiplier=Decimal("3.0"),
+        peak_start=provider._clock.now() - timedelta(hours=2),
+        peak_duration_min=10,  # already ended at discover time
+        force_surge_on_confirm=True,
+    )
+    surge_sim = UberSimAdapter(clock=start, rng_seed=42, surge_curve=curve)
 
-        intent = intent_factory()
-        options = await surge_sim.discover(intent)
-        assert options  # noqa: S101 pytest assertion
+    intent = intent_factory()
+    options = await surge_sim.discover(intent)
+    assert options  # noqa: S101 pytest assertion
 
-        draft = await surge_sim.prepare(options[0].option_id)
-        # confirm will re-price — last_confirm_price_cents records the surged price
-        await surge_sim.confirm(draft, idempotency_key="surge-test-key")
-        assert surge_sim.last_confirm_price_cents > 0  # noqa: S101 pytest assertion
-        # The surged price should exceed the discover-time price (force_surge_on_confirm=True)
-        assert surge_sim.last_confirm_price_cents >= options[0].price.amount_cents  # noqa: S101 pytest assertion
+    draft = await surge_sim.prepare(options[0].option_id)
+    # confirm will re-price — last_confirm_price_cents records the surged price
+    await surge_sim.confirm(draft, idempotency_key="surge-test-key")
+    assert surge_sim.last_confirm_price_cents > 0  # noqa: S101 pytest assertion
+    # The surged price should exceed the discover-time price (force_surge_on_confirm=True)
+    assert surge_sim.last_confirm_price_cents >= options[0].price.amount_cents  # noqa: S101 pytest assertion

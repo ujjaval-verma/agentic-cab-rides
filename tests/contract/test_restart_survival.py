@@ -179,7 +179,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     clock = FrozenClock(start=datetime(2026, 5, 20, 12, 0, tzinfo=UTC))
     store_a = _make_store(db_path)
     log = JSONLActionLog(log_dir=tmp_path / "logs")
-    sim_a = UberSimAdapter(store=store_a, clock=clock, rng_seed=42)
+    sim_a = UberSimAdapter(clock=clock, rng_seed=42)
 
     geocodes = GeocodeLedger()
     d_args = seed_stops(geocodes)
@@ -246,7 +246,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
     # Instance B reads the same SQLite file; p1["draft_id"] draft is still unconsumed
     # and no intent_hash was stored on the booking, so the recall path fires.
     store_b = _make_store(db_path)
-    sim_b = UberSimAdapter(store=store_b, clock=clock, rng_seed=42)
+    sim_b = UberSimAdapter(clock=clock, rng_seed=42)
 
     provider_confirm_called = False
     original_confirm = sim_b.confirm

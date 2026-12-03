@@ -52,6 +52,34 @@ def test_layer_imports_point_down(layer: str) -> None:
     assert violations == []  # noqa: S101 pytest assertion
 
 
+def _identifiers(path: Path) -> list[tuple[int, str]]:
+    """Every name a module uses or imports; a dotted import counts as its last part."""
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        if isinstance(node, ast.Name):
+            found.append((node.lineno, node.id))
+        elif isinstance(node, ast.Attribute):
+            found.append((node.lineno, node.attr))
+        elif isinstance(node, ast.alias):
+            found.append((node.lineno, node.name.rpartition(".")[2]))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.append((node.lineno, node.module.rpartition(".")[2]))
+    return found
+
+
+def test_adapters_never_see_a_state_store() -> None:
+    """Tools own persistence: no adapter imports, names or is typed to receive a store."""
+    forbidden = {"state_store", "StateStore", "SqliteStateStore"}
+    violations = [
+        f"{path.relative_to(_SRC)}:{lineno} uses {name}"
+        for path in _modules("adapters")
+        if path != _SRC / "adapters" / "state_store.py"
+        for lineno, name in _identifiers(path)
+        if name in forbidden
+    ]
+    assert violations == []  # noqa: S101 pytest assertion
+
+
 _TOOL_FUNCTIONS = (
     "geocode_address",
     "discover_options",

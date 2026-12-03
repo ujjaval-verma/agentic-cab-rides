@@ -16,7 +16,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar, Self
 
-from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.pricing import base_price
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability, advance
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
@@ -95,13 +94,11 @@ class UberSimAdapter:
 
     def __init__(
         self: Self,
-        store: SqliteStateStore,
         clock: Clock,
         rng_seed: int = 0,
         surge_curve: SurgeCurve | None = None,
         availability: DriverAvailability | None = None,
     ) -> None:
-        self._store = store
         self._clock = clock
         self._rng = random.Random(rng_seed)  # noqa: S311 simulated provider data via injected seed, not crypto (invariant 9)
         self._surge_curve = surge_curve

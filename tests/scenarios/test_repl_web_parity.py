@@ -291,7 +291,7 @@ class _StoreWithSim(SqliteStateStore):
     def __init__(self: Self, db_path: Path, clock: FrozenClock) -> None:
         super().__init__(db_path, check_same_thread=False)
         self.apply_schema()
-        self._sim = UberSimAdapter(store=self, clock=clock, rng_seed=_RNG_SEED)
+        self._sim = UberSimAdapter(clock=clock, rng_seed=_RNG_SEED)
 
 
 # ---------------------------------------------------------------------------

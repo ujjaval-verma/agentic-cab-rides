@@ -94,7 +94,7 @@ def _handlers(tmp_path: Path, meter: CostMeter, turn_id_ref: list[str]) -> dict[
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
     return build_handlers(
-        sim=UberSimAdapter(store=store, clock=clock, rng_seed=1),
+        sim=UberSimAdapter(clock=clock, rng_seed=1),
         store=store,
         log=JSONLActionLog(log_dir=tmp_path / "logs"),
         clock=clock,
@@ -137,7 +137,7 @@ async def test_track_handler_persists_through_session_store(
     clock = FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC))
     store = SqliteStateStore(db_path=tmp_path / "state.db")
     store.apply_schema()
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     handlers = build_handlers(
         sim=sim,
         store=store,

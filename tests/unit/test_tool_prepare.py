@@ -23,7 +23,7 @@ async def test_prepare_persists_draft_and_emits_2_rows(tmp_path: Path) -> None:
     store.apply_schema()
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
-    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
     # Run discover to populate option cache
     geocodes = GeocodeLedger()
     d_result = await discover_options(
