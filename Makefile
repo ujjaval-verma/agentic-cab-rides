@@ -39,7 +39,8 @@ link-env: ## Symlink ./.env -> ~/.config/agentic-cab-rides/.env (shared across w
 		echo "error: $(ENV_SRC) does not exist"; \
 		echo "       first-time setup: mkdir -p $$(dirname $(ENV_SRC)) && chmod 700 $$(dirname $(ENV_SRC))"; \
 		echo "                         cp .env.example $(ENV_SRC) && chmod 600 $(ENV_SRC)"; \
-		echo "                         then edit $(ENV_SRC) and populate ANTHROPIC_API_KEY"; \
+		echo "                         then edit $(ENV_SRC); ANTHROPIC_API_KEY is optional,"; \
+		echo "                         needed only for AGENTIC_CAB_MODEL_RUNTIME=api"; \
 		exit 1; \
 	fi
 	@if [ -L .env ]; then \

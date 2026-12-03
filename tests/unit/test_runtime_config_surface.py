@@ -67,6 +67,12 @@ def test_readme_documents_running_two_instances() -> None:
     assert "`fixtures/geocode` is read-only" in section  # noqa: S101 pytest assertion
 
 
+def test_readme_documents_model_runtime() -> None:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for phrase in ("Claude Code login", "personal use", "API key", "AGENTIC_CAB_MODEL_RUNTIME"):
+        assert phrase in text, phrase  # noqa: S101 pytest assertion
+
+
 def test_makefile_web_help_does_not_hardcode_port() -> None:
     web_line = next(line for line in _makefile().splitlines() if line.startswith("web:"))
     assert ":8000" not in web_line  # noqa: S101 pytest assertion

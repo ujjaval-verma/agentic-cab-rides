@@ -60,20 +60,34 @@ Tracker = `git log --oneline --grep='(P[0-9])'`. There is no status file; status
 
 **Requires:** [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (Python is installed by `uv` automatically; 3.12+ pinned in `.python-version`).
 
-> **TL;DR — assuming you already have `uv` and an Anthropic key set up, this is 3 commands:** `make link-env && make install && make repl`.
+> **TL;DR — assuming you already have `uv` and are logged in to Claude Code, this is 2 commands:** `make install && make repl`.
+
+### Which model account it runs on
+
+By default the agent runs on **your own Claude Code login (personal use)**: the
+`sdk` model runtime drives your logged-in [Claude Code](https://docs.claude.com/en/docs/claude-code)
+through the Claude Agent SDK, so no `ANTHROPIC_API_KEY` is needed. It replaces
+Claude Code's own system prompt with the agent's, disables every built-in tool,
+loads none of your Claude Code settings, and exposes only the seven catalog tools.
+Alternatively, run it on an **API key**: set `AGENTIC_CAB_MODEL_RUNTIME=api` and
+`ANTHROPIC_API_KEY` (in the `.env` below). With the default `sdk` runtime, an
+exported `ANTHROPIC_API_KEY` makes Claude Code bill that key instead; the app logs
+a warning (`model_runtime.sdk.api_key_present`, never the value) when it sees one.
+
+Claude Code keeps its own transcript of each `sdk` session in your Claude Code
+config directory (e.g. `~/.claude/projects/`), outside this repo. The repo's own
+chat history and action logs stay redacted as before.
 
 ```bash
 git clone <repo>
 cd agentic-cab-rides
 
-# First-time secret setup (once per machine — kept outside the repo so multiple
-# worktrees share one canonical key file; rotate in one place):
+# Optional, for an API key or other AGENTIC_CAB_* settings (once per machine —
+# kept outside the repo so multiple worktrees share one canonical file):
 mkdir -p ~/.config/agentic-cab-rides && chmod 700 ~/.config/agentic-cab-rides
 cp .env.example ~/.config/agentic-cab-rides/.env && chmod 600 ~/.config/agentic-cab-rides/.env
-$EDITOR ~/.config/agentic-cab-rides/.env     # set ANTHROPIC_API_KEY=sk-ant-...
-
-# Per worktree (idempotent):
-make link-env                                # symlinks ./.env -> ~/.config/agentic-cab-rides/.env
+$EDITOR ~/.config/agentic-cab-rides/.env     # api runtime only: AGENTIC_CAB_MODEL_RUNTIME=api, ANTHROPIC_API_KEY=...
+make link-env                                # per worktree: symlinks ./.env -> ~/.config/agentic-cab-rides/.env
 
 make install                                 # uv sync + install pre-commit + pre-push hooks
 make repl                                    # CLI agent
@@ -114,7 +128,7 @@ Both tabs can stay open in one browser: browsers share cookies across ports, so 
 
 ## Stack & non-negotiables
 
-- Python 3.12 + `uv` + Pydantic v2 + Anthropic SDK (native tool use, no LangChain)
+- Python 3.12 + `uv` + Pydantic v2 + Claude Agent SDK (default) or Anthropic SDK behind one `ModelRuntime` port (native tool use, no LangChain)
 - FastAPI + vanilla HTML/JS (no build step) for the web UI
 - Stdlib `sqlite3` for state (drafts, bookings, idempotency keys) — no ORM
 - JSONL for action log, chat history, geocode cache
@@ -130,16 +144,18 @@ Both tabs can stay open in one browser: browsers share cookies across ports, so 
 ┌──────────────────────────────────────────────────────────┐
 │ CLI (make repl)     │     Web (make web, FastAPI)        │
 ├──────────────────────────────────────────────────────────┤
-│                       Agent (Anthropic SDK, native tools)│
+│          Agent (drives the model via ModelRuntime port)  │
 ├──────────────────────────────────────────────────────────┤
 │  Tools: discover · prepare · confirm · cancel · track    │
 │         geocode · list_active   (confirmation gate here) │
 ├──────────────────────────────────────────────────────────┤
 │  Ports: BookingProvider · GeocoderPort · StateStore      │
 │         ActionLog · Clock · ConfirmationChannel          │
+│         ModelRuntime                                     │
 ├──────────────────────────────────────────────────────────┤
 │  Adapters: UberSim · MockAppointment · Nominatim         │
 │            SqliteStateStore · JsonlActionLog · …         │
+│            ClaudeAgentSdkRuntime · AnthropicApiRuntime   │
 └──────────────────────────────────────────────────────────┘
 ```
 
