@@ -15,6 +15,8 @@ from typing import Any, cast
 import claude_agent_sdk as sdk
 import httpx
 import pytest
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -232,6 +234,44 @@ async def test_concurrent_turns_on_one_instance_run_one_after_the_other() -> Non
     )
     assert fake.max_active == 1  # noqa: S101 pytest assertion
     assert fake.options[1].resume == "sdk-session-1"  # noqa: S101 pytest assertion
+
+
+def _stale_warnings(logs: list[EventDict]) -> list[EventDict]:
+    return [e for e in logs if e["event"] == "model_runtime.stale_history"]
+
+
+async def test_history_it_returned_is_accepted_without_warning() -> None:
+    runtime = FakeAgentSdk([reply("one"), reply("two")]).runtime()
+    _text, history = await runtime.run_turn(user_message="a", **_no_tools_kwargs())
+    with capture_logs() as logs:
+        await runtime.run_turn(user_message="b", **_no_tools_kwargs(history=history))
+    assert _stale_warnings(logs) == []  # noqa: S101 pytest assertion
+
+
+async def test_stale_history_warns_and_the_turn_still_resumes_the_session() -> None:
+    """Two web POSTs both read the pre-turn history; the second must not fail."""
+    fake = FakeAgentSdk([reply("one"), reply("two")])
+    runtime = fake.runtime()
+    await runtime.run_turn(user_message="a", **_no_tools_kwargs())
+    with capture_logs() as logs:
+        text, history = await runtime.run_turn(user_message="secret b", **_no_tools_kwargs())
+
+    [warning] = _stale_warnings(logs)
+    assert warning["log_level"] == "warning"  # noqa: S101 pytest assertion
+    assert (warning["history_len"], warning["expected_len"]) == (0, 2)  # noqa: S101 pytest assertion
+    assert "secret b" not in json.dumps(warning)  # noqa: S101 pytest assertion
+    assert text == "two"  # noqa: S101 pytest assertion
+    assert history[0] == {"role": "user", "content": "secret b"}  # noqa: S101 pytest assertion
+    assert fake.options[1].resume == "sdk-session-1"  # noqa: S101 pytest assertion
+
+
+async def test_first_turn_with_prior_history_warns() -> None:
+    prior = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
+    runtime = FakeAgentSdk([reply("one")]).runtime()
+    with capture_logs() as logs:
+        await runtime.run_turn(user_message="a", **_no_tools_kwargs(history=prior))
+    [warning] = _stale_warnings(logs)
+    assert (warning["history_len"], warning["expected_len"]) == (2, 0)  # noqa: S101 pytest assertion
 
 
 async def test_real_server_factory_builds_an_in_process_server(tmp_path: Path) -> None:

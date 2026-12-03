@@ -214,6 +214,13 @@ class ModelRuntime(Protocol):
     `handlers`, so the gated tools keep their `ConfirmationChannel` (invariant 2).
     Every model call is recorded on `meter`. Returns the final assistant text and
     the Anthropic-shaped history `[*history, user, ...new]`.
+
+    One runtime instance owns one conversation: pass back the history the
+    previous turn returned, and use a new instance for a new conversation.
+    `history` is the caller's record of that conversation. A stateless runtime
+    sends it to the model; a runtime that keeps session state server-side
+    (Claude Code's resumed session) treats it as advisory and may only warn when
+    it diverges from what that runtime last returned.
     """
 
     async def run_turn(

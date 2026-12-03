@@ -21,7 +21,10 @@ else. The SDK permission layer only decides which tools exist; it never stands
 in for the y/n decision.
 
 Claude Code keeps the conversation, so a turn sends only the new user message
-and resumes the previous turn's session. The returned history is rebuilt in the
+and resumes the previous turn's session. The `history` argument is advisory
+(see the `ModelRuntime` port): it is never sent, and one that differs from the
+history the last turn returned logs a `model_runtime.stale_history` warning
+while the turn still runs. The returned history is rebuilt in the
 same Anthropic shape the API runtime produces (tool names without the
 `mcp__cab__` prefix). The SDK reports usage once per turn, so a turn records one
 `LLMCall`, priced with `price_call` as an API-equivalent notional cost (never the
@@ -157,6 +160,9 @@ class ClaudeAgentSdkRuntime:
         self._query = query
         self._server_factory = server_factory
         self._session_id: str | None = None
+        # The history the last successful turn returned: the conversation the
+        # resumed session holds, as the caller should hand it back.
+        self._last_history: list[dict[str, Any]] = []
         self._lock = asyncio.Lock()
 
     def _options(self: Self, server: sdk.McpSdkServerConfig) -> sdk.ClaudeAgentOptions:
@@ -203,6 +209,7 @@ class ClaudeAgentSdkRuntime:
         meter: CostMeter,
         clock: Clock,
     ) -> tuple[str, list[dict[str, Any]]]:
+        self._check_history(history)
         server = self._server_factory(
             SERVER_NAME, tools=[_mcp_tool(t, handlers[t["name"]]) for t in tools]
         )
@@ -232,7 +239,24 @@ class ClaudeAgentSdkRuntime:
                 await stream.aclose()
         if final_text is None:
             final_text = _last_assistant_text(new)
-        return final_text, [*history, {"role": "user", "content": user_message}, *new]
+        self._last_history = [*history, {"role": "user", "content": user_message}, *new]
+        return final_text, self._last_history
+
+    def _check_history(self: Self, history: list[dict[str, Any]]) -> None:
+        """Warn when `history` is not the one this runtime last returned.
+
+        The model sees the resumed session, not `history`, so a mismatch means
+        the caller's record and the model's context have diverged (e.g. two web
+        POSTs that both read the pre-turn history). The turn still runs: failing
+        it would break the web flow. Logs lengths only, never message text.
+        """
+        if history != self._last_history:
+            log.warning(
+                "model_runtime.stale_history",
+                runtime=RUNTIME_NAME,
+                history_len=len(history),
+                expected_len=len(self._last_history),
+            )
 
     def _record(
         self: Self, result: sdk.ResultMessage, *, meter: CostMeter, latency_ns: int
