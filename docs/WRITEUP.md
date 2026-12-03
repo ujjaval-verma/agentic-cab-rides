@@ -31,7 +31,7 @@ idempotency table are unchanged.
 `tests/contract/test_booking_provider_contract.py` runs a parametrized
 suite over `UberSimAdapter` (ride intent) and `MockAppointmentProvider`
 (appointment intent). Both adapters pass the same Protocol-level contract
-tests — idempotency, option/draft rejection, cancel no-op, fingerprint
+tests — idempotency, option rejection, cancel no-op, fingerprint
 stability — without any test reaching into adapter-specific shape. The
 suite is the swap proof: the abstraction holds for a second, structurally
 different intent kind.

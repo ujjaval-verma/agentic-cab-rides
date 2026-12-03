@@ -6,7 +6,8 @@ Algorithm:
   2a. Intent/route agreement — for ride drafts with a route, intent_snapshot pickup and
       dropoff (formatted, lat, lng), party_size and when must equal the fingerprinted
       route exactly; reject before re-quote, claim and gate on any mismatch.
-  3. Re-quote stub (P1: drift = 0; P3 will call provider.discover() again).
+  3. Re-quote via provider.discover(); on drift above the threshold, prepare and save a
+     new draft and return price_changed before the gate (invariant 4).
   3a. Intent guard — must be a RideIntent with RideOptionDetails carrying a route
       (the confirmation summary renders only from that fingerprinted route).
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
