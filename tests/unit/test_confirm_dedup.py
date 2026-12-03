@@ -174,11 +174,11 @@ async def test_terminal_prior_booking_lets_new_through(harness, meter) -> None:
     assert r1["status"] == "confirmed"  # noqa: S101 pytest assertion
 
     # Force the first booking to terminal via the StateStore (no public API needed).
-    from agentic_cab.core.types import BookingEvent
+    from agentic_cab.core.types import BookingEvent, BookingStatus
 
     store.update_booking_status(
         r1["booking_id"],
-        "completed",
+        BookingStatus.COMPLETED,
         BookingEvent(ts=T0 + timedelta(minutes=20), kind="completed", payload={}),
     )
 

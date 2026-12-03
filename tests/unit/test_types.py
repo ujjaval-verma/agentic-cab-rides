@@ -4,16 +4,64 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from agentic_cab.core.types import (
+    TERMINAL_STATUSES,
     AddressRef,
     AppointmentIntent,
     AppointmentOptionDetails,
+    Booking,
+    BookingStatus,
     Intent,
     Money,
+    Option,
     RideIntent,
     RideOptionDetails,
     RideRoute,
     RouteStop,
 )
+
+
+def _option() -> Option:
+    return Option(
+        option_id="opt-1",
+        provider="uber-sim",
+        title="UberX",
+        price=Money(amount_cents=1500, currency="USD"),
+        eta_seconds=180,
+        when=None,
+        details=RideOptionDetails(vehicle_class="uberx", capacity=4),
+        expires_at=datetime(2026, 5, 19, 13, 0, tzinfo=UTC),
+    )
+
+
+def test_booking_status_is_the_single_seven_value_vocabulary():
+    assert {s.value for s in BookingStatus} == {  # noqa: S101 pytest assertion
+        "requested",
+        "matched",
+        "driver_arriving",
+        "in_progress",
+        "completed",
+        "cancelled",
+        "failed",
+    }
+
+
+def test_terminal_statuses_are_completed_cancelled_failed():
+    expected = {BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.FAILED}
+    assert isinstance(TERMINAL_STATUSES, frozenset)  # noqa: S101 pytest assertion
+    assert set(TERMINAL_STATUSES) == expected  # noqa: S101 pytest assertion
+
+
+def test_booking_status_is_typed_enum():
+    # A plain stored string validates into the enum member.
+    b = Booking(booking_id="B1", draft_id="D1", status="matched", provider="p", summary=_option())  # type: ignore[arg-type]
+    assert b.status is BookingStatus.MATCHED  # noqa: S101 pytest assertion
+    assert b.status == "matched"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("retired", ["en_route", "confirmed", "driver_assigned", "arrived"])
+def test_booking_rejects_retired_status_words(retired: str):
+    with pytest.raises(ValidationError):
+        Booking(booking_id="B1", draft_id="D1", status=retired, provider="p", summary=_option())  # type: ignore[arg-type]
 
 
 def test_money_is_integer_cents_only():

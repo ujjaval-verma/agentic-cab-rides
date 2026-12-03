@@ -23,6 +23,7 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
+    BookingStatus,
     Draft,
     Money,
     Option,
@@ -114,7 +115,14 @@ class _InProgressStore:
     def get_booking(self, booking_id: str) -> None:
         return None
 
-    def update_booking_status(self, booking_id: str, status: str, event: BookingEvent) -> None: ...
+    def update_booking_status(
+        self,
+        booking_id: str,
+        status: BookingStatus,
+        event: BookingEvent,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool: ...
 
     def list_active_bookings(self) -> list[Booking]:
         return []

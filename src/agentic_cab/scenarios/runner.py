@@ -3,11 +3,13 @@
 The deterministic adapters (FrozenClock, seeded sim, ScriptedConfirmationChannel,
 fixture-only geocoding) and the tool handlers come from
 `composition.build_scenario_runtime`, the same catalog wiring the REPL and web
-use. Each user turn gets a fresh ULID `turn_id` (invariant 11).
+use. Each user turn gets a fresh ULID `turn_id` (invariant 11). A scenario may declare
+`clock.advance_before_turn`; the runner ticks the FrozenClock before that turn.
 """
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ import yaml
 from anthropic import Anthropic
 
 from agentic_cab.adapters.chat_history import write_chat_history
+from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.composition import SCENARIO_GEOCODE_SUBDIR, build_scenario_runtime
@@ -25,6 +28,17 @@ from agentic_cab.core.paths import session_chat_path
 
 def _load(path: Path) -> dict[str, Any]:
     return yaml.safe_load(path.read_text())  # type: ignore[no-any-return]
+
+
+def turn_advance(scn: dict[str, Any], turn_index: int) -> timedelta:
+    """Clock advance declared for before user turn `turn_index` (zero when absent).
+
+    Read from the YAML's `clock.advance_before_turn: {<turn index>: <seconds>}` and
+    applied through `FrozenClock.tick`, so time passing in a scenario is declared,
+    not read from the wall clock (invariant 9).
+    """
+    advances: dict[int, int] = scn.get("clock", {}).get("advance_before_turn") or {}
+    return timedelta(seconds=advances.get(turn_index, 0))
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -57,7 +71,12 @@ async def run_scenario(
         client = Anthropic()
         history: list[dict[str, Any]] = []
         try:
-            for user_msg in scn["user_turns"]:
+            for i, user_msg in enumerate(scn["user_turns"]):
+                advance = turn_advance(scn, i)
+                if advance:
+                    if not isinstance(rt.clock, FrozenClock):
+                        raise TypeError("clock.advance_before_turn needs the scenario FrozenClock")
+                    rt.clock.tick(advance)
                 rt.turn_id_ref[0] = new_turn_id()
                 _text, history = await run_turn(
                     client,

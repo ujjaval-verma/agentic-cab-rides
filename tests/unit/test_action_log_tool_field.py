@@ -19,7 +19,17 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.core.types import Booking, Draft, Intent, Money, Option, RideOptionDetails
+from agentic_cab.core.types import (
+    Booking,
+    BookingStatus,
+    CancelQuote,
+    Draft,
+    Intent,
+    Money,
+    NotCancellable,
+    Option,
+    RideOptionDetails,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -54,7 +64,7 @@ class _StubProvider:
     async def cancel(self, booking_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def quote_cancel_fee(self, booking_id: str) -> Money:
+    async def quote_cancel_fee(self, booking_id: str) -> CancelQuote | NotCancellable:
         raise NotImplementedError
 
 
@@ -65,7 +75,7 @@ def _make_booking(booking_id: str = "BID-001") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="DRAFT-001",
-        status="en_route",
+        status=BookingStatus.DRIVER_ARRIVING,
         provider="stub",
         summary=Option(
             option_id="OPT-001",
@@ -142,10 +152,13 @@ async def test_every_row_kind_carries_tool_field_track(tmp_path: Path) -> None:
     """Both rows emitted by track_booking carry tool='track_booking'."""
     log = JSONLActionLog(log_dir=tmp_path / "logs")
     provider = _StubProvider(_make_booking("BID-TRACK"))
+    store = SqliteStateStore(db_path=tmp_path / "s.db")
+    store.apply_schema()
 
     result = await track_booking(
         TrackArgs(booking_id="BID-TRACK"),
         provider=provider,
+        store=store,
         log=log,
         clock=FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC)),
         session_id="S",

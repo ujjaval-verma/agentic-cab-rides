@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -131,15 +132,41 @@ class Option(BaseModel):
 
 VehicleClass = Literal["uberx", "comfort", "uberxl", "black"]
 
-BookingStatus = Literal[
-    "requested",
-    "matched",
-    "en_route",
-    "in_progress",
-    "completed",
-    "cancelled",
-    "failed",
-]
+
+class BookingStatus(StrEnum):
+    """The single booking-status vocabulary shared by every layer.
+
+    A ``StrEnum`` so members compare equal to their string values and JSON-serialise
+    unchanged (canonical JSON, action-log rows, SQLite ``bookings.status``).
+    """
+
+    REQUESTED = "requested"
+    MATCHED = "matched"
+    DRIVER_ARRIVING = "driver_arriving"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+TERMINAL_STATUSES: frozenset[BookingStatus] = frozenset(
+    {BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.FAILED}
+)
+
+# Lifecycle rank of each status. A ride only moves to a higher rank; every terminal
+# status shares the top rank, so no terminal status ever moves to another.
+_STATUS_RANK: dict[BookingStatus, int] = {
+    BookingStatus.REQUESTED: 0,
+    BookingStatus.MATCHED: 1,
+    BookingStatus.DRIVER_ARRIVING: 2,
+    BookingStatus.IN_PROGRESS: 3,
+    **dict.fromkeys(TERMINAL_STATUSES, 4),
+}
+
+
+def is_forward_transition(current: BookingStatus, reported: BookingStatus) -> bool:
+    """Whether moving from ``current`` to ``reported`` advances the ride lifecycle."""
+    return _STATUS_RANK[reported] > _STATUS_RANK[current]
 
 
 class Draft(BaseModel):
@@ -167,20 +194,29 @@ class CancellationInfo(BaseModel):
 class Booking(BaseModel):
     booking_id: str
     draft_id: str
-    status: Literal[
-        "confirmed",
-        "driver_assigned",
-        "en_route",
-        "arrived",
-        "in_progress",
-        "completed",
-        "cancelled",
-        "failed",
-        # sim state-machine statuses (BookingStatus)
-        "requested",
-        "matched",
-    ]
+    status: BookingStatus
     provider: str
     summary: Option
     events: list[BookingEvent] = Field(default_factory=list[BookingEvent])
     cancellation: CancellationInfo | None = None
+
+
+class CancelQuote(BaseModel):
+    """A cancel the policy allows, at ``fee``, for the status the booking had when quoted."""
+
+    model_config = ConfigDict(frozen=True)
+    booking_id: str
+    fee: Money
+    status_at_quote: BookingStatus
+
+
+NotCancellableReason = Literal["ride_in_progress", "completed", "already_terminal"]
+
+
+class NotCancellable(BaseModel):
+    """A cancel the policy refuses. A quote outcome, not an error: quoting never raises."""
+
+    model_config = ConfigDict(frozen=True)
+    booking_id: str
+    status_at_quote: BookingStatus
+    reason: NotCancellableReason

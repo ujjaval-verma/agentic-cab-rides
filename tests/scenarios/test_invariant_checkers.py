@@ -71,6 +71,33 @@ def test_provider_confirm_call_count_counts_only_non_replayed() -> None:
     assert not check_provider_confirm_call_count(rows, "confirm_booking", 3)  # noqa: S101 pytest assertion
 
 
+def test_action_log_contains_matches_dotted_key_into_nested_row() -> None:
+    from agentic_cab.scenarios.invariants import check_action_log_contains
+
+    rows = [
+        {
+            "kind": "verified",
+            "tool": "cancel_booking",
+            "result": "ok",
+            "checks": {"status": "driver_arriving", "fee_cents": 500},
+        }
+    ]
+    assert check_action_log_contains(  # noqa: S101 pytest assertion
+        rows, {"kind": "verified", "checks.fee_cents": 500, "checks.status": "driver_arriving"}
+    )
+    assert not check_action_log_contains(rows, {"checks.fee_cents": 0})  # noqa: S101 pytest assertion
+    assert not check_action_log_contains(rows, {"checks.missing": 500})  # noqa: S101 pytest assertion
+    assert not check_action_log_contains(rows, {"result.status": "ok"})  # noqa: S101 pytest assertion
+
+
+def test_action_log_contains_flat_keys_unchanged() -> None:
+    from agentic_cab.scenarios.invariants import check_action_log_contains
+
+    rows = [{"kind": "outcome", "tool": "cancel_booking", "status": "cancelled"}]
+    assert check_action_log_contains(rows, {"kind": "outcome", "status": "cancelled"})  # noqa: S101 pytest assertion
+    assert not check_action_log_contains(rows, {"kind": "outcome", "status": "rejected"})  # noqa: S101 pytest assertion
+
+
 def test_outcome_present_matches_tool_and_status() -> None:
     from agentic_cab.scenarios.invariants import check_outcome_present
 

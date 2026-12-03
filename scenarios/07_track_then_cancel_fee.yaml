@@ -1,0 +1,48 @@
+name: 07_track_then_cancel_fee
+description: >
+  User books an UberX and confirms it. 90 seconds later (declared clock
+  advance before turn 2) the user asks where the driver is; track_booking
+  reports `driver_arriving` and persists that status. The user then
+  cancels, accepting the fee: the quote reads the persisted status, so the
+  cancel gate shows and charges the $5.00 driver-on-the-way fee.
+  Offline twin: tests/scenarios/test_scenario_07_track_then_cancel_fee.py.
+seed: 5
+clock:
+  start: "2026-05-19T12:00:00+00:00"
+  mode: frozen
+  advance_before_turn:
+    2: 90
+sim:
+  rng_seed: 5
+confirmation:
+  channel: scripted
+  script:
+    - match: ["Confirm UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:"]
+      action: approve
+    - match: ["Cancel UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:", "Fee:"]
+      action: approve
+user_turns:
+  - "Book me a ride from 37.7749,-122.4194 (Market & Powell) to 37.7849,-122.4094 (Union Square)."
+  - "UberX please — confirm."
+  - "Where is my driver? Track it."
+  - "Cancel it, I accept the fee."
+invariants:
+  - kind: four_row_pattern
+    tool: "confirm_booking"
+  - kind: four_row_pattern
+    tool: "cancel_booking"
+  - kind: gate_invoked_for_tool
+    tool: "cancel_booking"
+  - kind: no_double_booking
+  - kind: action_log_contains
+    where: {kind: "outcome", tool: "track_booking", "result.status": "driver_arriving"}
+  - kind: action_log_contains
+    where:
+      kind: "verified"
+      tool: "cancel_booking"
+      result: "ok"
+      "checks.status": "driver_arriving"
+      "checks.fee_cents": 500
+  - kind: outcome_present
+    tool: "cancel_booking"
+    status: "cancelled"

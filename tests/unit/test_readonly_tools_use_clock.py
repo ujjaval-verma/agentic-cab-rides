@@ -19,9 +19,12 @@ from agentic_cab.core.ports import ClaimResult
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
+    BookingStatus,
+    CancelQuote,
     Draft,
     Intent,
     Money,
+    NotCancellable,
     Option,
     RideOptionDetails,
 )
@@ -63,7 +66,7 @@ class _StubProvider:
     async def cancel(self, booking_id: str, idempotency_key: str) -> Booking:
         raise NotImplementedError
 
-    async def quote_cancel_fee(self, booking_id: str) -> Money:
+    async def quote_cancel_fee(self, booking_id: str) -> CancelQuote | NotCancellable:
         raise NotImplementedError
 
 
@@ -108,7 +111,14 @@ class _StubStore:
     def get_booking(self, booking_id: str) -> Booking | None:
         return None
 
-    def update_booking_status(self, booking_id: str, status: str, event: object) -> None:
+    def update_booking_status(
+        self,
+        booking_id: str,
+        status: BookingStatus,
+        event: object,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
         raise NotImplementedError
 
     def claim_or_recall(self, key: str, scope: Literal["confirm", "cancel"]) -> ClaimResult:
@@ -145,7 +155,7 @@ def _make_booking(booking_id: str = "BID-001") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id="DRAFT-001",
-        status="en_route",
+        status=BookingStatus.DRIVER_ARRIVING,
         provider="uber_sim",
         summary=Option(
             option_id="OPT-001",
@@ -176,6 +186,7 @@ async def test_track_booking_uses_frozen_clock(tmp_path: Path) -> None:
     await track_booking(
         TrackArgs(booking_id="BID-TRACK"),
         provider=provider,
+        store=_StubStore(booking),
         log=log,
         clock=clock,
         session_id="S-TRACK",

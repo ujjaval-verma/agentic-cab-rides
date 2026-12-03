@@ -16,6 +16,7 @@ from agentic_cab.core.types import (
     AppointmentIntent,
     Booking,
     BookingEvent,
+    BookingStatus,
     Draft,
     Intent,
     Option,
@@ -23,6 +24,15 @@ from agentic_cab.core.types import (
 )
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+# Status words written before the single BookingStatus vocabulary; mapped on read so
+# existing `data/state.db` rows stay loadable. Nothing writes these words any more.
+_LEGACY_STATUS: dict[str, BookingStatus] = {
+    "confirmed": BookingStatus.REQUESTED,
+    "driver_assigned": BookingStatus.MATCHED,
+    "en_route": BookingStatus.DRIVER_ARRIVING,
+    "arrived": BookingStatus.DRIVER_ARRIVING,
+}
 
 
 class SqliteStateStore:
@@ -160,7 +170,7 @@ class SqliteStateStore:
                     booking.booking_id,
                     booking.draft_id,
                     booking.provider,
-                    booking.status,
+                    booking.status.value,
                     booking.summary.model_dump_json(),
                     now,
                     now,
@@ -177,22 +187,45 @@ class SqliteStateStore:
         ).fetchone()
         if row is None:
             return None
+        raw_status: str = row[3]
+        status = _LEGACY_STATUS.get(raw_status)
         return Booking(
             booking_id=row[0],
             draft_id=row[1],
             provider=row[2],
-            status=row[3],
+            status=status if status is not None else BookingStatus(raw_status),
             summary=Option.model_validate_json(row[4]),
         )
 
     def update_booking_status(
-        self: Self, booking_id: str, status: str, event: BookingEvent
-    ) -> None:
-        with self._write() as conn:
-            conn.execute(
-                "UPDATE bookings SET status = ?, updated_at = ? WHERE booking_id = ?",
-                (status, event.ts.isoformat(), booking_id),
+        self: Self,
+        booking_id: str,
+        status: BookingStatus,
+        event: BookingEvent,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
+        """Set the status and append ``event``, in one transaction.
+
+        With ``expected_status`` this is a compare-and-set: the row changes only if its
+        stored status still equals ``expected_status`` (a track that lost a race to a
+        cancel must not resurrect the booking). The event row is written only when the
+        status row changed. Returns whether it did. A legacy row whose word maps to
+        ``expected_status`` on read (see ``_LEGACY_STATUS``) matches too.
+        """
+        sql = "UPDATE bookings SET status = ?, updated_at = ? WHERE booking_id = ?"
+        params: tuple[str, ...] = (status.value, event.ts.isoformat(), booking_id)
+        if expected_status is not None:
+            accepted = (
+                expected_status.value,
+                *(word for word, mapped in _LEGACY_STATUS.items() if mapped is expected_status),
             )
+            sql += f" AND status IN ({', '.join('?' * len(accepted))})"
+            params = (*params, *accepted)
+        with self._write() as conn:
+            cur = conn.execute(sql, params)
+            if cur.rowcount != 1:
+                return False
             conn.execute(
                 "INSERT INTO booking_events(booking_id, ts, kind, payload) VALUES (?, ?, ?, ?)",
                 (
@@ -202,6 +235,7 @@ class SqliteStateStore:
                     json.dumps(event.payload, default=str),
                 ),
             )
+        return True
 
     def list_active_bookings(self: Self) -> list[Booking]:
         rows = self._conn.execute(

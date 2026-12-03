@@ -31,7 +31,7 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import confirm_idempotency_key
-from agentic_cab.core.types import Booking, Money, Option, RideOptionDetails
+from agentic_cab.core.types import Booking, BookingStatus, Money, Option, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -53,7 +53,7 @@ def _booking(booking_id: str = "B-rs-1", draft_id: str = "D-rs-1") -> Booking:
     return Booking(
         booking_id=booking_id,
         draft_id=draft_id,
-        status="confirmed",
+        status=BookingStatus.REQUESTED,
         provider="uber-sim",
         summary=Option(
             option_id="opt-rs",

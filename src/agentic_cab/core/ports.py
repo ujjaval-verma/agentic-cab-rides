@@ -16,10 +16,12 @@ from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
+    BookingStatus,
+    CancelQuote,
     Draft,
     Intent,
     LLMCall,
-    Money,
+    NotCancellable,
     Option,
 )
 
@@ -41,7 +43,10 @@ class BookingProvider(Protocol):
 
     async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking: ...
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> Money: ...
+    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
+        """Quote a cancel. Not-cancellable is an outcome, never a raise; an unknown
+        ``booking_id`` is a lookup error and raises ``ValueError``."""
+        ...
 
 
 # ---------- ConfirmationChannel ----------
@@ -134,8 +139,16 @@ class StateStore(Protocol):
     def get_booking(self: Self, booking_id: str) -> Booking | None: ...
 
     def update_booking_status(
-        self: Self, booking_id: str, status: str, event: BookingEvent
-    ) -> None: ...
+        self: Self,
+        booking_id: str,
+        status: BookingStatus,
+        event: BookingEvent,
+        *,
+        expected_status: BookingStatus | None = None,
+    ) -> bool:
+        """Set status + append ``event`` atomically; with ``expected_status``, a
+        compare-and-set. Returns whether the row changed (event written only then)."""
+        ...
 
     def list_active_bookings(self: Self) -> list[Booking]: ...
 

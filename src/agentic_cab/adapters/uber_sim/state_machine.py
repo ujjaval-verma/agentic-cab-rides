@@ -8,7 +8,7 @@ state.
 State progression timings (seconds elapsed from booking_created_at):
     requested  →  0s
     matched    → 30s
-    en_route   → 60s
+    driver_arriving → 60s
     in_progress→ 180s
     completed  → 480s
 """
@@ -20,18 +20,16 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from agentic_cab.core.ports import Clock
-from agentic_cab.core.types import Booking, BookingStatus
+from agentic_cab.core.types import TERMINAL_STATUSES, Booking, BookingStatus
 
-# (threshold_seconds, target_status) — ordered ascending
+# (threshold_seconds, target_status) — ordered descending
 _TRANSITIONS: list[tuple[int, BookingStatus]] = [
-    (480, "completed"),
-    (180, "in_progress"),
-    (60, "en_route"),
-    (30, "matched"),
-    (0, "requested"),
+    (480, BookingStatus.COMPLETED),
+    (180, BookingStatus.IN_PROGRESS),
+    (60, BookingStatus.DRIVER_ARRIVING),
+    (30, BookingStatus.MATCHED),
+    (0, BookingStatus.REQUESTED),
 ]
-
-_TERMINAL: frozenset[str] = frozenset({"completed", "cancelled", "failed"})
 
 
 class DriverAvailability(BaseModel):
@@ -57,15 +55,15 @@ def advance(
     Pure function — does not mutate the input booking or any external state.
     """
     # Terminal statuses do not advance
-    if booking.status in _TERMINAL:
+    if booking.status in TERMINAL_STATUSES:
         return booking
 
     # No availability → stay at requested
     if not table.available or table.force_no_availability:
-        return booking.model_copy(update={"status": "requested"})
+        return booking.model_copy(update={"status": BookingStatus.REQUESTED})
 
     elapsed = (clock.now() - booking_created_at).total_seconds()
-    new_status: BookingStatus = "requested"
+    new_status = BookingStatus.REQUESTED
     for threshold, status in _TRANSITIONS:
         if elapsed >= threshold:
             new_status = status

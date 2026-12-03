@@ -7,7 +7,8 @@ injected random.Random seed and Clock.
 Design decisions:
 - All state is in-memory; no SQLite (contract suite isolates per provider instance).
 - Idempotency is maintained via internal dicts keyed on idempotency_key.
-- quote_cancel_fee returns $0 for terminal bookings (as per T27 FOLLOWUP contract).
+- quote_cancel_fee and cancel use the shared core cancel policy (core/cancel_policy.py);
+  a terminal booking quotes NotCancellable rather than raising.
 - discover() returns 1-3 options seeded from intent fields for determinism.
 """
 
@@ -17,6 +18,7 @@ import random
 from datetime import timedelta
 from typing import ClassVar, Self
 
+from agentic_cab.core.cancel_policy import quote_for_status
 from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id, new_idempotency_key
 from agentic_cab.core.ports import Clock
@@ -24,10 +26,13 @@ from agentic_cab.core.types import (
     AppointmentIntent,
     AppointmentOptionDetails,
     Booking,
+    BookingStatus,
     CancellationInfo,
+    CancelQuote,
     Draft,
     Intent,
     Money,
+    NotCancellable,
     Option,
 )
 
@@ -38,8 +43,6 @@ _CLINICS = [
 ]
 
 _SPECIALTIES = ["general", "pediatrics", "cardiology"]
-
-_TERMINAL_STATUSES = {"completed", "cancelled", "failed"}
 
 
 class MockAppointmentProvider:
@@ -132,7 +135,7 @@ class MockAppointmentProvider:
         booking = Booking(
             booking_id=f"appt-bk-{new_idempotency_key()}",
             draft_id=draft_id,
-            status="confirmed",
+            status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
         )
@@ -146,15 +149,13 @@ class MockAppointmentProvider:
             raise ValueError(f"unknown booking_id: {booking_id!r}")
         return b
 
-    async def quote_cancel_fee(self: Self, booking_id: str) -> Money:
+    async def quote_cancel_fee(self: Self, booking_id: str) -> CancelQuote | NotCancellable:
         b = self._bookings.get(booking_id)
         if b is None:
             raise ValueError(f"unknown booking_id: {booking_id!r}")
-        # Terminal bookings: no fee (contract requirement, T27 FOLLOWUP)
-        if b.status in _TERMINAL_STATUSES:
-            return Money(amount_cents=0, currency="USD")
-        # Free cancel (appointment bookings have no fee in this sim)
-        return Money(amount_cents=0, currency="USD")
+        # Same shared policy as every provider; bookings here never leave `requested`,
+        # so a live booking quotes free and a cancelled one is NotCancellable.
+        return quote_for_status(b.booking_id, b.status)
 
     async def cancel(self: Self, booking_id: str, idempotency_key: str) -> Booking:
         # Idempotency replay
@@ -165,16 +166,22 @@ class MockAppointmentProvider:
         if b is None:
             raise ValueError(f"unknown booking_id: {booking_id!r}")
 
+        quote = quote_for_status(b.booking_id, b.status)
+        if isinstance(quote, NotCancellable):
+            if quote.reason == "already_terminal":
+                return b  # no-op: cancelling a cancelled/failed booking changes nothing
+            raise ValueError(f"cannot cancel; booking in status={b.status.value!r}")
+
         cancelled = Booking(
             booking_id=b.booking_id,
             draft_id=b.draft_id,
-            status="cancelled",
+            status=BookingStatus.CANCELLED,
             provider=b.provider,
             summary=b.summary,
             events=b.events,
             cancellation=CancellationInfo(
                 cancelled_at=self._clock.now(),
-                fee=Money(amount_cents=0, currency="USD"),
+                fee=quote.fee,
                 reason=None,
             ),
         )

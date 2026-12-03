@@ -13,7 +13,7 @@ import pytest
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.mock_appointment.provider import MockAppointmentProvider
 from agentic_cab.core.ports import BookingProvider
-from agentic_cab.core.types import AddressRef, AppointmentIntent
+from agentic_cab.core.types import AddressRef, AppointmentIntent, CancelQuote, NotCancellable
 
 _START = datetime(2026, 6, 1, 9, 0, tzinfo=UTC)
 _LOCATION = AddressRef(
@@ -100,17 +100,21 @@ async def test_confirm_idempotency_replays_same_booking(
 
 
 @pytest.mark.asyncio
-async def test_cancel_fee_is_zero_for_terminal_bookings(
+async def test_cancel_quote_is_not_cancellable_for_terminal_bookings(
     provider: MockAppointmentProvider,
 ) -> None:
     opts = await provider.discover(_INTENT)
     draft = await provider.prepare(opts[0].option_id)
     booking = await provider.confirm(draft.draft_id, idempotency_key="K-cancel")
-    # Cancel it first
+    # Before cancel: a free CancelQuote from the shared policy
+    before = await provider.quote_cancel_fee(booking.booking_id)
+    assert isinstance(before, CancelQuote)  # noqa: S101 pytest assertion
+    assert before.fee.amount_cents == 0  # noqa: S101 pytest assertion
+    # Cancel it, then quote — terminal bookings are NotCancellable, not a raise
     await provider.cancel(booking.booking_id, idempotency_key="K-cancel2")
-    # Now quote fee — terminal bookings return $0
-    fee = await provider.quote_cancel_fee(booking.booking_id)
-    assert fee.amount_cents == 0  # noqa: S101 pytest assertion
+    after = await provider.quote_cancel_fee(booking.booking_id)
+    assert isinstance(after, NotCancellable)  # noqa: S101 pytest assertion
+    assert after.reason == "already_terminal"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

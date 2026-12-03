@@ -8,7 +8,7 @@ session's current turn_id when it is called, not when it is built.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -23,6 +23,7 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import new_session_id, new_turn_id
 from agentic_cab.core.ports import CostMeter
+from agentic_cab.core.types import AddressRef, BookingStatus, RideIntent
 from agentic_cab.tools.catalog import CATALOG, ToolHandler, build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.registry import pydantic_to_anthropic_tool
@@ -54,7 +55,10 @@ _DESCRIPTIONS = {
         "Cancel an existing booking_id. Gated — user will be asked to approve"
         " the cancellation fee. The fee depends on current ride status."
     ),
-    "track_booking": "Read-only: returns current status of an existing booking_id.",
+    "track_booking": (
+        "Returns current status of an existing booking_id. Not gated; records any status"
+        " change the provider reports."
+    ),
     "list_active_bookings": (
         "Read-only: list bookings not yet completed/cancelled/failed."
         ' Use to recover booking_ids the user references obliquely ("my ride").'
@@ -123,3 +127,41 @@ async def test_handler_reads_turn_id_at_call_time(tmp_path: Path, meter: CostMet
     rows = JSONLActionLog(log_dir=tmp_path / "logs").read(_SESSION_ID)
     requested = [r["turn_id"] for r in rows if r["kind"] == "requested"]
     assert requested == [first, second]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_track_handler_persists_through_session_store(
+    tmp_path: Path, meter: CostMeter
+) -> None:
+    """The track_booking handler is wired to the session's StateStore."""
+    clock = FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC))
+    store = SqliteStateStore(db_path=tmp_path / "state.db")
+    store.apply_schema()
+    sim = UberSimAdapter(store=store, clock=clock, rng_seed=1)
+    handlers = build_handlers(
+        sim=sim,
+        store=store,
+        log=JSONLActionLog(log_dir=tmp_path / "logs"),
+        clock=clock,
+        channel=ScriptedConfirmationChannel(script=[], clock=clock),
+        geocoder=NominatimGeocoder(
+            cache=GeocodeCache(cache_dir=tmp_path / "geocode"), http=MagicMock()
+        ),
+        geocodes=GeocodeLedger(),
+        meter=meter,
+        session_id=_SESSION_ID,
+        turn_id_ref=[new_turn_id()],
+    )
+    pickup = AddressRef(raw="A", formatted="A", lat=37.7749, lng=-122.4194, confidence=1.0)
+    dropoff = AddressRef(raw="B", formatted="B", lat=37.7849, lng=-122.4094, confidence=1.0)
+    options = await sim.discover(RideIntent(pickup=pickup, dropoff=dropoff, when="now"))
+    draft = await sim.prepare(options[0].option_id)
+    booking = await sim.confirm(draft.draft_id, idempotency_key="K-catalog-track")
+    clock.tick(timedelta(seconds=90))
+
+    result = await handlers["track_booking"]({"booking_id": booking.booking_id})
+
+    assert result["status"] == "driver_arriving"  # noqa: S101 pytest assertion
+    stored = store.get_booking(booking.booking_id)
+    assert stored is not None  # noqa: S101 pytest assertion
+    assert stored.status is BookingStatus.DRIVER_ARRIVING  # noqa: S101 pytest assertion

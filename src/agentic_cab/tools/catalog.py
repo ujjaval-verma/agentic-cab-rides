@@ -168,6 +168,7 @@ def _track_handler(d: HandlerDeps) -> ToolHandler:
         return await track_booking(
             TrackArgs(**a),
             provider=d.sim,
+            store=d.store,
             log=d.log,
             clock=d.clock,
             session_id=d.session_id,

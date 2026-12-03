@@ -11,8 +11,10 @@ from agentic_cab.core.ids import new_draft_id
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
+    CancelQuote,
     Draft,
     Money,
+    NotCancellable,
     Option,
     RideIntent,
     RideOptionDetails,
@@ -152,12 +154,9 @@ def _make_sim(tmp_path: Path, db_name: str) -> tuple[SqliteStateStore, UberSimAd
 @pytest.mark.parametrize(
     ("status", "expected_fee_cents"),
     [
-        ("confirmed", 0),
-        ("driver_assigned", 500),
-        ("en_route", 500),
-        ("arrived", 500),
-        ("cancelled", 0),
-        ("failed", 0),
+        ("requested", 0),
+        ("matched", 0),
+        ("driver_arriving", 500),
     ],
 )
 @pytest.mark.asyncio
@@ -166,14 +165,45 @@ async def test_quote_cancel_fee_by_status(
 ) -> None:
     store, sim = _make_sim(tmp_path, "s2.db")
     booking = _make_booking(store, status)
-    fee = await sim.quote_cancel_fee(booking.booking_id)
-    assert fee == Money(amount_cents=expected_fee_cents, currency="USD")  # noqa: S101 pytest assertion
+    quote = await sim.quote_cancel_fee(booking.booking_id)
+    assert isinstance(quote, CancelQuote)  # noqa: S101 pytest assertion
+    assert quote.fee == Money(amount_cents=expected_fee_cents, currency="USD")  # noqa: S101 pytest assertion
+    assert quote.status_at_quote == status  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        ("in_progress", "ride_in_progress"),
+        ("completed", "completed"),
+        ("cancelled", "already_terminal"),
+        ("failed", "already_terminal"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_quote_cancel_fee_not_cancellable_without_raising(
+    tmp_path: Path, status: str, reason: str
+) -> None:
+    store, sim = _make_sim(tmp_path, "s3.db")
+    booking = _make_booking(store, status)
+    quote = await sim.quote_cancel_fee(booking.booking_id)
+    assert isinstance(quote, NotCancellable)  # noqa: S101 pytest assertion
+    assert quote.reason == reason  # noqa: S101 pytest assertion
+    assert quote.status_at_quote == status  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_quote_cancel_fee_unknown_booking_still_raises(tmp_path: Path) -> None:
+    _, sim = _make_sim(tmp_path, "s4.db")
+    with pytest.raises(ValueError, match="unknown booking"):
+        await sim.quote_cancel_fee("bk-nope")
 
 
 @pytest.mark.parametrize("status", ["in_progress", "completed"])
 @pytest.mark.asyncio
-async def test_quote_cancel_fee_raises_for_active_ride(tmp_path: Path, status: str) -> None:
-    store, sim = _make_sim(tmp_path, "s3.db")
+async def test_cancel_refuses_not_cancellable_ride(tmp_path: Path, status: str) -> None:
+    """Adapter-boundary guard; cancel_booking rejects before ever reaching it."""
+    store, sim = _make_sim(tmp_path, "s5.db")
     booking = _make_booking(store, status)
     with pytest.raises(ValueError, match="cannot cancel"):
-        await sim.quote_cancel_fee(booking.booking_id)
+        await sim.cancel(booking.booking_id, idempotency_key="K")
