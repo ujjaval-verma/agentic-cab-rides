@@ -269,6 +269,40 @@ async def test_second_track_without_change_keeps_one_event(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+async def test_track_backward_status_writes_nothing(tmp_path: Path) -> None:
+    """A provider status earlier than the stored one (e.g. a sim rebuilt after a restart
+    reporting `requested`) must not regress the booking or log a false history."""
+    store = _real_store(tmp_path, BookingStatus.IN_PROGRESS)
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    provider = _StubProvider(
+        _make_booking("BID-001").model_copy(update={"status": BookingStatus.REQUESTED})
+    )
+
+    await _track(store, provider, log)
+
+    stored = store.get_booking("BID-001")
+    assert stored is not None  # noqa: S101 pytest assertion
+    assert stored.status is BookingStatus.IN_PROGRESS  # noqa: S101 pytest assertion
+    assert _events(store) == []  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_track_terminal_to_other_terminal_writes_nothing(tmp_path: Path) -> None:
+    store = _real_store(tmp_path, BookingStatus.CANCELLED)
+    log = JSONLActionLog(log_dir=tmp_path / "logs")
+    provider = _StubProvider(
+        _make_booking("BID-001").model_copy(update={"status": BookingStatus.COMPLETED})
+    )
+
+    await _track(store, provider, log)
+
+    stored = store.get_booking("BID-001")
+    assert stored is not None  # noqa: S101 pytest assertion
+    assert stored.status is BookingStatus.CANCELLED  # noqa: S101 pytest assertion
+    assert _events(store) == []  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_track_provider_error_leaves_store_untouched(tmp_path: Path) -> None:
     store = _real_store(tmp_path, BookingStatus.REQUESTED)
     log = JSONLActionLog(log_dir=tmp_path / "logs")

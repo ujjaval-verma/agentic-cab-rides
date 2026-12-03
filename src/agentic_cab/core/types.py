@@ -153,6 +153,21 @@ TERMINAL_STATUSES: frozenset[BookingStatus] = frozenset(
     {BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.FAILED}
 )
 
+# Lifecycle rank of each status. A ride only moves to a higher rank; every terminal
+# status shares the top rank, so no terminal status ever moves to another.
+_STATUS_RANK: dict[BookingStatus, int] = {
+    BookingStatus.REQUESTED: 0,
+    BookingStatus.MATCHED: 1,
+    BookingStatus.DRIVER_ARRIVING: 2,
+    BookingStatus.IN_PROGRESS: 3,
+    **dict.fromkeys(TERMINAL_STATUSES, 4),
+}
+
+
+def is_forward_transition(current: BookingStatus, reported: BookingStatus) -> bool:
+    """Whether moving from ``current`` to ``reported`` advances the ride lifecycle."""
+    return _STATUS_RANK[reported] > _STATUS_RANK[current]
+
 
 class Draft(BaseModel):
     model_config = ConfigDict(frozen=True)
