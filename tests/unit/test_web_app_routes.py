@@ -9,8 +9,10 @@ request on its channel, and calling POST /sessions/{sid}/confirmations/{subject_
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -53,15 +55,73 @@ def _app_state(client: TestClient) -> State:
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 
 
+class _Lifespans:
+    """The app lifespans one test started through `_client`; all shut down at teardown."""
+
+    def __init__(self) -> None:
+        self.stack = contextlib.ExitStack()
+        self.started: set[int] = set()
+
+
+_RUNNING: list[_Lifespans] = []
+
+
+@pytest.fixture(autouse=True)
+def _lifespans() -> Iterator[None]:
+    lifespans = _Lifespans()
+    _RUNNING.append(lifespans)
+    try:
+        with lifespans.stack:
+            yield
+    finally:
+        _RUNNING.remove(lifespans)
+
+
 def _client(fastapi_app: FastAPI, **kw: object) -> TestClient:
-    return TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, **kw)  # type: ignore[arg-type]
+    """A loopback TestClient; the first one per app starts that app's lifespan.
+
+    The lifespan builds the app's shared dependencies (store, HTTP client,
+    geocoder, model client, action log), so routes need it running. Later
+    clients of the same app reuse it rather than building a second set.
+    """
+    client = TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, **kw)  # type: ignore[arg-type]
+    lifespans = _RUNNING[-1]
+    if id(fastapi_app) not in lifespans.started:
+        lifespans.started.add(id(fastapi_app))
+        lifespans.stack.enter_context(client)
+    return client
 
 
-def _async_client(fastapi_app: FastAPI) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=fastapi_app),
-        base_url=_LOOPBACK_BASE_URL,
-    )
+@contextlib.asynccontextmanager
+async def _async_client(
+    fastapi_app: FastAPI, *, lifespan: bool = True
+) -> AsyncIterator[httpx.AsyncClient]:
+    """An ASGI client on the test's loop, inside the app's lifespan.
+
+    `lifespan=False` is for a second client of an app whose lifespan another
+    `_async_client` already runs.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        if lifespan:
+            await stack.enter_async_context(fastapi_app.router.lifespan_context(fastapi_app))
+        yield await stack.enter_async_context(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=fastapi_app),
+                base_url=_LOOPBACK_BASE_URL,
+            )
+        )
+
+
+def _offline_model_client() -> MagicMock:
+    """A model client whose every call ends the turn; no network, no API key."""
+    client = MagicMock()
+    client.messages.create.return_value = _end_turn_response()
+    return client
+
+
+def _offline_http_client() -> httpx.AsyncClient:
+    """Any geocode miss fails loudly instead of reaching Nominatim."""
+    return httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(503)))
 
 
 _ULID = "01KS5HMK9QJZ8PCJ92B9VM7BRA"
@@ -148,14 +208,7 @@ def test_post_sessions_sets_httponly_samesite_strict_session_cookie(app: TestCli
 
 def _make_clocked_client(tmp_path: Path) -> tuple[TestClient, FrozenClock]:
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    client = _client(
-        create_app(
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-            clock=clock,
-        )
-    )
+    client = _client(_app_with(tmp_path, clock=clock))
     return client, clock
 
 
@@ -163,14 +216,7 @@ def test_session_cookie_name_carries_the_served_port(tmp_path: Path) -> None:
     from agentic_cab.core.settings import RuntimeSettings
 
     settings = RuntimeSettings.from_env({"AGENTIC_CAB_WEB_PORT": "8101"})
-    client = _client(
-        create_app(
-            settings=settings,
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-        )
-    )
+    client = _client(_app_with(tmp_path, settings=settings))
     # Another instance's cookie on a port that is a prefix of ours: never swept.
     client.cookies.set(f"cab_session_810_{_ulid(1)}", "x")
     response = client.post("/sessions")
@@ -286,14 +332,7 @@ def test_session_route_for_evicted_session_is_forbidden(tmp_path: Path, route: s
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    client = _client(
-        create_app(
-            data_dir=tmp_path / "data",
-            log_dir=tmp_path / "logs",
-            geocode_fixtures_dir=tmp_path / "fixtures",
-            clock=clock,
-        )
-    )
+    client = _client(_app_with(tmp_path, clock=clock))
     sid = _mint(client)
     stale_token = client.cookies.get(f"cab_session_8000_{sid}")
     assert stale_token  # noqa: S101 pytest assertion
@@ -308,11 +347,7 @@ def test_session_route_for_evicted_session_is_forbidden(tmp_path: Path, route: s
 
 @pytest.mark.parametrize("route", _AUTH_ROUTES)
 def test_session_a_cookie_cannot_reach_session_b(tmp_path: Path, route: str) -> None:
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     client_a = _client(fastapi_app)
     client_b = _client(fastapi_app)
     sid_a = _mint(client_a)
@@ -354,18 +389,14 @@ def test_app_js_posts_confirmations_to_session_route_without_approver() -> None:
 @pytest.fixture
 def app(tmp_path: Path) -> TestClient:
     """Create a TestClient with isolated filesystem dirs."""
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    return _client(fastapi_app, raise_server_exceptions=True)
+    return _client(_new_app(tmp_path), raise_server_exceptions=True)
 
 
-def test_test_client_targets_loopback_host(tmp_path: Path) -> None:
+async def test_test_client_targets_loopback_host(tmp_path: Path) -> None:
     """Every web test client talks to a loopback host, the production default allowlist."""
     assert _client(_new_app(tmp_path)).base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
-    assert _async_client(_new_app(tmp_path)).base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
+    async with _async_client(_new_app(tmp_path / "async")) as client:
+        assert client.base_url.host == "127.0.0.1"  # noqa: S101 pytest assertion
 
 
 # ---------- Host allowlist (DNS-rebinding defence) ----------
@@ -395,6 +426,9 @@ def test_loopback_hosts_are_accepted(app: TestClient, host: str) -> None:
 
 
 def _app_with(tmp_path: Path, **kw: object) -> FastAPI:
+    """An app over `tmp_path` dirs with an offline model and HTTP client unless `kw` says else."""
+    kw.setdefault("model_client_factory", _offline_model_client)
+    kw.setdefault("http_client_factory", _offline_http_client)
     return create_app(
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
@@ -513,11 +547,7 @@ def _confirmation_req(subject_id: str) -> ConfirmationRequest:
 
 
 def _new_app(tmp_path: Path) -> FastAPI:
-    return create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    return _app_with(tmp_path)
 
 
 async def test_session_scoped_confirmation_resolves_pending_future(tmp_path: Path) -> None:
@@ -571,7 +601,10 @@ async def test_session_scoped_confirmation_requires_session_token(tmp_path: Path
 async def test_cross_session_approval_is_rejected(tmp_path: Path) -> None:
     """Session A can neither address B's route nor reach B's pending request via its own."""
     fastapi_app = _new_app(tmp_path)
-    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+    async with (
+        _async_client(fastapi_app) as client_a,
+        _async_client(fastapi_app, lifespan=False) as client_b,
+    ):
         sid_a = await _amint(client_a)
         sid_b = await _amint(client_b)
         channel_b = fastapi_app.state.sessions[sid_b].channel
@@ -729,11 +762,7 @@ def test_get_events_route_is_registered(tmp_path: Path) -> None:
     and is independently exercised by the SessionEventBus and
     WebConfirmationChannel unit tests.
     """
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     # Verify the /events route is registered in the app.
     route_paths = [getattr(r, "path", None) for r in fastapi_app.routes]
     assert "/events" in route_paths, f"Expected /events route; found: {route_paths}"  # noqa: S101 pytest assertion
@@ -741,12 +770,7 @@ def test_get_events_route_is_registered(tmp_path: Path) -> None:
 
 def test_get_session_log_returns_empty_for_fresh_session(tmp_path: Path) -> None:
     """GET /sessions/{id}/log returns an empty rows list for a freshly minted session."""
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    client = _client(fastapi_app, raise_server_exceptions=True)
+    client = _client(_new_app(tmp_path), raise_server_exceptions=True)
 
     sid = _mint(client)
     response = client.get(f"/sessions/{sid}/log")
@@ -794,13 +818,9 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
     )
 
     # Creating the app triggers the startup hook when used as a context manager.
-    fastapi_app = create_app(
-        data_dir=data_dir,
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     # Entering the TestClient context runs lifespan startup.
-    with _client(fastapi_app, raise_server_exceptions=True):
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True):
         pass
 
     # The pending row is still in the DB (startup hook publishes but does NOT pop).
@@ -859,13 +879,9 @@ def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> 
             return
             yield  # make it a generator
 
-    fastapi_app = create_app(
-        data_dir=data_dir,
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _new_app(tmp_path)
     fastapi_app.state.bus = _RecordingBus()
-    with _client(fastapi_app, raise_server_exceptions=True):
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True):
         # Lifespan startup runs on __enter__.
         pass
 
@@ -976,18 +992,15 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
         _end_turn_response(),
     ]
 
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
 
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
         patch("agentic_cab.tools.catalog.confirm_booking", side_effect=_spy_confirm_booking),
         patch("agentic_cab.tools.catalog.cancel_booking", side_effect=_spy_cancel_booking),
-        _client(fastapi_app, raise_server_exceptions=True) as client,
+        TestClient(
+            fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True
+        ) as client,
     ):
         sid = _mint(client)
         response = client.post(
@@ -1100,15 +1113,12 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
         discovered.append(result)
         return result
 
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=fixtures,
-    )
+    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
     with (
-        patch("agentic_cab.web.app.Anthropic", return_value=stub_client),
         patch("agentic_cab.tools.catalog.discover_options", side_effect=_spy_discover),
-        _client(fastapi_app, raise_server_exceptions=True) as client,
+        TestClient(
+            fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True
+        ) as client,
     ):
         sid = _mint(client)
         turn_1 = client.post("/chat", json={"session_id": sid, "message": "A to B"})
@@ -1150,24 +1160,93 @@ def test_post_chat_kicks_off_a_turn(tmp_path: Path) -> None:
     The agent loop integration is tested end-to-end in T32. Here we only verify
     the endpoint is wired and returns the session_id echo.
     """
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-    )
-    client = _client(fastapi_app, raise_server_exceptions=False)
+    client = _client(_new_app(tmp_path), raise_server_exceptions=False)
 
     sid = _mint(client)
     response = client.post(
         "/chat",
         json={"session_id": sid, "message": "hello"},
     )
-    # 200 means the background task was kicked off; the agent error (no API key)
-    # will be emitted as an SSE error event, not as an HTTP error.
+    # 200 means the background task was kicked off; any agent error would be
+    # emitted as an SSE error event, not as an HTTP error.
     assert response.status_code == 200  # noqa: S101 pytest assertion
     data = response.json()
     assert data["status"] == "ok"  # noqa: S101 pytest assertion
     assert data["session_id"] == sid  # noqa: S101 pytest assertion
+
+
+# ---------- Per-app dependencies: built once in the lifespan, closed on shutdown ----------
+
+
+async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition never became true")
+        await asyncio.sleep(0.01)
+
+
+async def test_turns_of_every_session_share_one_store_geocoder_and_model_client(
+    tmp_path: Path,
+) -> None:
+    """Two sessions, one turn each: one model client, one store, one geocoder for all."""
+    import agentic_cab.web.app as app_mod
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    model_client = _offline_model_client()
+    model_client_factory = MagicMock(return_value=model_client)
+    turn_clients: list[object] = []
+    handler_deps: list[tuple[object, object]] = []
+    real_build_handlers = app_mod.build_handlers
+
+    async def _spy_run_turn(client: object, **_kwargs: object) -> tuple[str, list[object]]:
+        turn_clients.append(client)
+        return "ok", []
+
+    def _spy_build_handlers(**kwargs: object) -> object:
+        handler_deps.append((kwargs["store"], kwargs["geocoder"]))
+        return real_build_handlers(**kwargs)  # type: ignore[arg-type]
+
+    real_init = SqliteStateStore.__init__
+    fastapi_app = _app_with(tmp_path, model_client_factory=model_client_factory)
+    with (
+        patch.object(SqliteStateStore, "__init__", autospec=True, side_effect=real_init) as init,
+        patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
+        patch("agentic_cab.web.app.build_handlers", side_effect=_spy_build_handlers),
+    ):
+        async with _async_client(fastapi_app) as client:
+            for _ in range(2):
+                sid = await _amint(client)
+                response = await client.post("/chat", json={"session_id": sid, "message": "hi"})
+                assert response.status_code == 200  # noqa: S101 pytest assertion
+            await _until(lambda: len(turn_clients) == 2)
+            deps = fastapi_app.state.deps
+
+        assert init.call_count == 1, "one SqliteStateStore per app lifespan"  # noqa: S101 pytest assertion
+
+    model_client_factory.assert_called_once_with()
+    assert turn_clients == [model_client, model_client]  # noqa: S101 pytest assertion
+    assert handler_deps == [(deps.store, deps.geocoder)] * 2  # noqa: S101 pytest assertion
+
+
+async def test_shutdown_closes_the_http_client_store_and_model_client(tmp_path: Path) -> None:
+    import sqlite3
+
+    model_client = _offline_model_client()
+    http = _offline_http_client()
+    fastapi_app = _app_with(
+        tmp_path, model_client_factory=lambda: model_client, http_client_factory=lambda: http
+    )
+    async with _async_client(fastapi_app) as client:
+        await _amint(client)
+        deps = fastapi_app.state.deps
+        assert deps.http is http  # noqa: S101 pytest assertion
+        assert not http.is_closed  # noqa: S101 pytest assertion
+
+    assert http.is_closed  # noqa: S101 pytest assertion
+    with pytest.raises(sqlite3.ProgrammingError):
+        deps.store.list_active_bookings()
+    model_client.close.assert_called_once_with()
 
 
 # ---------- Session eviction (bounded per-session state) ----------
@@ -1185,12 +1264,7 @@ def test_idle_session_evicted_together(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     idle_sid = _mint(client)
@@ -1211,12 +1285,7 @@ def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     kept_sid = _mint(client)
@@ -1235,12 +1304,7 @@ def test_exceeding_max_sessions_evicts_lru_first(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
     sessions = fastapi_app.state.sessions
 
@@ -1329,12 +1393,7 @@ def test_evicted_session_id_is_rejected_with_403(tmp_path: Path) -> None:
     from agentic_cab.adapters.clock import FrozenClock
 
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
-    fastapi_app = create_app(
-        data_dir=tmp_path / "data",
-        log_dir=tmp_path / "logs",
-        geocode_fixtures_dir=tmp_path / "fixtures",
-        clock=clock,
-    )
+    fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
 
     sid = _mint(client)
@@ -1408,7 +1467,10 @@ async def test_event_stream_replays_pending_confirmation_to_late_subscriber(
 async def test_event_stream_never_replays_another_sessions_prompt(tmp_path: Path) -> None:
     fastapi_app = _new_app(tmp_path)
     bus = fastapi_app.state.bus
-    async with _async_client(fastapi_app) as client_a, _async_client(fastapi_app) as client_b:
+    async with (
+        _async_client(fastapi_app) as client_a,
+        _async_client(fastapi_app, lifespan=False) as client_b,
+    ):
         sid_a = await _amint(client_a)
         sid_b = await _amint(client_b)
         channel_b = fastapi_app.state.sessions[sid_b].channel
@@ -1446,7 +1508,6 @@ async def test_chat_turn_failure_publishes_generic_error_with_correlation_id(
     bus = fastapi_app.state.bus
     with (
         patch("agentic_cab.web.app.run_turn", new=_failing_run_turn),
-        patch("agentic_cab.web.app.Anthropic"),
         capture_logs() as logs,
     ):
         async with _async_client(fastapi_app) as client:

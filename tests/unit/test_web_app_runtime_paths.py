@@ -9,8 +9,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from agentic_cab.composition import build_web_geocoder
 from agentic_cab.core.settings import RuntimeSettings
-from agentic_cab.web.app import _build_geocoder, create_app
+from agentic_cab.web.app import create_app
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 
@@ -57,7 +58,7 @@ async def test_build_geocoder_writes_cache_under_data_dir(tmp_path: Path) -> Non
         data_dir=tmp_path / "data", geocode_fixtures_dir=fixtures
     )
 
-    geocoder = _build_geocoder(settings, http=mock_nominatim_http())
+    geocoder = build_web_geocoder(settings, http=mock_nominatim_http())
     with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
         ref = await geocoder.geocode("somewhere new")
 

@@ -62,12 +62,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import SystemClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
-from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
-from agentic_cab.composition import build_geocoder, new_web_session_adapters
+from agentic_cab.composition import (
+    WebDependencies,
+    build_web_dependencies,
+    new_web_session_adapters,
+)
 from agentic_cab.core.ids import (
     SessionId,
     new_correlation_id,
@@ -382,13 +385,32 @@ async def _event_stream(
 # ---------- App factory ----------
 
 
-def _build_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
-    """Geocoder whose live cache is writable under the data dir; fixtures are read-only."""
-    return build_geocoder(
-        cache_dir=settings.geocode_cache_dir,
-        read_only_dirs=(settings.geocode_fixtures_dir,),
-        http=http,
-    )
+def _publish_pending_confirmations(
+    store: SqliteStateStore, bus: SessionEventBus, *, clock: Clock
+) -> None:
+    """Re-publish pending confirmations that survived a prior process crash.
+
+    Each goes to its original session's SSE channel (keyed by `session_id`,
+    not `subject_id`) so a reloaded browser tab can render the modal.
+    """
+    for record in store.list_pending_confirmations(now=clock.now()):
+        req = record.request
+        _log.info(
+            "web.startup.flush_pending_confirmation",
+            session_id=record.session_id,
+            subject_id=req.subject_id,
+        )
+        bus.publish(
+            record.session_id,
+            {
+                "kind": "pending_confirmation",
+                "subject_id": req.subject_id,
+                "subject_kind": req.subject_kind,
+                "summary": req.summary,
+                "fingerprint": req.fingerprint,
+                "expires_at": req.expires_at.isoformat(),
+            },
+        )
 
 
 def create_app(
@@ -400,6 +422,8 @@ def create_app(
     bind_host: str | None = None,
     settings: RuntimeSettings | None = None,
     correlation_ids: Callable[[], str] = new_correlation_id,
+    model_client_factory: Callable[[], Anthropic] | None = None,
+    http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> FastAPI:
     """Create and return the FastAPI application.
 
@@ -412,6 +436,10 @@ def create_app(
     allowlist; all-interfaces addresses add nothing and `"*"` raises `ValueError`.
     `correlation_ids` mints the id returned with every generic error (and logged
     with its detail); tests inject a constant.
+
+    `model_client_factory` and `http_client_factory` are called once, in the
+    lifespan, to build the app's shared model and HTTP clients (`None` means
+    `Anthropic` and `httpx.AsyncClient(timeout=10)`); tests inject stubs.
     """
     _hosts = _allowed_hosts(bind_host)
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
@@ -439,31 +467,18 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(a: FastAPI) -> AsyncGenerator[None, None]:
-        """Re-publish pending confirmations that survived a prior process crash."""
-        store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
-        store.apply_schema()
-        pending = store.list_pending_confirmations(now=_clock.now())
-        for record in pending:
-            req = record.request
-            _log.info(
-                "web.startup.flush_pending_confirmation",
-                session_id=record.session_id,
-                subject_id=req.subject_id,
-            )
-            # Publish into the session's SSE channel so a reloaded browser tab
-            # can render the confirmation modal.
-            a.state.bus.publish(
-                record.session_id,  # use the original session_id, not subject_id
-                {
-                    "kind": "pending_confirmation",
-                    "subject_id": req.subject_id,
-                    "subject_kind": req.subject_kind,
-                    "summary": req.summary,
-                    "fingerprint": req.fingerprint,
-                    "expires_at": req.expires_at.isoformat(),
-                },
-            )
-        yield  # app runs here
+        """Build the app's shared dependencies, flush pending prompts, close all on shutdown."""
+        deps = build_web_dependencies(
+            _settings,
+            http_factory=http_client_factory,
+            model_client_factory=model_client_factory,
+        )
+        a.state.deps = deps
+        try:
+            _publish_pending_confirmations(deps.store, a.state.bus, clock=_clock)
+            yield  # app runs here
+        finally:
+            await deps.aclose()
 
     app = FastAPI(title="Agentic Cab Rides", lifespan=_lifespan)
     # Per-app session registry and SSE bus, set at construction so they exist
@@ -533,14 +548,13 @@ def create_app(
         expired in the same response.
         """
         _evict_stale(JSONLActionLog(log_dir=_log_dir))
-        store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
-        store.apply_schema()
+        deps: WebDependencies = app.state.deps
         session_id = new_session_id()
         state = _create_session(
             session_id,
             sessions=app.state.sessions,
             bus=app.state.bus,
-            store=store,
+            store=deps.store,
             clock=_clock,
         )
         _log.info("web.session.created", session_id=session_id)
@@ -573,16 +587,12 @@ def create_app(
         state = _auth(request, session_id)
         _log.info("web.chat", session_id=session_id)
         bus: SessionEventBus = app.state.bus
-
-        store = SqliteStateStore(db_path=_data_dir / "state.db", check_same_thread=False)
-        store.apply_schema()
+        deps: WebDependencies = app.state.deps
 
         action_log = JSONLActionLog(log_dir=_log_dir)
         sim = state.sim
         channel = state.channel
         meter = state.meter
-
-        geocoder = _build_geocoder(_settings, http=httpx.AsyncClient(timeout=10))
 
         turn_id_ref = state.turn_id_ref
         turn_id_ref[0] = new_turn_id()
@@ -604,23 +614,21 @@ def create_app(
 
         handlers = build_handlers(
             sim=sim,
-            store=store,
+            store=deps.store,
             log=bus_log,  # type: ignore[arg-type]
             clock=clock,
             channel=channel,
-            geocoder=geocoder,
+            geocoder=deps.geocoder,
             geocodes=state.geocodes,
             meter=meter,
             session_id=session_id,
             turn_id_ref=turn_id_ref,
         )
 
-        client = Anthropic()
-
         async def _run_turn() -> None:
             try:
                 text, new_history = await run_turn(
-                    client,
+                    deps.model_client,
                     user_message=body.message,
                     history=history,
                     tools=tool_defs(),

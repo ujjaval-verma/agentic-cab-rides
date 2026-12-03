@@ -44,10 +44,7 @@ def _offline_turns() -> Iterator[None]:
     async def _stub_run_turn(*_args: object, **_kwargs: object) -> tuple[str, list[Any]]:
         return "ok", []
 
-    with (
-        patch("agentic_cab.web.app.Anthropic", return_value=MagicMock()),
-        patch("agentic_cab.web.app.run_turn", side_effect=_stub_run_turn),
-    ):
+    with patch("agentic_cab.web.app.run_turn", side_effect=_stub_run_turn):
         yield
 
 
@@ -57,13 +54,16 @@ def _new_app(tmp_path: Path) -> FastAPI:
         log_dir=tmp_path / "logs",
         geocode_fixtures_dir=tmp_path / "fixtures",
         bind_host=None,
+        model_client_factory=MagicMock,
     )
 
 
 @pytest.fixture
-def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    """A client inside the app's lifespan, which builds the routes' shared dependencies."""
     monkeypatch.delenv("AGENTIC_CAB_WEB_HOST", raising=False)
-    return TestClient(_new_app(tmp_path), base_url=_BASE_URL)
+    with TestClient(_new_app(tmp_path), base_url=_BASE_URL) as client:
+        yield client
 
 
 def _mint(client: TestClient, headers: dict[str, str] | None = None) -> str:
@@ -178,9 +178,12 @@ async def test_foreign_origin_confirmation_leaves_gate_pending(
 ) -> None:
     monkeypatch.delenv("AGENTIC_CAB_WEB_HOST", raising=False)
     fastapi_app = _new_app(tmp_path)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=fastapi_app), base_url=_BASE_URL
-    ) as client:
+    async with (
+        fastapi_app.router.lifespan_context(fastapi_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=fastapi_app), base_url=_BASE_URL
+        ) as client,
+    ):
         response = await client.post("/sessions")
         assert response.status_code == 200  # noqa: S101 pytest assertion
         sid = response.json()["session_id"]

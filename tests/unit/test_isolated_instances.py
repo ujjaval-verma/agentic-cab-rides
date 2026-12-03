@@ -18,8 +18,9 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from agentic_cab import __main__ as cli
+from agentic_cab.composition import build_web_geocoder
 from agentic_cab.core.settings import RuntimeSettings
-from agentic_cab.web.app import _build_geocoder, create_app
+from agentic_cab.web.app import create_app
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 _PAYLOAD = [{"display_name": "1 Test St", "lat": "1.0", "lon": "2.0", "importance": 0.9}]
@@ -105,8 +106,8 @@ async def test_each_geocoder_caches_only_under_its_own_data_dir(
         )
 
     with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        await _build_geocoder(a, http=_http()).geocode("query for a")
-        await _build_geocoder(b, http=_http()).geocode("query for b")
+        await build_web_geocoder(a, http=_http()).geocode("query for a")
+        await build_web_geocoder(b, http=_http()).geocode("query for b")
 
     a_files = _files_under(tmp_path / "a")
     b_files = _files_under(tmp_path / "b")

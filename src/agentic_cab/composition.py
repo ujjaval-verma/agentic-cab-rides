@@ -331,6 +331,15 @@ class WebDependencies:
             _log.exception("web.deps.close_failed", resource="store")
 
 
+def build_web_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
+    """The web geocoder: live cache writable under the data dir; fixtures are read-only."""
+    return build_geocoder(
+        cache_dir=settings.geocode_cache_dir,
+        read_only_dirs=(settings.geocode_fixtures_dir,),
+        http=http,
+    )
+
+
 def _default_http_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=10)
 
@@ -366,11 +375,7 @@ def build_web_dependencies(
     return WebDependencies(
         store=store,
         http=http,
-        geocoder=build_geocoder(
-            cache_dir=settings.geocode_cache_dir,
-            read_only_dirs=(settings.geocode_fixtures_dir,),
-            http=http,
-        ),
+        geocoder=build_web_geocoder(settings, http=http),
         model_client=model_client,
         action_log=JSONLActionLog(log_dir=settings.log_dir),
     )
