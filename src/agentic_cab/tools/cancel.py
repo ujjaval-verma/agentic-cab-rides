@@ -13,7 +13,8 @@ Algorithm:
   4. run_gated (tools/gated.py): claim → reject or gate on the quoted fee → re-read the
      booking and re-quote → provider.cancel() on the re-read booking → finalize. Any fee or
      status change since the quote aborts ("quote changed"), so provider.cancel never
-     charges a fee the user did not approve.
+     charges a fee the user did not approve. The policy is evaluated too, but the YAML
+     policy allows every cancel.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome

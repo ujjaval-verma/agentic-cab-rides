@@ -1,4 +1,7 @@
-"""Shared machinery for the gated tools (confirm_booking, cancel_booking)."""
+"""Shared machinery for the gated tools (confirm_booking, cancel_booking).
+
+The policy decides whether the human is asked; only the human can approve.
+"""
 
 from __future__ import annotations
 

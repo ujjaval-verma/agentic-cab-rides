@@ -14,9 +14,10 @@ Algorithm:
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
   4. Derive intent-bound idempotency key (intent_hash, generation, nonce).
-  5. run_gated (tools/gated.py): claim → gate → provider.confirm() on the verified draft →
-     finalize, then consume_draft + set_booking_intent_hash. If the key recalls a booking
-     that has since ended, the action runs again under the next generation's key.
+  5. run_gated (tools/gated.py): claim → policy → gate → policy again → provider.confirm()
+     on the verified draft → finalize, then consume_draft + set_booking_intent_hash. If the
+     key recalls a booking that has since ended, the action runs again under the next
+     generation's key.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
