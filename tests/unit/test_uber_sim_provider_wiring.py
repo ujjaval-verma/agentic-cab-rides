@@ -91,6 +91,25 @@ async def test_surge_curve_applied_on_discover() -> None:
 
 
 @pytest.mark.asyncio
+async def test_discover_puts_the_surge_multiplier_on_each_option() -> None:
+    peak_curve = SurgeCurve(
+        base_multiplier=Decimal("1.0"),
+        peak_multiplier=Decimal("3.0"),
+        peak_start=_SURGE_PEAK_START,
+        peak_duration_min=120,
+        force_surge_on_confirm=False,
+    )
+    for curve, expected in ((peak_curve, Decimal("3.0")), (None, Decimal("1"))):
+        _, sim = _sim(surge_curve=curve)
+        multipliers = [
+            o.details.surge_multiplier
+            for o in await sim.discover(_INTENT)
+            if isinstance(o.details, RideOptionDetails)
+        ]
+        assert multipliers == [expected] * 4  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_confirm_final_price_uses_surge_on_confirm() -> None:
     """With force_surge_on_confirm=True, confirm() re-prices at peak_multiplier."""
     curve = SurgeCurve(

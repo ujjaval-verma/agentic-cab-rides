@@ -1,6 +1,7 @@
 """Tests for core/fingerprint.py — CLAUDE.md invariant 3."""
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from hypothesis import given
 from hypothesis import strategies as st
@@ -11,9 +12,10 @@ from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, 
 # Pinned sha256 digest of _opt(). If this breaks because Pydantic changed serialization,
 # update the pin AND decide whether existing stored fingerprints need migrating.
 # Re-pinned when RideOptionDetails gained `route` (the confirmation summary is built from
-# the fingerprinted snapshot). Stored drafts from before that change no longer verify;
-# drafts live for minutes, so no migration is needed.
-_OPT_PINNED_DIGEST = "2645466351c869db2a1546fcf7cba41df3300efc5d532278d23484cfb3595dca"
+# the fingerprinted snapshot), and again when it gained `surge_multiplier` (policy reads it
+# from the same snapshot). Stored drafts from before each change no longer verify; drafts
+# live for minutes, so no migration is needed.
+_OPT_PINNED_DIGEST = "d434597799e1d9c1142c9da2fd9705ac6f5f137a69c2bf8ca41e43c729c5fe78"
 
 
 def _route() -> RideRoute:
@@ -60,6 +62,12 @@ def test_fingerprint_changes_on_route_mutation():
     route_b = a.details.route.model_copy(update={"dropoff": evil})
     b = a.model_copy(update={"details": a.details.model_copy(update={"route": route_b})})
     assert fingerprint(a) != fingerprint(b)  # noqa: S101 pytest assertion
+
+
+def test_fingerprint_changes_on_surge_multiplier_mutation() -> None:
+    a = _opt()
+    details = a.details.model_copy(update={"surge_multiplier": Decimal("2.5")})
+    assert fingerprint(a) != fingerprint(a.model_copy(update={"details": details}))  # noqa: S101 pytest assertion
 
 
 def test_canonical_json_is_dict_order_independent():
