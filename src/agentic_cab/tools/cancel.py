@@ -13,7 +13,8 @@ Algorithm:
   4. run_gated (tools/gated.py): claim → reject or gate on the quoted fee → re-read the
      booking and re-quote → provider.cancel() on the re-read booking → finalize. Any fee or
      status change since the quote aborts ("quote changed"), so provider.cancel never
-     charges a fee the user did not approve.
+     charges a fee the user did not approve. The policy is evaluated too, but the YAML
+     policy allows every cancel.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -34,10 +35,12 @@ from agentic_cab.core.ids import cancel_idempotency_key
 from agentic_cab.core.ports import (
     ActionLog,
     BookingProvider,
+    CancelPolicyRequest,
     Clock,
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyPort,
     StateStore,
 )
 from agentic_cab.core.types import Booking, Money, NotCancellable, Option, RideOptionDetails
@@ -131,6 +134,7 @@ async def cancel_booking(
     provider: BookingProvider,
     store: StateStore,
     log: ActionLog,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     meter: CostMeter,
@@ -141,6 +145,7 @@ async def cancel_booking(
     with ActionRecorder(
         tool="cancel_booking",
         args={"booking_id": args.booking_id},
+        policy=policy.ref,
         log=log,
         clock=clock,
         meter=meter,
@@ -152,6 +157,7 @@ async def cancel_booking(
             recorder=recorder,
             provider=provider,
             store=store,
+            policy=policy,
             channel=channel,
             clock=clock,
             key_factory=key_factory,
@@ -164,6 +170,7 @@ async def _cancel(
     recorder: ActionRecorder,
     provider: BookingProvider,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     key_factory: Callable[[str, int, str], str],
@@ -221,6 +228,7 @@ async def _cancel(
             key=key,
             provider_name=provider.name,
             checks=checks,
+            policy_request=lambda: CancelPolicyRequest(booking_id=args.booking_id),
             gate=gate,
             subject=booking,
             execute=lambda current, key: provider.cancel(current, idempotency_key=key),
@@ -233,6 +241,7 @@ async def _cancel(
         ),
         recorder=recorder,
         store=store,
+        policy=policy,
         channel=channel,
         clock=clock,
     )

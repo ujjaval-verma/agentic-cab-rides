@@ -1,4 +1,7 @@
-"""Shared machinery for the gated tools (confirm_booking, cancel_booking)."""
+"""Shared machinery for the gated tools (confirm_booking, cancel_booking).
+
+The policy decides whether the human is asked; only the human can approve.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +19,26 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyPort,
+    PolicyReason,
+    PolicyRef,
+    PolicyRequest,
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import Booking
 
 _log = structlog.get_logger(__name__)
+
+# What the human reads on an escalated action. Fixed text, so nothing can be injected into it.
+_REASON_TEXT: dict[PolicyReason, str] = {
+    PolicyReason.OVER_RIDE_CAP: "over the per-ride spend cap",
+    PolicyReason.OVER_DAILY_CAP: "over the daily spend cap",
+    PolicyReason.OVER_SURGE_CAP: "surge is above the cap",
+    PolicyReason.OUTSIDE_TIME_WINDOW: "outside the allowed hours",
+    PolicyReason.OUTSIDE_GEOFENCE: "outside the service area",
+    PolicyReason.CURRENCY_MISMATCH: "not in the policy's currency",
+}
 
 
 class ActionRecorder:
@@ -37,6 +54,7 @@ class ActionRecorder:
         *,
         tool: str,
         args: dict[str, Any],
+        policy: PolicyRef,
         log: ActionLog,
         clock: Clock,
         meter: CostMeter,
@@ -46,6 +64,7 @@ class ActionRecorder:
         self._action_id = new_action_id()
         self._tool = tool
         self._args = args
+        self._policy = policy
         self._log = log
         self._clock = clock
         self._meter = meter
@@ -69,7 +88,13 @@ class ActionRecorder:
     def verified(
         self: Self, checks: dict[str, Any], result: str, reason: str | None = None
     ) -> None:
-        row: dict[str, Any] = {"checks": checks, "result": result}
+        row: dict[str, Any] = {
+            "policy_id": self._policy.policy_id,
+            "policy_version": self._policy.version,
+            "policy_hash": self._policy.content_hash,
+            "checks": checks,
+            "result": result,
+        }
         if reason is not None:
             row["reason"] = reason
         self._emit("verified", row)
@@ -146,6 +171,7 @@ class Rejection:
 class GatedAction[T]:
     """What :func:`run_gated` needs to know about one confirm or cancel.
 
+    ``policy_request`` builds what the policy decides on, afresh for each evaluation.
     ``execute`` hands ``subject`` and the claimed key to the provider. ``recheck``, when set,
     runs after approval and returns the subject to use instead, or a rejection.
     ``on_recalled``, when set, sees the booking a key already produced. It returns None to
@@ -156,6 +182,7 @@ class GatedAction[T]:
     key: str
     provider_name: str
     checks: dict[str, Any]
+    policy_request: Callable[[], PolicyRequest]
     gate: ConfirmationRequest | Rejection
     subject: T
     execute: Callable[[T, str], Awaitable[Booking]]
@@ -170,10 +197,11 @@ async def run_gated[T](
     *,
     recorder: ActionRecorder,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
 ) -> dict[str, Any]:
-    """Claim, gate, execute and finalize one action. Returns the tool's result.
+    """Claim, apply policy, gate, execute and finalize one action. Returns the tool's result.
 
     Only the call that created the claim releases it, and only if the provider has not
     returned: after that a retry must recall the booking or stay blocked, never execute again.
@@ -186,6 +214,7 @@ async def run_gated[T](
             claim.booking_id,
             recorder=recorder,
             store=store,
+            policy=policy,
             channel=channel,
             clock=clock,
             claimed_ns=claimed_ns,
@@ -206,17 +235,9 @@ async def run_gated[T](
             )
             return recorder.outcome("in_progress", {"reason": "concurrent claim"})
 
-        confirmation = await channel.request(action.gate)
-        checks = {**action.checks, "confirmation": confirmation.model_dump(mode="json")}
-        if not confirmation.approved:
-            return _reject(recorder, checks, Rejection("user declined"))
-
-        subject = action.subject
-        if action.recheck is not None:
-            rechecked = await action.recheck()
-            if isinstance(rechecked, Rejection):
-                return _reject(recorder, checks, rechecked)
-            subject = rechecked
+        checks, subject = await _authorize(action, action.gate, policy=policy, channel=channel)
+        if isinstance(subject, Rejection):
+            return _reject(recorder, checks, subject)
 
         recorder.verified(checks, "ok")
         try:
@@ -245,12 +266,50 @@ async def run_gated[T](
             _release(action, store)
 
 
+async def _authorize[T](
+    action: GatedAction[T],
+    gate: ConfirmationRequest,
+    *,
+    policy: PolicyPort,
+    channel: ConfirmationChannel,
+) -> tuple[dict[str, Any], T | Rejection]:
+    """Put the action to the policy, then the human, then the policy again.
+
+    The second evaluation sees what changed while the prompt was open, such as another ride
+    booked under the same daily cap. Returns the checks made, and what to execute on or why not.
+    """
+    decision = policy.evaluate(action.policy_request())
+    checks = {**action.checks, "policy": decision.model_dump(mode="json")}
+    if decision.decision == "deny":
+        return checks, Rejection(f"policy denied: {', '.join(decision.reasons)}")
+    if decision.decision == "escalate":
+        reasons = "; ".join(_REASON_TEXT[reason] for reason in decision.reasons)
+        gate = gate.model_copy(update={"summary": f"{gate.summary}\nPolicy: {reasons}"})
+
+    confirmation = await channel.request(gate)
+    checks["confirmation"] = confirmation.model_dump(mode="json")
+    if not confirmation.approved:
+        return checks, Rejection("user declined")
+    subject = action.subject if action.recheck is None else await action.recheck()
+    if isinstance(subject, Rejection):
+        return checks, subject
+
+    latest = policy.evaluate(action.policy_request())
+    if latest.decision != "allow" and latest != decision:  # not what the human approved
+        return checks, Rejection(
+            f"policy changed: {', '.join(latest.reasons)}",
+            {"policy_recheck": latest.model_dump(mode="json")},
+        )
+    return checks, subject
+
+
 async def _recall[T](
     action: GatedAction[T],
     booking_id: str,
     *,
     recorder: ActionRecorder,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     claimed_ns: int,
@@ -268,6 +327,7 @@ async def _recall[T](
                 replace(action, key=new_key),
                 recorder=recorder,
                 store=store,
+                policy=policy,
                 channel=channel,
                 clock=clock,
             )

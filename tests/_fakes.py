@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from agentic_cab.adapters.action_log import JSONLActionLog
-from agentic_cab.core.ports import Clock, ConfirmationRequest, ConfirmationResult
+from agentic_cab.core.ports import (
+    Clock,
+    ConfirmationRequest,
+    ConfirmationResult,
+    PolicyDecision,
+    PolicyRef,
+    PolicyRequest,
+)
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -63,6 +70,25 @@ class CapturingChannel:
         return ConfirmationResult(
             approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
         )
+
+
+def _allow(_request: PolicyRequest) -> PolicyDecision:
+    return PolicyDecision(decision="allow")
+
+
+class StubPolicy:
+    """PolicyPort fake: `decide` answers every request, rides and cancels alike."""
+
+    ref = PolicyRef(policy_id="test-policy", version=7, content_hash="test-hash")
+
+    def __init__(self, decide: Callable[[PolicyRequest], PolicyDecision] = _allow) -> None:
+        self._decide = decide
+
+    def evaluate(self, request: PolicyRequest) -> PolicyDecision:
+        return self._decide(request)
+
+
+ALLOW_ALL = StubPolicy()
 
 
 class LogFailingOnExecuted(JSONLActionLog):

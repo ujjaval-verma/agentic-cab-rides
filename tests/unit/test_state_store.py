@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -229,6 +229,53 @@ def test_update_booking_status_without_expected_is_unconditional(store: SqliteSt
     assert got is not None  # noqa: S101 pytest assertion
     assert got.status is BookingStatus.MATCHED  # noqa: S101 pytest assertion
     assert len(_event_rows(store, "B1")) == 1  # noqa: S101 pytest assertion
+
+
+def test_booked_cents_since_sums_the_days_standing_bookings(store: SqliteStateStore) -> None:
+    # Far from the real date, so a sum dated by the wall clock would fail.
+    midnight = datetime(2031, 3, 2, tzinfo=UTC)
+    this_morning = midnight + timedelta(hours=9)
+    yesterday = midnight - timedelta(seconds=1)
+    # 01:00 at UTC+2 is still yesterday in UTC, though its text sorts after midnight.
+    yesterday_elsewhere = datetime(2031, 3, 2, 1, tzinfo=timezone(timedelta(hours=2)))
+
+    def book(
+        cents: int,
+        *,
+        prepared: datetime = this_morning,
+        consumed: datetime | None = this_morning,
+        status: BookingStatus = BookingStatus.REQUESTED,
+        currency: str = "USD",
+    ) -> None:
+        option = _opt().model_copy(update={"price": Money(amount_cents=cents, currency=currency)})
+        draft_id = f"D{cents}"
+        store.put_draft(_draft(draft_id).model_copy(update={"created_at": prepared}))
+        store.put_booking(
+            Booking(
+                booking_id=f"B{cents}",
+                draft_id=draft_id,
+                status=status,
+                provider="uber-sim",
+                summary=option,
+            )
+        )
+        if consumed is not None:
+            store.consume_draft(draft_id, at=consumed)
+
+    assert store.booked_cents_since(midnight, "USD") == 0  # noqa: S101 pytest assertion
+
+    book(1)
+    book(2, status=BookingStatus.COMPLETED)
+    book(4, prepared=yesterday, consumed=midnight)
+    book(8, consumed=None)  # confirm failed before consuming the draft
+    book(16, status=BookingStatus.CANCELLED)
+    book(32, status=BookingStatus.FAILED)
+    book(64, prepared=yesterday, consumed=yesterday)
+    book(128, prepared=yesterday, consumed=None)
+    book(256, consumed=yesterday_elsewhere)
+    book(512, currency="EUR")
+
+    assert store.booked_cents_since(midnight, "USD") == 1 + 2 + 4 + 8  # noqa: S101 pytest assertion
 
 
 def test_schema_apply_is_idempotent(store: SqliteStateStore) -> None:

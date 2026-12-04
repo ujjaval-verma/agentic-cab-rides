@@ -25,7 +25,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import ALLOW_ALL, seed_stops
 
 
 def _call(cost_microcents: int, *, input_tokens: int = 10, output_tokens: int = 5) -> LLMCall:
@@ -83,6 +83,7 @@ async def _book(sim, store, log, clock, meter) -> str:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -112,6 +113,7 @@ async def test_confirm_happy_path_carries_cost_fields(harness) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -138,6 +140,7 @@ async def test_cancel_happy_path_carries_cost_fields(harness) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -174,6 +177,7 @@ async def test_confirm_provider_raises_still_carries_cost_fields(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,
@@ -225,6 +229,7 @@ async def test_cancel_provider_raises_still_carries_cost_fields(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,
@@ -256,6 +261,7 @@ async def test_empty_drain_emits_empty_list_and_zero_total(harness) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -308,6 +314,7 @@ async def test_second_gated_action_sees_only_calls_since_previous_drain(harness)
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -327,6 +334,7 @@ async def test_second_gated_action_sees_only_calls_since_previous_drain(harness)
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch2,
         clock=clock,
         meter=meter,

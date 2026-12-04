@@ -144,7 +144,12 @@ class UberSimAdapter:
                 price=surged,
                 eta_seconds=180,
                 when=None,
-                details=RideOptionDetails(vehicle_class=vc, capacity=_CAPACITY[vc], route=route),
+                details=RideOptionDetails(
+                    vehicle_class=vc,
+                    capacity=_CAPACITY[vc],
+                    route=route,
+                    surge_multiplier=surge_mult,
+                ),
                 provider_metadata={"distance_km": round(km, 3)},
                 expires_at=now + timedelta(minutes=5),
             )

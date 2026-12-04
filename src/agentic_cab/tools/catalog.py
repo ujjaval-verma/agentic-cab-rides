@@ -30,6 +30,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     CostMeter,
     GeocoderPort,
+    PolicyPort,
     StateStore,
 )
 from agentic_cab.tools.cancel import DESCRIPTION as CANCEL_DESCRIPTION
@@ -66,6 +67,7 @@ class HandlerDeps:
     store: StateStore
     log: ActionLog
     clock: Clock
+    policy: PolicyPort
     channel: ConfirmationChannel
     geocoder: GeocoderPort
     geocodes: GeocodeLedger
@@ -135,6 +137,7 @@ def _confirm_handler(d: HandlerDeps) -> ToolHandler:
         return await confirm_booking(
             ConfirmArgs(**a),
             store=d.store,
+            policy=d.policy,
             channel=d.channel,
             provider=d.sim,
             log=d.log,
@@ -152,6 +155,7 @@ def _cancel_handler(d: HandlerDeps) -> ToolHandler:
         return await cancel_booking(
             CancelArgs(**a),
             store=d.store,
+            policy=d.policy,
             channel=d.channel,
             provider=d.sim,
             log=d.log,
@@ -220,6 +224,7 @@ def build_handlers(
     store: StateStore,
     log: ActionLog,
     clock: Clock,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     geocoder: GeocoderPort,
     geocodes: GeocodeLedger,
@@ -233,6 +238,7 @@ def build_handlers(
         store=store,
         log=log,
         clock=clock,
+        policy=policy,
         channel=channel,
         geocoder=geocoder,
         geocodes=geocodes,

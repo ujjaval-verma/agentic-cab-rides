@@ -15,6 +15,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.ids import intent_hash, new_session_id, new_turn_id
 from agentic_cab.core.types import AddressRef, RideIntent, RideOptionDetails
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
+from tests._fakes import ALLOW_ALL
 
 
 def _addr(name: str, lat: float, lng: float) -> AddressRef:
@@ -76,6 +77,7 @@ async def test_active_prior_booking_without_nonce_returns_duplicate_intent(harne
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -92,6 +94,7 @@ async def test_active_prior_booking_without_nonce_returns_duplicate_intent(harne
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -123,6 +126,7 @@ async def test_active_prior_booking_with_nonce_proceeds(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -137,6 +141,7 @@ async def test_active_prior_booking_with_nonce_proceeds(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -167,6 +172,7 @@ async def test_terminal_prior_booking_lets_new_through(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -192,6 +198,7 @@ async def test_terminal_prior_booking_lets_new_through(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -223,6 +230,7 @@ async def test_duplicate_intent_log_shape_no_executed_row(harness, meter) -> Non
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -237,6 +245,7 @@ async def test_duplicate_intent_log_shape_no_executed_row(harness, meter) -> Non
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -300,6 +309,7 @@ async def test_recall_path_heals_null_intent_hash(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel_first,
         clock=clock,
         meter=meter,
@@ -332,6 +342,7 @@ async def test_recall_path_heals_null_intent_hash(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel_second,
         clock=clock,
         meter=meter,
@@ -376,6 +387,7 @@ async def test_decline_then_retry_proceeds(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=decline_channel,
         clock=clock,
         meter=meter,
@@ -392,6 +404,7 @@ async def test_decline_then_retry_proceeds(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=approve_channel,
         clock=clock,
         meter=meter,

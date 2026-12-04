@@ -678,7 +678,7 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
     from agentic_cab.tools.discover import discover_options
     from agentic_cab.tools.geocode_ledger import GeocodeLedger
     from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-    from tests._fakes import seed_stops
+    from tests._fakes import ALLOW_ALL, seed_stops
 
     fastapi_app = _new_app(tmp_path)
     async with _async_client(fastapi_app) as client:
@@ -717,6 +717,7 @@ async def test_full_confirm_flow_logs_principal_and_never_the_token(
                 provider=state.sim,
                 store=store,
                 log=log,
+                policy=ALLOW_ALL,
                 channel=state.channel,
                 clock=clock,
                 meter=meter,  # type: ignore[arg-type]

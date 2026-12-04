@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -13,11 +14,22 @@ from structlog.testing import capture_logs
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.adapters.policy.yaml_policy import YamlPolicy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
+from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.core.fingerprint import fingerprint
 from agentic_cab.core.ids import new_draft_id
-from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
+from agentic_cab.core.ports import (
+    ConfirmationRequest,
+    ConfirmationResult,
+    GeoPoint,
+    PolicyDecision,
+    PolicyPort,
+    PolicyReason,
+    PolicyRequest,
+    RidePolicyRequest,
+)
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
@@ -39,7 +51,13 @@ from agentic_cab.tools.confirm import (
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import CapturingChannel, LogFailingOnExecuted, seed_stops
+from tests._fakes import (
+    ALLOW_ALL,
+    CapturingChannel,
+    LogFailingOnExecuted,
+    StubPolicy,
+    seed_stops,
+)
 
 
 @pytest.fixture
@@ -52,10 +70,10 @@ def harness(tmp_path: Path):
     return store, log, clock, sim
 
 
-async def _prepare(sim, store, log, clock) -> str:
+async def _prepare(sim, store, log, clock, *, party_size: int = 1) -> str:
     geocodes = GeocodeLedger()
     d_result = await discover_options(
-        seed_stops(geocodes),
+        seed_stops(geocodes, party_size=party_size),
         provider=sim,
         ledger=geocodes,
         log=log,
@@ -86,6 +104,7 @@ async def test_happy_path_emits_4_rows_in_order(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -109,6 +128,7 @@ async def test_verified_row_records_approver_id_and_channel(harness, meter) -> N
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -141,6 +161,7 @@ async def test_fingerprint_mismatch_short_circuits(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -167,6 +188,7 @@ async def test_consumed_draft_rejected(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -203,6 +225,7 @@ async def test_idempotency_replay_short_circuits_second_provider_call(harness, m
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -242,6 +265,7 @@ async def test_provider_exception_closes_log_with_outcome(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,
@@ -266,13 +290,14 @@ async def test_provider_exception_closes_log_with_outcome(
     assert "12 Elm St" not in log._path("S").read_text()  # noqa: S101 pytest assertion
 
 
-async def _confirm(harness, meter, draft_id: str, channel) -> dict:
+async def _confirm(harness, meter, draft_id: str, channel, policy: PolicyPort = ALLOW_ALL) -> dict:
     store, log, clock, sim = harness
     return await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
         provider=sim,
         store=store,
         log=log,
+        policy=policy,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -419,6 +444,7 @@ async def _fail_confirm_then_cancel(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=CapturingChannel(clock),
         clock=clock,
         meter=meter,
@@ -533,6 +559,7 @@ async def test_booking_is_saved_before_the_executed_row(harness, tmp_path: Path,
             provider=sim,
             store=store,
             log=LogFailingOnExecuted(log_dir=tmp_path / "logs"),
+            policy=ALLOW_ALL,
             channel=CapturingChannel(clock),
             clock=clock,
             meter=meter,
@@ -565,6 +592,7 @@ async def test_provider_receives_the_verified_draft_not_a_re_read(harness, meter
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=TamperingChannel(clock),
         clock=clock,
         meter=meter,
@@ -601,6 +629,7 @@ async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=CapturingChannel(),
         clock=clock,
         meter=meter,
@@ -698,6 +727,7 @@ async def test_confirm_request_summary_shows_route_time_party_and_price(harness,
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -743,6 +773,7 @@ async def test_forged_intent_draft_never_reaches_gate(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -788,6 +819,7 @@ async def test_ride_draft_without_route_fails_closed(harness, meter, monkeypatch
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -881,6 +913,7 @@ async def test_retry_after_synthetic_failure_reuses_idempotency_key(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,
@@ -897,6 +930,7 @@ async def test_retry_after_synthetic_failure_reuses_idempotency_key(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,
@@ -951,6 +985,7 @@ async def test_price_drift_is_zero_with_no_surge(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -960,6 +995,221 @@ async def test_price_drift_is_zero_with_no_surge(harness, meter) -> None:
     rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
     verified = next(r for r in rows if r["kind"] == "verified")
     assert verified["checks"]["requote_price_drift_cents"] == 0  # noqa: S101 pytest assertion
+
+
+def _must_not_evaluate(_request: PolicyRequest) -> PolicyDecision:
+    raise AssertionError("policy must not be evaluated")
+
+
+@pytest.mark.asyncio
+async def test_denied_ride_is_rejected_before_the_gate_and_can_be_retried(harness, meter) -> None:
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+    denial = PolicyDecision(
+        decision="deny", reasons=(PolicyReason.OVER_RIDE_CAP, PolicyReason.OVER_SURGE_CAP)
+    )
+
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        denied = await _confirm(harness, meter, draft_id, channel, StubPolicy(lambda _r: denial))
+        assert provider_confirm.call_count == 0  # noqa: S101 pytest assertion
+
+    assert denied["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert denied["reason"] == "policy denied: over_ride_cap, over_surge_cap"  # noqa: S101 pytest assertion
+    assert channel.captured == []  # noqa: S101 pytest assertion
+    rows = _confirm_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["policy"] == {  # noqa: S101 pytest assertion
+        "decision": "deny",
+        "reasons": ["over_ride_cap", "over_surge_cap"],
+    }
+
+    assert (await _confirm(harness, meter, draft_id, channel))["status"] == "confirmed"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_price_changed_confirm_is_never_evaluated(harness, meter) -> None:
+    store, log, clock, _ = harness
+    surge = SurgeCurve(
+        base_multiplier=Decimal("1"),
+        peak_multiplier=Decimal("3"),
+        peak_start=datetime(2026, 5, 18, tzinfo=UTC),
+        peak_duration_min=1,
+        force_surge_on_confirm=True,
+    )
+    sim = UberSimAdapter(clock=clock, rng_seed=1, surge_curve=surge)
+    draft_id = await _prepare(sim, store, log, clock)
+
+    result = await _confirm(
+        (store, log, clock, sim),
+        meter,
+        draft_id,
+        CapturingChannel(clock),
+        StubPolicy(_must_not_evaluate),
+    )
+
+    assert result["status"] == "price_changed"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_replay_returns_the_booking_whatever_the_policy_now_says(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+    with monkeypatch.context() as m:  # as if the process died before closing the draft
+        m.setattr(store, "consume_draft", lambda *_args, **_kwargs: True)
+        m.setattr(store, "set_booking_intent_hash", lambda *_args: None)
+        booked = await _confirm(harness, meter, draft_id, channel)
+
+    replayed = await _confirm(harness, meter, draft_id, channel, StubPolicy(_must_not_evaluate))
+
+    assert replayed["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert replayed["booking_id"] == booked["booking_id"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_policy_failure_stops_the_ride_and_releases_the_claim(harness, meter) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+
+    with pytest.raises(AssertionError, match="must not be evaluated"):
+        await _confirm(harness, meter, draft_id, channel, StubPolicy(_must_not_evaluate))
+
+    assert channel.captured == []  # noqa: S101 pytest assertion
+    assert [r["kind"] for r in _confirm_rows(log)] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert (await _confirm(harness, meter, draft_id, channel))["status"] == "confirmed"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_policy_sees_the_fingerprinted_option_and_the_days_spend(harness, meter) -> None:
+    store, log, clock, sim = harness
+    channel = CapturingChannel(clock)
+    first_id = await _prepare(sim, store, log, clock)
+    await _confirm(harness, meter, first_id, channel)
+    second_id = await _prepare(sim, store, log, clock, party_size=2)
+    seen: list[PolicyRequest] = []
+
+    def record(request: PolicyRequest) -> PolicyDecision:
+        seen.append(request)
+        return PolicyDecision(decision="allow")
+
+    await _confirm(harness, meter, second_id, channel, StubPolicy(record))
+
+    first, second = store.get_draft(first_id), store.get_draft(second_id)
+    assert seen[0] == RidePolicyRequest(  # noqa: S101 pytest assertion
+        price=second.option_snapshot.price,
+        spent_today_cents=first.option_snapshot.price.amount_cents,
+        pickup_at=clock.now(),
+        surge_multiplier=Decimal("1"),
+        pickup=GeoPoint(lat=37.7749, lng=-122.4194),
+        dropoff=GeoPoint(lat=37.7849, lng=-122.4094),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "status"), [("approve", "confirmed"), ("decline", "rejected")])
+async def test_escalated_ride_shows_the_human_every_reason(
+    harness, meter, answer: str, status: str
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    shown: list[str] = []
+
+    class RecordingChannel(ScriptedConfirmationChannel):
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            shown.append(req.summary)
+            return await super().request(req)
+
+    channel = RecordingChannel(script=[{"match": "Policy:", "action": answer}], clock=clock)
+    escalation = PolicyDecision(decision="escalate", reasons=tuple(PolicyReason))
+
+    result = await _confirm(harness, meter, draft_id, channel, StubPolicy(lambda _r: escalation))
+
+    assert result["status"] == status  # noqa: S101 pytest assertion
+    assert len(store.list_active_bookings()) == (status == "confirmed")  # noqa: S101 pytest assertion
+    draft = store.get_draft(draft_id)
+    policy_line = (
+        "Policy: over the per-ride spend cap; over the daily spend cap; surge is above the cap;"
+        " outside the allowed hours; outside the service area; not in the policy's currency"
+    )
+    assert shown == [f"{confirm_summary(draft.option_snapshot)}\n{policy_line}"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_two_open_prompts_cannot_exceed_the_daily_cap_together(harness, meter) -> None:
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+
+    class HeldChannel(CapturingChannel):
+        def __init__(self) -> None:
+            super().__init__(clock)
+            self.opened = asyncio.Event()
+            self.answer = asyncio.Event()
+
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            self.opened.set()
+            await self.answer.wait()
+            return await super().request(req)
+
+    draft_ids = [await _prepare(sim, store, log, clock, party_size=n) for n in (1, 2)]
+    prices = [store.get_draft(d).option_snapshot.price.amount_cents for d in draft_ids]
+    policy = YamlPolicy(
+        {
+            "policy_id": "daily",
+            "version": 1,
+            "currency": "USD",
+            "rules": {"daily_spend_cap": {"max_cents": sum(prices) - 1}},
+        }
+    )
+    channels = [HeldChannel(), HeldChannel()]
+
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        tasks = [
+            asyncio.create_task(_confirm(harness, meter, draft_id, channel, policy))
+            for draft_id, channel in zip(draft_ids, channels, strict=True)
+        ]
+        for channel in channels:
+            await asyncio.wait_for(channel.opened.wait(), timeout=5)
+        results = []
+        for channel, task in zip(channels, tasks, strict=True):
+            channel.answer.set()
+            results.append(await task)
+
+    assert [r["status"] for r in results] == ["confirmed", "rejected"]  # noqa: S101 pytest assertion
+    assert results[1]["reason"] == "policy changed: over_daily_cap"  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_escalation_the_human_never_saw_stops_the_ride(harness, meter) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+    decisions = [
+        PolicyDecision(decision="allow"),
+        PolicyDecision(decision="escalate", reasons=(PolicyReason.OUTSIDE_TIME_WINDOW,)),
+    ]
+
+    result = await _confirm(
+        harness, meter, draft_id, channel, StubPolicy(lambda _r: decisions.pop(0))
+    )
+
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    rows = _confirm_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["policy"]["decision"] == "allow"  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["policy_recheck"] == {  # noqa: S101 pytest assertion
+        "decision": "escalate",
+        "reasons": ["outside_time_window"],
+    }
 
 
 _ROUTE_WHEN = datetime(2026, 5, 19, 12, 30, tzinfo=UTC)
@@ -1074,6 +1324,7 @@ async def test_tampered_intent_row_rejected_before_claim_and_gate(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=ch,
             clock=clock,
             meter=meter,

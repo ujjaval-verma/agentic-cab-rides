@@ -35,7 +35,7 @@ from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
 from agentic_cab.tools.track import TrackArgs, track_booking
-from tests._fakes import seed_stops
+from tests._fakes import ALLOW_ALL, seed_stops
 
 # ---------------------------------------------------------------------------
 # Stub provider for track_booking test
@@ -132,6 +132,7 @@ async def test_every_row_kind_carries_tool_field_confirm(tmp_path: Path, meter) 
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,

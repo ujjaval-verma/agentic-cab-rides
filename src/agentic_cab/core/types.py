@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
 
@@ -102,6 +103,9 @@ class RideOptionDetails(BaseModel):
     # None keeps legacy construction sites and stored Booking.summary rows loadable;
     # confirm_booking fails closed on a ride draft without a route.
     route: RideRoute | None = None
+    # The multiplier already applied to the option's price. None means unknown, which a
+    # policy with a surge cap treats as a violation.
+    surge_multiplier: Decimal | None = None
 
 
 class AppointmentOptionDetails(BaseModel):

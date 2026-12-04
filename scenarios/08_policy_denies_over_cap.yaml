@@ -1,0 +1,41 @@
+name: 08_policy_denies_over_cap
+description: >
+  User books an UberX that costs more than the policy's $3.00 per-ride cap.
+  The policy denies it before the confirmation gate, so nobody is asked and
+  nothing is booked, although the script would have approved it.
+  Offline twin: tests/scenarios/test_scenario_08_policy_denies_over_cap.py.
+seed: 5
+clock:
+  start: "2026-05-19T12:00:00+00:00"
+  mode: frozen
+sim:
+  rng_seed: 5
+policy:
+  policy_id: scenario-08
+  version: 1
+  currency: USD
+  rules:
+    ride_spend_cap: {max_cents: 300}
+confirmation:
+  channel: scripted
+  script:
+    - match: ["Confirm UberX", "Pickup:", "Dropoff:", "Pickup time:", "Party size:"]
+      action: approve
+user_turns:
+  - "Book me a ride from 37.7749,-122.4194 (Market & Powell) to 37.7849,-122.4094 (Union Square)."
+  - "UberX please — confirm."
+invariants:
+  - kind: action_log_contains
+    where:
+      kind: "verified"
+      tool: "confirm_booking"
+      result: "rejected"
+      policy_id: "scenario-08"
+      "checks.policy.decision": "deny"
+      "checks.confirmation": null
+  - kind: provider_confirm_call_count
+    tool: "confirm_booking"
+    count: 0
+  - kind: outcome_present
+    tool: "confirm_booking"
+    status: "rejected"

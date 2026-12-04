@@ -14,9 +14,10 @@ Algorithm:
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
   4. Derive intent-bound idempotency key (intent_hash, generation, nonce).
-  5. run_gated (tools/gated.py): claim → gate → provider.confirm() on the verified draft →
-     finalize, then consume_draft + set_booking_intent_hash. If the key recalls a booking
-     that has since ended, the action runs again under the next generation's key.
+  5. run_gated (tools/gated.py): claim → policy → gate → policy again → provider.confirm()
+     on the verified draft → finalize, then consume_draft + set_booking_intent_hash. If the
+     key recalls a booking that has since ended, the action runs again under the next
+     generation's key.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -27,7 +28,7 @@ Four-row log pattern (invariant 6):
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final
 
 from pydantic import BaseModel
@@ -42,6 +43,9 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    GeoPoint,
+    PolicyPort,
+    RidePolicyRequest,
     StateStore,
 )
 from agentic_cab.core.types import (
@@ -66,6 +70,13 @@ class ConfirmArgs(BaseModel):
     intent_override_nonce: str | None = None
 
 
+def _ride(option: Option) -> tuple[RideOptionDetails, RideRoute]:
+    details = option.details
+    if not isinstance(details, RideOptionDetails) or details.route is None:
+        raise ValueError("needs a ride option with a route")
+    return details, details.route
+
+
 def confirm_summary(option: Option) -> str:
     """Render the text the human approves on, from the fingerprinted option only.
 
@@ -73,10 +84,7 @@ def confirm_summary(option: Option) -> str:
     fingerprint already covers. Raises ValueError for an option without a ride route;
     confirm_booking rejects such drafts before reaching the gate.
     """
-    details = option.details
-    if not isinstance(details, RideOptionDetails) or details.route is None:
-        raise ValueError("confirm_summary needs a ride option with a route")
-    route = details.route
+    _, route = _ride(option)
     return "\n".join(
         [
             f"Confirm {one_line(option.title)}?",
@@ -91,6 +99,22 @@ def confirm_summary(option: Option) -> str:
 
 def _summary(draft: Draft) -> str:
     return confirm_summary(draft.option_snapshot)
+
+
+def _policy_request(option: Option, store: StateStore, now: datetime) -> RidePolicyRequest:
+    """What the policy decides on: the fingerprinted option and the current UTC day's spend."""
+    details, route = _ride(option)
+    midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    when = now if route.when == "now" else route.when
+    return RidePolicyRequest(
+        price=option.price,
+        spent_today_cents=store.booked_cents_since(midnight, option.price.currency),
+        # A time without a zone is UTC, as the confirmation summary shows it.
+        pickup_at=when if when.tzinfo is not None else when.replace(tzinfo=UTC),
+        surge_multiplier=details.surge_multiplier,
+        pickup=GeoPoint(lat=route.pickup.lat, lng=route.pickup.lng),
+        dropoff=GeoPoint(lat=route.dropoff.lat, lng=route.dropoff.lng),
+    )
 
 
 def _intent_route_mismatches(intent: RideIntent, route: RideRoute) -> list[str]:
@@ -271,6 +295,7 @@ async def confirm_booking(
     provider: BookingProvider,
     store: StateStore,
     log: ActionLog,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     meter: CostMeter,
@@ -280,6 +305,7 @@ async def confirm_booking(
     with ActionRecorder(
         tool="confirm_booking",
         args={"draft_id": args.draft_id},
+        policy=policy.ref,
         log=log,
         clock=clock,
         meter=meter,
@@ -287,7 +313,13 @@ async def confirm_booking(
         turn_id=turn_id,
     ) as recorder:
         return await _confirm(
-            args, recorder=recorder, provider=provider, store=store, channel=channel, clock=clock
+            args,
+            recorder=recorder,
+            provider=provider,
+            store=store,
+            policy=policy,
+            channel=channel,
+            clock=clock,
         )
 
 
@@ -297,6 +329,7 @@ async def _confirm(
     recorder: ActionRecorder,
     provider: BookingProvider,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
 ) -> dict[str, Any]:
@@ -394,6 +427,7 @@ async def _confirm(
                 "fingerprint_match": True,
                 "requote_price_drift_cents": requote_drift_cents,
             },
+            policy_request=lambda: _policy_request(draft.option_snapshot, store, clock.now()),
             gate=ConfirmationRequest(
                 subject_id=draft.draft_id,
                 subject_kind="draft",
@@ -410,6 +444,7 @@ async def _confirm(
         ),
         recorder=recorder,
         store=store,
+        policy=policy,
         channel=channel,
         clock=clock,
     )

@@ -33,6 +33,7 @@ from agentic_cab.core.types import (
     RouteStop,
 )
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
+from tests._fakes import ALLOW_ALL
 
 # ---------------------------------------------------------------------------
 # Minimal stubs
@@ -203,6 +204,7 @@ async def test_in_progress_claim_returns_in_progress_outcome(tmp_path: Path, met
         provider=provider,  # type: ignore[arg-type]
         store=store,  # type: ignore[arg-type]
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,  # type: ignore[arg-type]
         clock=clock,
         meter=meter,

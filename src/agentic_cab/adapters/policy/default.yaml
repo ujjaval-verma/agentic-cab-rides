@@ -1,0 +1,12 @@
+# The policy in force unless a scenario brings its own. Bump `version` on every change.
+# Format: docs/ARCHITECTURE.md.
+policy_id: default
+version: 1
+currency: USD
+rules:
+  ride_spend_cap:
+    max_cents: 50000
+  daily_spend_cap:
+    max_cents: 100000
+  surge_cap:
+    max_multiplier: 4.0

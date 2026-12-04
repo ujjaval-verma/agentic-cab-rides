@@ -632,6 +632,7 @@ def create_app(
             store=deps.store,
             log=bus_log,  # type: ignore[arg-type]
             clock=clock,
+            policy=deps.policy,
             channel=channel,
             geocoder=deps.geocoder,
             geocodes=state.geocodes,

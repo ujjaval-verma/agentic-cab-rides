@@ -192,6 +192,7 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 |------|------|----------------|----------------------|
 | `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise). `confirm` takes the `Draft`; `track`, `cancel` and `quote_cancel_fee` take the `Booking`. Providers persist nothing: the tools load and save drafts and bookings. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
 | `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
+| `PolicyPort` | `core/ports.py` | Decides whether an action may be put to the human: `allow`, `deny` or `escalate`, with reason codes. It can stop a prompt but never approve. `ref` identifies the policy in force. See "Policy" below. | `YamlPolicy` |
 | `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row per session close (outside the per-action contract). PII redacted at the boundary. | `JSONLActionLog` |
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
 | `Clock` | `core/ports.py` | Now-source plus a monotonic counter (`monotonic_ns`) for call-latency timing. Real time in interactive mode, frozen/deterministic in scenario mode. | `SystemClock`, `FrozenClock` |
@@ -299,7 +300,8 @@ The gated tool is where most invariants compose. The algorithm
    fixed labelled lines: `Pickup:` and `Dropoff:` (formatted text and
    coordinates), `Pickup time:`, `Party size:`, `Price:`. Control and
    line-separator characters in interpolated text become spaces, so injected
-   text cannot forge a labelled line. After the `executed` row, confirm calls
+   text cannot forge a labelled line. If the policy escalates the ride, `run_gated`
+   adds a last `Policy:` line of fixed text. After the `executed` row, confirm calls
    `store.consume_draft` and `store.set_booking_intent_hash`. A recall writes the
    intent hash again, in case the first call failed before reaching it. If the
    recalled booking has since ended (cancelled, completed or failed), writing the
@@ -327,18 +329,22 @@ Both gated tools run inside an `ActionRecorder` and finish in
 2. If the tool passed a `Rejection`, reject. This comes before the next step so that
    cancelling a cancelled ride always says so, even if an unfinished claim exists.
 3. If another call holds the claim, return `in_progress`: no prompt, no provider call.
-4. `channel.request(...)`. Reject on decline.
-5. The tool's post-approval check, if any. Reject if it fails.
-6. Log `verified(ok)` and call the provider.
-7. `store.put_booking`, `store.finalize_idempotency`, then the `executed` row. Saving
+4. `policy.evaluate(...)`. Reject on `deny`, with no prompt.
+5. `channel.request(...)`. Reject on decline.
+6. The tool's post-approval check, if any. Reject if it fails.
+7. `policy.evaluate(...)` again, because spend can change while the prompt is open.
+   Reject unless the result is `allow` or the same one the human was prompted under.
+8. Log `verified(ok)` and call the provider.
+9. `store.put_booking`, `store.finalize_idempotency`, then the `executed` row. Saving
    first means a later failure never loses a ride the provider has booked.
-8. The tool's follow-up writes.
+10. The tool's follow-up writes.
 
 Only the call that created a claim releases it, and never after the provider has
 returned:
 
 | What happened | Claim | A retry with the same key |
 |---------------|-------|---------------------------|
+| Policy denied, before or after the prompt, or raised | Released | Is evaluated again, and prompts if the policy now permits it |
 | User declined, or the post-approval check failed | Released | Prompts again |
 | Gate raised, or the task was cancelled while it was open | Released | Prompts again |
 | Provider call raised or was cancelled | Released | Prompts again and sends the provider the same key |
@@ -372,10 +378,47 @@ string collapsed to one line. A snapshot without a ride route (legacy rows,
 non-ride details) shows a single `Route: unavailable` line instead and still goes
 through the gate: rejecting would leave a real booking the user could never cancel.
 
+### Policy
+
+`adapters/policy/default.yaml` is the policy for every surface. A scenario YAML can
+replace it with an inline `policy:` mapping (scenario `08_policy_denies_over_cap`).
+An invalid policy fails at startup. The format, with every rule:
+
+```yaml
+policy_id: example
+version: 1
+currency: USD          # a ride priced in any other currency is denied
+rules:                 # each rule is optional
+  ride_spend_cap: {max_cents: 50000}
+  daily_spend_cap: {max_cents: 100000, on_violation: escalate}
+  surge_cap: {max_multiplier: 4.0}
+  time_window: {start: "06:00", end: "22:00"}
+  geofence: {min_lat: 37.6, max_lat: 37.9, min_lng: -122.6, max_lng: -122.3}
+```
+
+- **`on_violation`** is `deny` (the default) or `escalate`. One deny outranks any escalate.
+- **`escalate`** means the human is still asked, and the prompt ends with a `Policy:` line
+  giving the reasons. Nothing is approved automatically.
+- **Cancels** go through the port but are always allowed: the rules limit new rides, and
+  blocking a cancel would leave the user with a ride they cannot get out of.
+- **`daily_spend_cap`** covers the whole instance for the current UTC day. Cancelled and
+  failed rides do not count.
+- **`surge_cap`** is also violated when the option has no surge multiplier.
+- **`time_window`** applies to the pickup time in UTC. `end` is exclusive, and the window
+  may wrap midnight. Quote the times, or YAML reads `22:00` as a number.
+- **`geofence`** must contain both stops.
+
 ## Action log row shapes
 
 Per-session JSONL at `logs/<session_id>.jsonl`. Every gated action emits four
 rows linked by `action_id`; read-only tools emit `requested` + `outcome` only.
+
+Every `verified` row names the policy in force: `policy_id`, `policy_version` and
+`policy_hash`, a SHA-256 of the parsed policy, so an edit shows even if `version` was not
+changed. `checks.policy` is the decision made before the prompt. It is absent when the
+policy was not evaluated: early rejections and replays. `checks.policy_recheck` appears
+only when the second evaluation rejected the action. A policy denial has no
+`checks.confirmation`, because nobody was asked.
 
 `verified.checks.confirmation` is the channel's `ConfirmationResult` verbatim.
 `channel` is one of `cli` / `web` / `scripted`; `approver_id` is a
@@ -391,8 +434,10 @@ identity.
 
 // verified
 {"ts":"...","action_id":"...","tool":"confirm_booking","kind":"verified",
+ "policy_id":"default","policy_version":1,"policy_hash":"...",
  "checks":{"draft_found":true,"fingerprint_match":true,
            "requote_price_drift_cents":0,
+           "policy":{"decision":"allow","reasons":[]},
            "confirmation":{"approved":true,"reason":"approved","approver":"cli-tty",
                            "approved_at":"...","approver_id":"<principal ULID>",
                            "channel":"cli"}},
@@ -478,8 +523,8 @@ latency is pure machine noise carrying no auditable signal, whereas token
 counts and cost are the artifact under audit even though they vary run to run.
 
 Outcome statuses emitted today (`outcome.status` in `confirm_booking` /
-`cancel_booking`): `confirmed` and `cancelled` (happy paths), `rejected` (gate
-decline, fingerprint mismatch, draft expiry, etc.), `price_changed`, `in_progress`
+`cancel_booking`): `confirmed` and `cancelled` (happy paths), `rejected` (policy
+denial, gate decline, fingerprint mismatch, draft expiry, etc.), `price_changed`, `in_progress`
 (claim exists but was never finalised — process crash or concurrent retry),
 `duplicate_intent`, `error` (the tool raised). `verified.result` uses a different vocabulary —
 `"ok"` / `"rejected"`; the two layers are intentionally distinct (verified

@@ -12,6 +12,7 @@ import pytest
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.adapters.policy.yaml_policy import YamlPolicy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.cancel_policy import quote_for_status
@@ -34,7 +35,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import LogFailingOnExecuted, seed_stops
+from tests._fakes import ALLOW_ALL, LogFailingOnExecuted, seed_stops
 
 
 @pytest.fixture
@@ -82,6 +83,7 @@ async def _book(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -104,6 +106,7 @@ async def test_cancel_happy_path_emits_four_rows(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -128,6 +131,7 @@ async def test_cancel_verified_row_records_approver_id_and_channel(harness, mete
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -153,6 +157,7 @@ async def test_cancel_declined_emits_three_rows_no_executed(harness, meter) -> N
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -188,6 +193,7 @@ async def test_cancel_unknown_booking(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=SpyChannel(),
         clock=clock,
         meter=meter,
@@ -212,6 +218,7 @@ async def test_cancel_already_cancelled_short_circuits(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -236,6 +243,7 @@ async def test_cancel_already_cancelled_short_circuits(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=CountingChannel(),
         clock=clock,
         meter=meter,
@@ -275,6 +283,7 @@ async def test_cancel_idempotency_replay(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -289,6 +298,7 @@ async def test_cancel_idempotency_replay(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -326,6 +336,7 @@ async def test_cancel_request_uses_subject_kind_booking(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=CapturingChannel(),
         clock=clock,
         meter=meter,
@@ -398,6 +409,7 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=OnceApproveChannel(),
         clock=clock,
         meter=meter,
@@ -458,6 +470,7 @@ async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=CapturingChannel(),
         clock=clock,
         meter=meter,
@@ -513,6 +526,7 @@ async def test_cancel_in_progress_rejects_without_raising(harness, meter) -> Non
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -548,6 +562,7 @@ async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -607,6 +622,7 @@ async def test_cancel_quote_change_during_gate_aborts_before_provider(harness, m
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=_ApproveAfterStatusMove(clock, store, BookingStatus.DRIVER_ARRIVING),
         clock=clock,
         meter=meter,
@@ -648,6 +664,7 @@ async def test_cancel_booking_gone_after_gate_rejects_and_releases_claim(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=_SpyChannel(clock),
         clock=clock,
         meter=meter,
@@ -671,12 +688,47 @@ async def _cancel(harness, meter, booking_id: str, channel) -> dict:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
         session_id="S",
         turn_id="T2",
     )
+
+
+@pytest.mark.asyncio
+async def test_cancel_still_prompts_under_a_policy_that_denies_every_ride(harness, meter) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    channel = _SpyChannel(clock)
+    policy = YamlPolicy(
+        {
+            "policy_id": "no-rides",
+            "version": 1,
+            "currency": "USD",
+            "rules": {"ride_spend_cap": {"max_cents": 0}},
+        }
+    )
+
+    result = await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        policy=policy,
+        channel=channel,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+    )
+
+    assert result["status"] == "cancelled"  # noqa: S101 pytest assertion
+    assert channel.calls == 1  # noqa: S101 pytest assertion
+    [verified] = [r for r in _cancel_rows(log) if r["kind"] == "verified"]
+    assert verified["policy_id"] == "no-rides"  # noqa: S101 pytest assertion
+    assert verified["checks"]["policy"] == {"decision": "allow", "reasons": []}  # noqa: S101 pytest assertion
 
 
 def _cancel_rows(log: JSONLActionLog) -> list[dict]:
@@ -830,6 +882,7 @@ async def test_cancelled_booking_is_saved_before_the_executed_row(
             provider=sim,
             store=store,
             log=LogFailingOnExecuted(log_dir=tmp_path / "logs"),
+            policy=ALLOW_ALL,
             channel=_SpyChannel(clock),
             clock=clock,
             meter=meter,
@@ -921,6 +974,7 @@ async def test_cancel_key_and_fingerprint_are_byte_identical(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -965,6 +1019,7 @@ async def test_cancel_gate_summary_shows_route_from_booking_snapshot(harness, me
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -999,6 +1054,7 @@ async def test_cancel_without_route_still_prompts_and_cancels(harness, meter) ->
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,

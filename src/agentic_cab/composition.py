@@ -48,6 +48,7 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
+from agentic_cab.adapters.policy.yaml_policy import DEFAULT_POLICY_PATH, YamlPolicy, load_policy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
@@ -63,6 +64,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     CostMeter,
     GeocoderPort,
+    PolicyPort,
     StateStore,
 )
 from agentic_cab.core.settings import RuntimeSettings
@@ -135,6 +137,7 @@ def _runtime(
     store: StateStore,
     log: ActionLog,
     sim: BookingProvider,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     geocoder: GeocoderPort,
 ) -> Runtime:
@@ -146,6 +149,7 @@ def _runtime(
         store=store,
         log=log,
         clock=clock,
+        policy=policy,
         channel=channel,
         geocoder=geocoder,
         geocodes=geocodes,
@@ -177,6 +181,7 @@ def build_repl_runtime(
     `channel=None` means the production gate: a `CLIConfirmationChannel` with a
     fresh server-minted principal (never OS identity, invariant 8).
     """
+    policy = load_policy(DEFAULT_POLICY_PATH)
     for d in (settings.data_dir, settings.log_dir, settings.chat_dir):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -196,6 +201,7 @@ def build_repl_runtime(
         store=store,
         log=JSONLActionLog(log_dir=settings.log_dir),
         sim=UberSimAdapter(clock=clock, rng_seed=_urandom_seed()),
+        policy=policy,
         channel=channel or CLIConfirmationChannel(clock=clock, principal_id=new_principal_id()),
         geocoder=geocoder,
     )
@@ -261,6 +267,8 @@ def build_scenario_runtime(
 ) -> Runtime:
     """Wire one deterministic scenario run from its parsed YAML.
 
+    An optional `policy` mapping replaces the default policy for this run.
+
     Each render must be reproducible from a clean slate, so the scenario's DB
     and its writable geocode layer are deleted first. The committed fixtures
     are the only seed and stay read-only, so neither the live web/REPL cache
@@ -297,6 +305,7 @@ def build_scenario_runtime(
         store=store,
         log=JSONLActionLog(log_dir=log_dir),
         sim=sim,
+        policy=YamlPolicy(scn["policy"]) if "policy" in scn else load_policy(DEFAULT_POLICY_PATH),
         channel=ScriptedConfirmationChannel(script=scn["confirmation"]["script"], clock=clock),
         geocoder=build_geocoder(
             cache_dir=run_cache_dir, read_only_dirs=(geocode_fixtures_dir,), http=http
@@ -314,6 +323,7 @@ class WebDependencies:
     `emit`), so there is nothing to close for it.
     """
 
+    policy: PolicyPort
     store: SqliteStateStore
     http: httpx.AsyncClient
     geocoder: NominatimGeocoder
@@ -364,11 +374,13 @@ def build_web_dependencies(
     `Anthropic()` (which makes no request until a turn runs). The geocoder uses
     the same HTTP client, so the app has one Nominatim throttle for all its
     sessions. The store allows cross-thread use and its schema is applied once.
-    Every step that can fail (schema, the geocode cache and action log dirs, the
+    The policy loads first, so an invalid one stops startup with nothing opened.
+    Every other step that can fail (schema, the geocode cache and action log dirs, the
     model client) runs before the HTTP client is built; if one fails, the store
     and model client already opened are closed before the error propagates. The
     HTTP client comes last, so it is never left open and never needs an await here.
     """
+    policy = load_policy(DEFAULT_POLICY_PATH)
     store = SqliteStateStore(db_path=settings.data_dir / "state.db", check_same_thread=False)
     try:
         store.apply_schema()
@@ -385,6 +397,7 @@ def build_web_dependencies(
         store.close()
         raise
     return WebDependencies(
+        policy=policy,
         store=store,
         http=http,
         geocoder=NominatimGeocoder(cache=geocode_cache, http=http),

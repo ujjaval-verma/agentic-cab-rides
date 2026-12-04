@@ -249,6 +249,19 @@ class SqliteStateStore:
                 out.append(b)
         return out
 
+    def booked_cents_since(self: Self, since: datetime, currency: str) -> int:
+        # Dated by the draft, whose times come from the injected clock; bookings.created_at
+        # is wall-clock time. SQLite's datetime() converts both sides to UTC.
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(json_extract(b.summary, '$.price.amount_cents')), 0)"
+            " FROM bookings b JOIN drafts d ON d.draft_id = b.draft_id"
+            " WHERE b.status NOT IN ('cancelled','failed')"
+            "   AND json_extract(b.summary, '$.price.currency') = ?"
+            "   AND datetime(COALESCE(d.consumed_at, d.created_at)) >= datetime(?)",
+            (currency, since.isoformat()),
+        ).fetchone()
+        return int(row[0])
+
     # --- Idempotency ---
 
     def claim_or_recall(self: Self, key: str, scope: Literal["confirm", "cancel"]) -> ClaimResult:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -12,16 +13,26 @@ from structlog.testing import capture_logs
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
+from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
-from agentic_cab.core.ports import ActionLog, ConfirmationRequest, ConfirmationResult, CostMeter
+from agentic_cab.adapters.uber_sim.surge import SurgeCurve
+from agentic_cab.core.ports import (
+    ActionLog,
+    CancelPolicyRequest,
+    ClaimResult,
+    ConfirmationChannel,
+    ConfirmationRequest,
+    ConfirmationResult,
+    CostMeter,
+)
 from agentic_cab.core.types import Booking, Draft
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
-from tests._fakes import CapturingChannel, seed_stops
+from tests._fakes import ALLOW_ALL, CapturingChannel, seed_stops
 
 
 @pytest.fixture
@@ -38,6 +49,7 @@ def _recorder(log: ActionLog, clock: FrozenClock, meter: CostMeter) -> ActionRec
     return ActionRecorder(
         tool="confirm_booking",
         args={"draft_id": "D"},
+        policy=ALLOW_ALL.ref,
         log=log,
         clock=clock,
         meter=meter,
@@ -85,6 +97,7 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         key="K",
         provider_name="uber-sim",
         checks={},
+        policy_request=lambda: CancelPolicyRequest(booking_id="B"),
         gate=ConfirmationRequest(
             subject_id="D",
             subject_kind="draft",
@@ -102,10 +115,138 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         _recorder(LogFailingOnVerified(log_dir=tmp_path), clock, meter) as recorder,
         pytest.raises(OSError, match="disk full"),
     ):
-        await run_gated(action, recorder=recorder, store=store, channel=channel, clock=clock)
+        await run_gated(
+            action,
+            recorder=recorder,
+            store=store,
+            policy=ALLOW_ALL,
+            channel=channel,
+            clock=clock,
+        )
 
     assert channel.captured == []  # noqa: S101 pytest assertion
     assert store.claim_or_recall("K", scope="confirm").status == "in_progress"  # noqa: S101 pytest assertion
+
+
+async def _prepare(
+    sim: UberSimAdapter, store: SqliteStateStore, log: ActionLog, clock: FrozenClock
+) -> Draft:
+    geocodes = GeocodeLedger()
+    discovered = await discover_options(
+        seed_stops(geocodes),
+        provider=sim,
+        ledger=geocodes,
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
+    )
+    draft = await sim.prepare(discovered["options"][0]["option_id"])
+    store.put_draft(draft)
+    return draft
+
+
+def _assert_every_verified_row_names_the_policy(log: ActionLog, *, count: int) -> None:
+    ref = ALLOW_ALL.ref
+    rows = [r for r in log.read("S") if r["kind"] == "verified"]
+    stamps = [(r.get("policy_id"), r.get("policy_version"), r.get("policy_hash")) for r in rows]
+    assert stamps == [(ref.policy_id, ref.version, ref.content_hash)] * count  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_every_confirm_verified_row_names_the_policy(
+    tmp_path: Path,
+    log: JSONLActionLog,
+    clock: FrozenClock,
+    meter: CostMeter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqliteStateStore(db_path=tmp_path / "s.db")
+    store.apply_schema()
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
+    surging = UberSimAdapter(
+        clock=clock,
+        rng_seed=1,
+        surge_curve=SurgeCurve(
+            base_multiplier=Decimal("3"),
+            peak_multiplier=Decimal("3"),
+            peak_start=clock.now(),
+            peak_duration_min=1,
+        ),
+    )
+    draft_id = (await _prepare(sim, store, log, clock)).draft_id
+    approve = CapturingChannel(clock)
+    decline = ScriptedConfirmationChannel(
+        script=[{"match": "UberX", "action": "decline"}], clock=clock
+    )
+
+    async def confirm(
+        draft_id: str,
+        provider: UberSimAdapter = sim,
+        channel: ConfirmationChannel = approve,
+    ) -> str:
+        result = await confirm_booking(
+            ConfirmArgs(draft_id=draft_id),
+            provider=provider,
+            store=store,
+            log=log,
+            policy=ALLOW_ALL,
+            channel=channel,
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T",
+        )
+        return result["status"]
+
+    assert await confirm("unknown") == "rejected"  # noqa: S101 pytest assertion
+    assert await confirm(draft_id, provider=surging) == "price_changed"  # noqa: S101 pytest assertion
+    assert await confirm(draft_id, channel=decline) == "rejected"  # noqa: S101 pytest assertion
+    with monkeypatch.context() as m:
+        claim = ClaimResult(status="in_progress")
+        m.setattr(store, "claim_or_recall", lambda *_args, **_kwargs: claim)
+        assert await confirm(draft_id) == "in_progress"  # noqa: S101 pytest assertion
+    with monkeypatch.context() as m:  # as if the process died before closing the draft
+        m.setattr(store, "consume_draft", lambda *_args, **_kwargs: True)
+        m.setattr(store, "set_booking_intent_hash", lambda *_args: None)
+        assert await confirm(draft_id) == "confirmed"  # noqa: S101 pytest assertion
+    assert await confirm(draft_id) == "confirmed"  # a replay  # noqa: S101 pytest assertion
+    assert await confirm(draft_id) == "duplicate_intent"  # noqa: S101 pytest assertion
+
+    assert len(approve.captured) == 1  # noqa: S101 pytest assertion
+    _assert_every_verified_row_names_the_policy(log, count=7)
+
+
+@pytest.mark.asyncio
+async def test_every_cancel_verified_row_names_the_policy(
+    tmp_path: Path, log: JSONLActionLog, clock: FrozenClock, meter: CostMeter
+) -> None:
+    store = SqliteStateStore(db_path=tmp_path / "s.db")
+    store.apply_schema()
+    sim = UberSimAdapter(clock=clock, rng_seed=1)
+    booking = await sim.confirm(await _prepare(sim, store, log, clock), idempotency_key="K")
+    store.put_booking(booking)
+
+    statuses = [
+        (
+            await cancel_booking(
+                CancelArgs(booking_id=booking_id),
+                provider=sim,
+                store=store,
+                log=log,
+                policy=ALLOW_ALL,
+                channel=CapturingChannel(clock),
+                clock=clock,
+                meter=meter,
+                session_id="S",
+                turn_id="T",
+            )
+        )["status"]
+        for booking_id in ("unknown", booking.booking_id, booking.booking_id)
+    ]
+
+    assert statuses == ["rejected", "cancelled", "rejected"]  # noqa: S101 pytest assertion
+    _assert_every_verified_row_names_the_policy(log, count=3)
 
 
 class _ManualClock(FrozenClock):
@@ -167,24 +308,14 @@ async def test_executed_latency_is_the_measured_provider_or_recall_time(
     store = _SlowStore(tmp_path / "s.db", clock)
     store.apply_schema()
     sim = _SlowSim(clock)
-    geocodes = GeocodeLedger()
-    discovered = await discover_options(
-        seed_stops(geocodes),
-        provider=sim,
-        ledger=geocodes,
-        log=log,
-        clock=clock,
-        session_id="S",
-        turn_id="T",
-    )
-    draft = await sim.prepare(discovered["options"][0]["option_id"])
-    store.put_draft(draft)
+    draft = await _prepare(sim, store, log, clock)
 
     booked = await confirm_booking(
         ConfirmArgs(draft_id=draft.draft_id),
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=_SlowHuman(clock),
         clock=clock,
         meter=meter,
@@ -197,6 +328,7 @@ async def test_executed_latency_is_the_measured_provider_or_recall_time(
             provider=sim,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=_SlowHuman(clock),
             clock=clock,
             meter=meter,
