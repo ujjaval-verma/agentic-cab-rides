@@ -214,19 +214,29 @@ async def test_idempotency_replay_short_circuits_second_provider_call(harness, m
 
 
 @pytest.mark.asyncio
-async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, meter) -> None:
-    """If provider.confirm raises, action_id must still close with an outcome row.
-    Invariant 6 protects against orphaned verified=ok rows with no executed/outcome."""
+@pytest.mark.parametrize("raises_in", ["provider", "store"])
+async def test_provider_exception_closes_log_with_outcome(
+    harness, monkeypatch, meter, raises_in: str
+) -> None:
+    """If provider.confirm or the store raises, action_id must still close with an outcome row.
+    Invariant 6 protects against orphaned verified=ok rows with no executed/outcome.
+    The row names the exception type only, never its text (invariant 8)."""
     store, log, clock, sim = harness
     draft_id = await _prepare(sim, store, log, clock)
     ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
 
     async def boom(*args, **kwargs):
-        raise RuntimeError("provider exploded")
+        raise RuntimeError("12 Elm St")
 
-    monkeypatch.setattr(sim, "confirm", boom)
+    def sync_boom(*args, **kwargs):
+        raise RuntimeError("12 Elm St")
 
-    with pytest.raises(RuntimeError, match="provider exploded"):
+    if raises_in == "provider":
+        monkeypatch.setattr(sim, "confirm", boom)
+    else:
+        monkeypatch.setattr(store, "put_booking", sync_boom)
+
+    with pytest.raises(RuntimeError, match="12 Elm St"):
         await confirm_booking(
             ConfirmArgs(draft_id=draft_id),
             provider=sim,
@@ -248,11 +258,12 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
     rows = [r for r in log.read("S") if r["action_id"] == action_id]
     # verified=ok happened, but then provider raised. We must have an outcome.
     kinds = [r["kind"] for r in rows]
-    assert "verified" in kinds  # noqa: S101 pytest assertion
+    assert kinds[:2] == ["requested", "verified"]  # noqa: S101 pytest assertion
     assert kinds[-1] == "outcome"  # noqa: S101 pytest assertion
     outcome = rows[-1]
     assert outcome["status"] == "error"  # noqa: S101 pytest assertion
-    assert "provider exploded" in (outcome.get("error") or "")  # noqa: S101 pytest assertion
+    assert outcome["error"] == "RuntimeError"  # noqa: S101 pytest assertion
+    assert "12 Elm St" not in log._path("S").read_text()  # noqa: S101 pytest assertion
 
 
 async def _confirm(harness, meter, draft_id: str, channel) -> dict:
