@@ -16,7 +16,9 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyPort,
     PolicyRef,
+    PolicyRequest,
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
@@ -155,6 +157,7 @@ class Rejection:
 class GatedAction[T]:
     """What :func:`run_gated` needs to know about one confirm or cancel.
 
+    ``policy_request`` builds what the policy decides on, afresh for each evaluation.
     ``execute`` hands ``subject`` and the claimed key to the provider. ``recheck``, when set,
     runs after approval and returns the subject to use instead, or a rejection.
     ``on_recalled``, when set, sees the booking a key already produced. It returns None to
@@ -165,6 +168,7 @@ class GatedAction[T]:
     key: str
     provider_name: str
     checks: dict[str, Any]
+    policy_request: Callable[[], PolicyRequest]
     gate: ConfirmationRequest | Rejection
     subject: T
     execute: Callable[[T, str], Awaitable[Booking]]
@@ -179,10 +183,11 @@ async def run_gated[T](
     *,
     recorder: ActionRecorder,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
 ) -> dict[str, Any]:
-    """Claim, gate, execute and finalize one action. Returns the tool's result.
+    """Claim, apply policy, gate, execute and finalize one action. Returns the tool's result.
 
     Only the call that created the claim releases it, and only if the provider has not
     returned: after that a retry must recall the booking or stay blocked, never execute again.
@@ -195,6 +200,7 @@ async def run_gated[T](
             claim.booking_id,
             recorder=recorder,
             store=store,
+            policy=policy,
             channel=channel,
             clock=clock,
             claimed_ns=claimed_ns,
@@ -215,7 +221,7 @@ async def run_gated[T](
             )
             return recorder.outcome("in_progress", {"reason": "concurrent claim"})
 
-        checks, subject = await _authorize(action, action.gate, channel=channel)
+        checks, subject = await _authorize(action, action.gate, policy=policy, channel=channel)
         if isinstance(subject, Rejection):
             return _reject(recorder, checks, subject)
 
@@ -247,11 +253,23 @@ async def run_gated[T](
 
 
 async def _authorize[T](
-    action: GatedAction[T], gate: ConfirmationRequest, *, channel: ConfirmationChannel
+    action: GatedAction[T],
+    gate: ConfirmationRequest,
+    *,
+    policy: PolicyPort,
+    channel: ConfirmationChannel,
 ) -> tuple[dict[str, Any], T | Rejection]:
-    """Put the action to the human. Returns the checks made, and what to execute on or why not."""
+    """Put the action to the policy, then the human.
+
+    Returns the checks made, and what to execute on or why not.
+    """
+    decision = policy.evaluate(action.policy_request())
+    checks = {**action.checks, "policy": decision.model_dump(mode="json")}
+    if decision.decision == "deny":
+        return checks, Rejection(f"policy denied: {', '.join(decision.reasons)}")
+
     confirmation = await channel.request(gate)
-    checks = {**action.checks, "confirmation": confirmation.model_dump(mode="json")}
+    checks["confirmation"] = confirmation.model_dump(mode="json")
     if not confirmation.approved:
         return checks, Rejection("user declined")
     if action.recheck is not None:
@@ -265,6 +283,7 @@ async def _recall[T](
     *,
     recorder: ActionRecorder,
     store: StateStore,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     claimed_ns: int,
@@ -282,6 +301,7 @@ async def _recall[T](
                 replace(action, key=new_key),
                 recorder=recorder,
                 store=store,
+                policy=policy,
                 channel=channel,
                 clock=clock,
             )

@@ -19,6 +19,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.core.ports import (
     ActionLog,
+    CancelPolicyRequest,
     ClaimResult,
     ConfirmationChannel,
     ConfirmationRequest,
@@ -96,6 +97,7 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         key="K",
         provider_name="uber-sim",
         checks={},
+        policy_request=lambda: CancelPolicyRequest(booking_id="B"),
         gate=ConfirmationRequest(
             subject_id="D",
             subject_kind="draft",
@@ -113,7 +115,14 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         _recorder(LogFailingOnVerified(log_dir=tmp_path), clock, meter) as recorder,
         pytest.raises(OSError, match="disk full"),
     ):
-        await run_gated(action, recorder=recorder, store=store, channel=channel, clock=clock)
+        await run_gated(
+            action,
+            recorder=recorder,
+            store=store,
+            policy=ALLOW_ALL,
+            channel=channel,
+            clock=clock,
+        )
 
     assert channel.captured == []  # noqa: S101 pytest assertion
     assert store.claim_or_recall("K", scope="confirm").status == "in_progress"  # noqa: S101 pytest assertion

@@ -12,6 +12,7 @@ import pytest
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.adapters.policy.yaml_policy import YamlPolicy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.core.cancel_policy import quote_for_status
@@ -694,6 +695,40 @@ async def _cancel(harness, meter, booking_id: str, channel) -> dict:
         session_id="S",
         turn_id="T2",
     )
+
+
+@pytest.mark.asyncio
+async def test_cancel_still_prompts_under_a_policy_that_denies_every_ride(harness, meter) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    channel = _SpyChannel(clock)
+    policy = YamlPolicy(
+        {
+            "policy_id": "no-rides",
+            "version": 1,
+            "currency": "USD",
+            "rules": {"ride_spend_cap": {"max_cents": 0}},
+        }
+    )
+
+    result = await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        policy=policy,
+        channel=channel,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+    )
+
+    assert result["status"] == "cancelled"  # noqa: S101 pytest assertion
+    assert channel.calls == 1  # noqa: S101 pytest assertion
+    [verified] = [r for r in _cancel_rows(log) if r["kind"] == "verified"]
+    assert verified["policy_id"] == "no-rides"  # noqa: S101 pytest assertion
+    assert verified["checks"]["policy"] == {"decision": "allow", "reasons": []}  # noqa: S101 pytest assertion
 
 
 def _cancel_rows(log: JSONLActionLog) -> list[dict]:
