@@ -12,8 +12,11 @@ from structlog.testing import capture_logs
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.core.ports import ActionLog, CostMeter
-from agentic_cab.tools.gated import ActionRecorder
+from agentic_cab.adapters.state_store import SqliteStateStore
+from agentic_cab.core.ports import ActionLog, ConfirmationRequest, CostMeter
+from agentic_cab.core.types import Booking
+from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
+from tests._fakes import CapturingChannel
 
 
 @pytest.fixture
@@ -50,6 +53,54 @@ def test_recorder_closes_the_action_when_the_block_raises(
     assert len({r["action_id"] for r in rows}) == 1  # noqa: S101 pytest assertion
     assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
     assert rows[1]["error"] == type(error).__name__  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_run_gated_never_releases_a_claim_another_call_created(
+    tmp_path: Path, clock: FrozenClock, meter: CostMeter
+) -> None:
+    """Not even when the in_progress path itself raises."""
+
+    class LogFailingOnVerified(JSONLActionLog):
+        def emit(self, row: dict[str, Any]) -> None:
+            if row["kind"] == "verified":
+                raise OSError("disk full")
+            super().emit(row)
+
+    store = SqliteStateStore(db_path=tmp_path / "s.db")
+    store.apply_schema()
+    store.claim_or_recall("K", scope="confirm")
+    channel = CapturingChannel(clock)
+
+    async def execute(_subject: str) -> Booking:
+        raise AssertionError("the provider must not be called")
+
+    action = GatedAction(
+        scope="confirm",
+        key="K",
+        provider_name="uber-sim",
+        checks={},
+        gate=ConfirmationRequest(
+            subject_id="D",
+            subject_kind="draft",
+            summary="Confirm?",
+            fingerprint="f",
+            details={},
+            expires_at=clock.now(),
+        ),
+        subject="D",
+        execute=execute,
+        done_status="confirmed",
+    )
+
+    with (
+        _recorder(LogFailingOnVerified(log_dir=tmp_path), clock, meter) as recorder,
+        pytest.raises(OSError, match="disk full"),
+    ):
+        await run_gated(action, recorder=recorder, store=store, channel=channel)
+
+    assert channel.captured == []  # noqa: S101 pytest assertion
+    assert store.claim_or_recall("K", scope="confirm").status == "in_progress"  # noqa: S101 pytest assertion
 
 
 def test_recorder_does_not_log_a_second_outcome(

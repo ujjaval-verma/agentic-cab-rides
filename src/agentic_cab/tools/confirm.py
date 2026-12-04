@@ -13,11 +13,9 @@ Algorithm:
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
-  4. Derive intent-bound idempotency key (intent_hash, generation, nonce); claim_or_recall.
-  5. Gate via ConfirmationChannel; abort on decline (invariant 2).
-  6. Emit verified row (ok).
-  7. Execute provider.confirm() on the verified draft; put_booking; emit executed row.
-  8. consume_draft + finalize_idempotency + set_booking_intent_hash; emit outcome row.
+  4. Derive intent-bound idempotency key (intent_hash, generation, nonce).
+  5. run_gated (tools/gated.py): claim → gate → provider.confirm() on the verified draft →
+     finalize, then consume_draft + set_booking_intent_hash.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -47,6 +45,7 @@ from agentic_cab.core.ports import (
 )
 from agentic_cab.core.types import (
     AddressRef,
+    Booking,
     Draft,
     Option,
     RideIntent,
@@ -54,7 +53,7 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
-from agentic_cab.tools.gated import ActionRecorder
+from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 DESCRIPTION: Final[str] = "Confirm a draft (gated — user will be asked to approve)."
@@ -264,64 +263,6 @@ def _compute_intent_context(
     return ih, generation, None
 
 
-def _handle_claim_shortcircuit(
-    claim: Any,
-    *,
-    recorder: ActionRecorder,
-    store: StateStore,
-    provider: BookingProvider,
-    key: str,
-    requote_drift_cents: int,
-    intent_hash_hex: str,
-) -> tuple[str, dict[str, Any] | None] | None:
-    """Handle in_progress and recalled short-circuits after claim_or_recall.
-
-    Returns (status, result_dict) for recorder.outcome when a short-circuit fires,
-    or None when the caller should proceed to the gate and provider call.
-    """
-    if claim.status == "in_progress":
-        recorder.verified(
-            {
-                "draft_found": True,
-                "fingerprint_match": True,
-                "requote_price_drift_cents": requote_drift_cents,
-                "idempotency": "in_progress",
-            },
-            "rejected",
-            "concurrent claim in progress",
-        )
-        return "in_progress", {"reason": "concurrent claim"}
-
-    if claim.status == "recalled" and claim.booking_id is not None:
-        # Re-fetch from the store so events and status are current (closes Booking.events
-        # round-trip inconsistency: finalize_idempotency snapshot may have stale events).
-        _bk = store.get_booking(claim.booking_id)
-        # Defensive heal: if the prior confirm crashed between finalize_idempotency and
-        # set_booking_intent_hash, intent_hash is NULL on the booking row. Writing it here
-        # is idempotent (overwrite is a no-op when already set) and ensures future dedup
-        # lookups via find_active_booking_by_intent_hash can find the booking.
-        store.set_booking_intent_hash(claim.booking_id, intent_hash_hex)
-        recorder.verified(
-            {
-                "draft_found": True,
-                "fingerprint_match": True,
-                "requote_price_drift_cents": requote_drift_cents,
-                "idempotency": "recalled",
-            },
-            "ok",
-        )
-        recorder.executed(
-            provider=provider.name,
-            method="confirm",
-            idempotency_key=key,
-            latency_ms=0,
-            replayed=True,
-        )
-        return "confirmed", {"booking_id": _bk.booking_id if _bk else claim.booking_id}
-
-    return None
-
-
 async def confirm_booking(
     args: ConfirmArgs,
     *,
@@ -421,74 +362,48 @@ async def _confirm(
     if _dedup_rejection is not None:
         return recorder.outcome(*_dedup_rejection)
 
-    # 4. Idempotency claim (invariant 5). Key derived from (intent_hash, generation, nonce)
-    # so an agent retry — even across process restarts — produces the same key and hits
-    # claim_or_recall instead of re-booking.
+    # 4. Key derived from (intent_hash, generation, nonce) so an agent retry — even across
+    # process restarts — produces the same key and recalls the booking instead of re-booking.
     key = confirm_idempotency_key(ih, generation, args.intent_override_nonce)
-    claim = store.claim_or_recall(key, scope="confirm")
 
-    # Concurrent or restarted caller: short-circuit without calling the gate or provider.
-    _claim_result = _handle_claim_shortcircuit(
-        claim,
+    def record_intent_hash(booking_id: str) -> None:
+        store.set_booking_intent_hash(booking_id, ih)
+
+    def close_draft(booking: Booking) -> None:
+        store.consume_draft(args.draft_id, at=clock.now())
+        record_intent_hash(booking.booking_id)
+
+    # 5. Claim, gate, execute, finalize (invariants 2, 5, 6).
+    return await run_gated(
+        GatedAction(
+            scope="confirm",
+            key=key,
+            provider_name=provider.name,
+            checks={
+                "draft_found": True,
+                "fingerprint_match": True,
+                "requote_price_drift_cents": requote_drift_cents,
+            },
+            gate=ConfirmationRequest(
+                subject_id=draft.draft_id,
+                subject_kind="draft",
+                summary=_summary(draft),
+                fingerprint=draft.fingerprint,
+                details={"price_cents": draft.option_snapshot.price.amount_cents},
+                expires_at=draft.expires_at,
+            ),
+            subject=draft,
+            execute=lambda verified: provider.confirm(verified, idempotency_key=key),
+            done_status="confirmed",
+            # A confirm that failed after finalizing may have left intent_hash unset, which
+            # would hide the booking from the duplicate check. Rewriting it is harmless.
+            on_recalled=record_intent_hash,
+            on_executed=close_draft,
+        ),
         recorder=recorder,
         store=store,
-        provider=provider,
-        key=key,
-        requote_drift_cents=requote_drift_cents,
-        intent_hash_hex=ih,
+        channel=channel,
     )
-    if _claim_result is not None:
-        return recorder.outcome(*_claim_result)
-
-    # 5. Gate (invariant 2) — ConfirmationChannel owns the y/n decision
-    req = ConfirmationRequest(
-        subject_id=draft.draft_id,
-        subject_kind="draft",
-        summary=_summary(draft),
-        fingerprint=draft.fingerprint,
-        details={"price_cents": draft.option_snapshot.price.amount_cents},
-        expires_at=draft.expires_at,
-    )
-    confirmation = await channel.request(req)
-    base_checks: dict[str, Any] = {
-        "draft_found": True,
-        "fingerprint_match": True,
-        "requote_price_drift_cents": requote_drift_cents,
-        "confirmation": confirmation.model_dump(mode="json"),
-    }
-    if not confirmation.approved:
-        # Release the in_progress claim so a subsequent retry with the same intent
-        # (same key) is not permanently blocked. Without this, intent-bound keys
-        # turn user-decline into a poison pill — the second attempt would hit
-        # claim_or_recall and short-circuit on "in_progress" forever.
-        store.release_claim(key, scope="confirm")
-        recorder.verified(base_checks, "rejected", "user declined")
-        return recorder.outcome("rejected", {"reason": "user declined"})
-
-    # 6. Emit verified (ok) — after gate passes
-    recorder.verified(base_checks, "ok")
-
-    # 7 + 8. Execute + persist (try/except so the action_id always closes)
-    try:
-        booking = await provider.confirm(draft, idempotency_key=key)
-        # Saved first, so a failure below never loses a ride the provider has booked, and
-        # finalize_idempotency never records a booking a recall could not find.
-        store.put_booking(booking)
-        recorder.executed(
-            provider=provider.name,
-            method="confirm",
-            idempotency_key=key,
-            latency_ms=0,
-            replayed=False,
-        )
-        store.consume_draft(args.draft_id, at=clock.now())
-        store.finalize_idempotency(key, booking=booking)
-        store.set_booking_intent_hash(booking.booking_id, ih)
-    except Exception as e:  # re-raise after closing the action_id in the log
-        recorder.fail(str(e))
-        raise
-
-    return recorder.outcome("confirmed", {"booking_id": booking.booking_id})
 
 
 __all__ = ["ConfirmArgs", "confirm_booking", "confirm_summary"]

@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import structlog
 
 from agentic_cab.core.ids import new_action_id
-from agentic_cab.core.ports import ActionLog, Clock, CostMeter
+from agentic_cab.core.ports import (
+    ActionLog,
+    Clock,
+    ConfirmationChannel,
+    ConfirmationRequest,
+    CostMeter,
+    StateStore,
+)
 from agentic_cab.core.pricing import cost_fields
+from agentic_cab.core.types import Booking
 
 _log = structlog.get_logger(__name__)
 
@@ -124,4 +134,136 @@ class ActionRecorder:
         )
 
 
-__all__ = ["ActionRecorder"]
+@dataclass(frozen=True)
+class Rejection:
+    """A refusal to execute. ``checks`` is added to the action's own on the verified row."""
+
+    reason: str
+    checks: dict[str, Any] = field(default_factory=dict[str, Any])
+
+
+@dataclass(frozen=True)
+class GatedAction[T]:
+    """What :func:`run_gated` needs to know about one confirm or cancel.
+
+    ``subject`` is what ``execute`` hands to the provider. ``recheck``, when set, runs after
+    approval and returns the subject to use instead, or a rejection.
+    """
+
+    scope: Literal["confirm", "cancel"]
+    key: str
+    provider_name: str
+    checks: dict[str, Any]
+    gate: ConfirmationRequest | Rejection
+    subject: T
+    execute: Callable[[T], Awaitable[Booking]]
+    done_status: str
+    recheck: Callable[[], Awaitable[T | Rejection]] | None = None
+    on_recalled: Callable[[str], None] | None = None
+    on_executed: Callable[[Booking], None] | None = None
+
+
+async def run_gated[T](
+    action: GatedAction[T],
+    *,
+    recorder: ActionRecorder,
+    store: StateStore,
+    channel: ConfirmationChannel,
+) -> dict[str, Any]:
+    """Claim, gate, execute and finalize one action. Returns the tool's result.
+
+    Only the call that created the claim releases it, and only if the provider has not
+    returned: after that a retry must recall the booking or stay blocked, never execute again.
+    """
+    claim = store.claim_or_recall(action.key, scope=action.scope)
+    if claim.status == "recalled" and claim.booking_id is not None:
+        return _replay(action, claim.booking_id, recorder=recorder, store=store)
+
+    release_on_exit = claim.status == "new"
+    try:
+        # Before the in_progress check: a rejected action never executes, so another
+        # call's unfinished claim must not hide the reason.
+        if isinstance(action.gate, Rejection):
+            return _reject(recorder, action.checks, action.gate)
+
+        if claim.status != "new":
+            recorder.verified(
+                {**action.checks, "idempotency": "in_progress"},
+                "rejected",
+                "concurrent claim in progress",
+            )
+            return recorder.outcome("in_progress", {"reason": "concurrent claim"})
+
+        confirmation = await channel.request(action.gate)
+        checks = {**action.checks, "confirmation": confirmation.model_dump(mode="json")}
+        if not confirmation.approved:
+            return _reject(recorder, checks, Rejection("user declined"))
+
+        subject = action.subject
+        if action.recheck is not None:
+            rechecked = await action.recheck()
+            if isinstance(rechecked, Rejection):
+                return _reject(recorder, checks, rechecked)
+            subject = rechecked
+
+        recorder.verified(checks, "ok")
+        try:
+            booking = await action.execute(subject)
+            release_on_exit = False
+            # Saved and finalized first, so a failure below leaves a booking a retry recalls.
+            store.put_booking(booking)
+            store.finalize_idempotency(action.key, booking=booking)
+            recorder.executed(
+                provider=action.provider_name,
+                method=action.scope,
+                idempotency_key=action.key,
+                latency_ms=0,
+                replayed=False,
+            )
+            if action.on_executed is not None:
+                action.on_executed(booking)
+        except Exception as e:
+            recorder.fail(str(e))
+            raise
+        return recorder.outcome(action.done_status, {"booking_id": booking.booking_id})
+    finally:
+        if release_on_exit:
+            _release(action, store)
+
+
+def _replay[T](
+    action: GatedAction[T], booking_id: str, *, recorder: ActionRecorder, store: StateStore
+) -> dict[str, Any]:
+    """Return the booking this key already produced. The original approval stands (inv. 2)."""
+    booking = store.get_booking(booking_id)
+    if action.on_recalled is not None:
+        action.on_recalled(booking_id)
+    recorder.verified({**action.checks, "idempotency": "recalled"}, "ok")
+    recorder.executed(
+        provider=action.provider_name,
+        method=action.scope,
+        idempotency_key=action.key,
+        latency_ms=0,
+        replayed=True,
+    )
+    return recorder.outcome(
+        action.done_status, {"booking_id": booking.booking_id if booking else booking_id}
+    )
+
+
+def _reject(
+    recorder: ActionRecorder, checks: dict[str, Any], rejection: Rejection
+) -> dict[str, Any]:
+    recorder.verified({**checks, **rejection.checks}, "rejected", rejection.reason)
+    return recorder.outcome("rejected", {"reason": rejection.reason})
+
+
+def _release[T](action: GatedAction[T], store: StateStore) -> None:
+    """Free the key for a retry. Never raises, so the caller's result or exception survives."""
+    try:
+        store.release_claim(action.key, scope=action.scope)
+    except Exception:
+        _log.exception("gated.release_claim_failed", scope=action.scope, key=action.key)
+
+
+__all__ = ["ActionRecorder", "GatedAction", "Rejection", "run_gated"]
