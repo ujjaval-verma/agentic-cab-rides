@@ -234,6 +234,7 @@ async def _cancel(
         recorder=recorder,
         store=store,
         channel=channel,
+        clock=clock,
     )
 
 

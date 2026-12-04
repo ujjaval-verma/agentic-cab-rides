@@ -13,10 +13,15 @@ from structlog.testing import capture_logs
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.state_store import SqliteStateStore
-from agentic_cab.core.ports import ActionLog, ConfirmationRequest, CostMeter
-from agentic_cab.core.types import Booking
+from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
+from agentic_cab.core.ports import ActionLog, ConfirmationRequest, ConfirmationResult, CostMeter
+from agentic_cab.core.types import Booking, Draft
+from agentic_cab.tools.cancel import CancelArgs, cancel_booking
+from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
+from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
-from tests._fakes import CapturingChannel
+from agentic_cab.tools.geocode_ledger import GeocodeLedger
+from tests._fakes import CapturingChannel, seed_stops
 
 
 @pytest.fixture
@@ -97,10 +102,115 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         _recorder(LogFailingOnVerified(log_dir=tmp_path), clock, meter) as recorder,
         pytest.raises(OSError, match="disk full"),
     ):
-        await run_gated(action, recorder=recorder, store=store, channel=channel)
+        await run_gated(action, recorder=recorder, store=store, channel=channel, clock=clock)
 
     assert channel.captured == []  # noqa: S101 pytest assertion
     assert store.claim_or_recall("K", scope="confirm").status == "in_progress"  # noqa: S101 pytest assertion
+
+
+class _ManualClock(FrozenClock):
+    """Monotonic time moves only when a test says so."""
+
+    def __init__(self) -> None:
+        super().__init__(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+        self.elapsed_ms = 0
+
+    def monotonic_ns(self) -> int:
+        return self.elapsed_ms * 1_000_000
+
+
+class _SlowSim(UberSimAdapter):
+    """confirm and cancel take 250 ms each."""
+
+    def __init__(self, clock: _ManualClock) -> None:
+        super().__init__(clock=clock, rng_seed=1)
+        self._manual = clock
+
+    async def confirm(self, draft: Draft, idempotency_key: str) -> Booking:
+        self._manual.elapsed_ms += 250
+        return await super().confirm(draft, idempotency_key)
+
+    async def cancel(self, booking: Booking, idempotency_key: str) -> Booking:
+        self._manual.elapsed_ms += 250
+        return await super().cancel(booking, idempotency_key)
+
+
+class _SlowHuman(CapturingChannel):
+    """Takes 10 s to approve, which must not count as latency."""
+
+    def __init__(self, clock: _ManualClock) -> None:
+        super().__init__(clock)
+        self._manual = clock
+
+    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+        self._manual.elapsed_ms += 10_000
+        return await super().request(req)
+
+
+class _SlowStore(SqliteStateStore):
+    """Reading a booking takes 7 ms."""
+
+    def __init__(self, db_path: Path, clock: _ManualClock) -> None:
+        super().__init__(db_path=db_path)
+        self._manual = clock
+
+    def get_booking(self, booking_id: str) -> Booking | None:
+        self._manual.elapsed_ms += 7
+        return super().get_booking(booking_id)
+
+
+@pytest.mark.asyncio
+async def test_executed_latency_is_the_measured_provider_or_recall_time(
+    tmp_path: Path, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    clock = _ManualClock()
+    store = _SlowStore(tmp_path / "s.db", clock)
+    store.apply_schema()
+    sim = _SlowSim(clock)
+    geocodes = GeocodeLedger()
+    discovered = await discover_options(
+        seed_stops(geocodes),
+        provider=sim,
+        ledger=geocodes,
+        log=log,
+        clock=clock,
+        session_id="S",
+        turn_id="T",
+    )
+    draft = await sim.prepare(discovered["options"][0]["option_id"])
+    store.put_draft(draft)
+
+    booked = await confirm_booking(
+        ConfirmArgs(draft_id=draft.draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=_SlowHuman(clock),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+    for _ in range(2):  # the fixed key makes the second call a replay
+        await cancel_booking(
+            CancelArgs(booking_id=booked["booking_id"]),
+            provider=sim,
+            store=store,
+            log=log,
+            channel=_SlowHuman(clock),
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T",
+            key_factory=lambda *_: "K-CANCEL",
+        )
+
+    executed = [r for r in log.read("S") if r["kind"] == "executed"]
+    assert [(r["tool"], r["replayed"], r["latency_ms"]) for r in executed] == [  # noqa: S101 pytest assertion
+        ("confirm_booking", False, 250),
+        ("cancel_booking", False, 250),
+        ("cancel_booking", True, 7),
+    ]
 
 
 def test_recorder_does_not_log_a_second_outcome(

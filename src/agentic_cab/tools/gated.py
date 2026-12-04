@@ -169,15 +169,24 @@ async def run_gated[T](
     recorder: ActionRecorder,
     store: StateStore,
     channel: ConfirmationChannel,
+    clock: Clock,
 ) -> dict[str, Any]:
     """Claim, gate, execute and finalize one action. Returns the tool's result.
 
     Only the call that created the claim releases it, and only if the provider has not
     returned: after that a retry must recall the booking or stay blocked, never execute again.
     """
+    claimed_ns = clock.monotonic_ns()
     claim = store.claim_or_recall(action.key, scope=action.scope)
     if claim.status == "recalled" and claim.booking_id is not None:
-        return _replay(action, claim.booking_id, recorder=recorder, store=store)
+        return _replay(
+            action,
+            claim.booking_id,
+            recorder=recorder,
+            store=store,
+            clock=clock,
+            claimed_ns=claimed_ns,
+        )
 
     release_on_exit = claim.status == "new"
     try:
@@ -208,8 +217,10 @@ async def run_gated[T](
 
         recorder.verified(checks, "ok")
         try:
+            started_ns = clock.monotonic_ns()
             booking = await action.execute(subject)
             release_on_exit = False
+            latency_ms = _ms_since(started_ns, clock)
             # Saved and finalized first, so a failure below leaves a booking a retry recalls.
             store.put_booking(booking)
             store.finalize_idempotency(action.key, booking=booking)
@@ -217,7 +228,7 @@ async def run_gated[T](
                 provider=action.provider_name,
                 method=action.scope,
                 idempotency_key=action.key,
-                latency_ms=0,
+                latency_ms=latency_ms,
                 replayed=False,
             )
             if action.on_executed is not None:
@@ -232,10 +243,17 @@ async def run_gated[T](
 
 
 def _replay[T](
-    action: GatedAction[T], booking_id: str, *, recorder: ActionRecorder, store: StateStore
+    action: GatedAction[T],
+    booking_id: str,
+    *,
+    recorder: ActionRecorder,
+    store: StateStore,
+    clock: Clock,
+    claimed_ns: int,
 ) -> dict[str, Any]:
     """Return the booking this key already produced. The original approval stands (inv. 2)."""
     booking = store.get_booking(booking_id)
+    latency_ms = _ms_since(claimed_ns, clock)
     if action.on_recalled is not None:
         action.on_recalled(booking_id)
     recorder.verified({**action.checks, "idempotency": "recalled"}, "ok")
@@ -243,7 +261,7 @@ def _replay[T](
         provider=action.provider_name,
         method=action.scope,
         idempotency_key=action.key,
-        latency_ms=0,
+        latency_ms=latency_ms,
         replayed=True,
     )
     return recorder.outcome(
@@ -256,6 +274,10 @@ def _reject(
 ) -> dict[str, Any]:
     recorder.verified({**checks, **rejection.checks}, "rejected", rejection.reason)
     return recorder.outcome("rejected", {"reason": rejection.reason})
+
+
+def _ms_since(start_ns: int, clock: Clock) -> int:
+    return (clock.monotonic_ns() - start_ns) // 1_000_000
 
 
 def _release[T](action: GatedAction[T], store: StateStore) -> None:

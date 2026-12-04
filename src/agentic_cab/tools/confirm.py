@@ -403,6 +403,7 @@ async def _confirm(
         recorder=recorder,
         store=store,
         channel=channel,
+        clock=clock,
     )
 
 
