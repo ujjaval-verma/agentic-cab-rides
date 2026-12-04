@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -707,6 +709,82 @@ async def test_cancel_quote_exception_closes_the_action(
     assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
     assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
     assert rows[1]["error"] == "RuntimeError"  # type only, never the text (inv. 8)  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cancel_returns_in_progress_without_prompt_or_provider_call(
+    harness, meter
+) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    gate_open = asyncio.Event()
+    answer = asyncio.Event()
+
+    class HeldChannel(_SpyChannel):
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            gate_open.set()
+            await answer.wait()
+            return await super().request(req)
+
+    second_channel = _SpyChannel(clock)
+    with patch.object(sim, "cancel", wraps=sim.cancel) as provider_cancel:
+        first = asyncio.create_task(_cancel(harness, meter, booking_id, HeldChannel(clock)))
+        await gate_open.wait()
+        second = await _cancel(harness, meter, booking_id, second_channel)
+        assert provider_cancel.call_count == 0  # noqa: S101 pytest assertion
+        answer.set()
+        first_result = await first
+
+    assert second["status"] == "in_progress"  # noqa: S101 pytest assertion
+    assert second_channel.calls == 0  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == second["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert first_result["status"] == "cancelled"  # noqa: S101 pytest assertion
+    assert provider_cancel.call_count == 1  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_retry_after_provider_cancel_exception_prompts_again(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    channel = _SpyChannel(clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("cancel exploded")
+
+    with monkeypatch.context() as m:
+        m.setattr(sim, "cancel", boom)
+        with pytest.raises(RuntimeError, match="cancel exploded"):
+            await _cancel(harness, meter, booking_id, channel)
+    result = await _cancel(harness, meter, booking_id, channel)
+
+    assert result["status"] == "cancelled"  # noqa: S101 pytest assertion
+    assert channel.calls == 2  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unfinished_claim", [False, True])
+async def test_already_cancelled_is_the_answer_every_time(
+    harness, meter, *, unfinished_claim: bool
+) -> None:
+    """The rejection comes before the in_progress check, and frees only its own claim."""
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    _set_status(store, booking_id, BookingStatus.CANCELLED)
+    key = cancel_idempotency_key(booking_id, 0, "cancelled")
+    if unfinished_claim:
+        store.claim_or_recall(key, scope="cancel")
+
+    for _ in range(3):
+        result = await _cancel(harness, meter, booking_id, _SpyChannel(clock))
+        assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+        assert result["reason"] == "already cancelled"  # noqa: S101 pytest assertion
+
+    expected = "in_progress" if unfinished_claim else "new"
+    assert store.claim_or_recall(key, scope="cancel").status == expected  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
