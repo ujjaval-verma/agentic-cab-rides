@@ -712,6 +712,35 @@ async def test_cancel_quote_exception_closes_the_action(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raises_in", ["provider", "store"])
+async def test_cancel_failure_after_approval_logs_only_the_exception_type(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, raises_in: str
+) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("12 Elm St")
+
+    def sync_boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("12 Elm St")
+
+    if raises_in == "provider":
+        monkeypatch.setattr(sim, "cancel", boom)
+    else:
+        monkeypatch.setattr(store, "put_booking", sync_boom)
+
+    with pytest.raises(RuntimeError, match="12 Elm St"):
+        await _cancel(harness, meter, booking_id, _SpyChannel(clock))
+
+    rows = _cancel_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[2]["status"] == "error"  # noqa: S101 pytest assertion
+    assert rows[2]["error"] == "RuntimeError"  # noqa: S101 pytest assertion
+    assert "12 Elm St" not in log._path("S").read_text()  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_concurrent_cancel_returns_in_progress_without_prompt_or_provider_call(
     harness, meter
 ) -> None:

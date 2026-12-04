@@ -237,7 +237,7 @@ async def run_gated[T](
             if action.on_executed is not None:
                 action.on_executed(booking)
         except Exception as e:
-            recorder.fail(str(e))
+            recorder.fail(type(e).__name__)  # type only, never the text (invariant 8)
             raise
         return recorder.outcome(action.done_status, {"booking_id": booking.booking_id})
     finally:
