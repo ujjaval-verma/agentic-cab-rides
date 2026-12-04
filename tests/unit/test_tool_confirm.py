@@ -29,6 +29,7 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
+from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import (
     ConfirmArgs,
     _intent_route_mismatches,
@@ -375,6 +376,90 @@ async def test_retry_after_failed_executed_row_recalls_the_booking(
     # The recall repaired the intent_hash the failed call never wrote.
     again = await _confirm(harness, meter, draft_id, channel)
     assert again["status"] == "duplicate_intent"  # noqa: S101 pytest assertion
+
+
+async def _fail_confirm_then_cancel(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, fails_at: str
+) -> str:
+    """Book a ride whose confirm fails at `fails_at`, then cancel it. Returns its booking id."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    real_emit = log.emit
+
+    def emit(row: dict) -> None:
+        if row["kind"] == fails_at:
+            raise OSError("disk full")
+        real_emit(row)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        if fails_at in ("executed", "outcome"):
+            m.setattr(log, "emit", emit)
+        else:
+            m.setattr(store, fails_at, boom)
+        with pytest.raises(OSError, match="disk full"):
+            await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+
+    [booked] = store.list_active_bookings()
+    cancelled = await cancel_booking(
+        CancelArgs(booking_id=booked.booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=CapturingChannel(clock),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+    assert cancelled["status"] == "cancelled"  # noqa: S101 pytest assertion
+    return booked.booking_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fails_at", ["executed", "consume_draft", "set_booking_intent_hash", "outcome"]
+)
+async def test_rebooking_after_a_failed_confirm_was_cancelled_books_a_new_ride(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, fails_at: str
+) -> None:
+    """The key must not recall the cancelled ride and report it as confirmed."""
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    cancelled_id = await _fail_confirm_then_cancel(harness, monkeypatch, meter, fails_at)
+
+    channel = CapturingChannel(clock)
+    draft_id = await _prepare(sim, store, log, clock)
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        result = await _confirm(harness, meter, draft_id, channel)
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert result["booking_id"] != cancelled_id  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+    assert [b.booking_id for b in store.list_active_bookings()] == [result["booking_id"]]  # noqa: S101 pytest assertion
+    # The provider got the key that was claimed and logged, not the cancelled ride's.
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "executed", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[2]["replayed"] is False  # noqa: S101 pytest assertion
+    assert rows[2]["idempotency_key"] == provider_confirm.call_args.kwargs["idempotency_key"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_rebooking_after_failed_finalize_never_reports_the_cancelled_ride(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    """The unfinished claim still blocks, but it says so instead of claiming a booking."""
+    store, log, clock, sim = harness
+    await _fail_confirm_then_cancel(harness, monkeypatch, meter, "finalize_idempotency")
+
+    draft_id = await _prepare(sim, store, log, clock)
+    result = await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+
+    assert result["status"] == "in_progress"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

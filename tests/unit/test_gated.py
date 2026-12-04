@@ -77,7 +77,7 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
     store.claim_or_recall("K", scope="confirm")
     channel = CapturingChannel(clock)
 
-    async def execute(_subject: str) -> Booking:
+    async def execute(_subject: str, _key: str) -> Booking:
         raise AssertionError("the provider must not be called")
 
     action = GatedAction(

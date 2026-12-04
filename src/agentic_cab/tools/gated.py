@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import TracebackType
 from typing import Any, Literal, Self
 
@@ -146,8 +146,10 @@ class Rejection:
 class GatedAction[T]:
     """What :func:`run_gated` needs to know about one confirm or cancel.
 
-    ``subject`` is what ``execute`` hands to the provider. ``recheck``, when set, runs after
-    approval and returns the subject to use instead, or a rejection.
+    ``execute`` hands ``subject`` and the claimed key to the provider. ``recheck``, when set,
+    runs after approval and returns the subject to use instead, or a rejection.
+    ``on_recalled``, when set, sees the booking a key already produced. It returns None to
+    let that booking stand, or a new key to run the action under instead.
     """
 
     scope: Literal["confirm", "cancel"]
@@ -156,10 +158,10 @@ class GatedAction[T]:
     checks: dict[str, Any]
     gate: ConfirmationRequest | Rejection
     subject: T
-    execute: Callable[[T], Awaitable[Booking]]
+    execute: Callable[[T, str], Awaitable[Booking]]
     done_status: str
     recheck: Callable[[], Awaitable[T | Rejection]] | None = None
-    on_recalled: Callable[[str], None] | None = None
+    on_recalled: Callable[[Booking], str | None] | None = None
     on_executed: Callable[[Booking], None] | None = None
 
 
@@ -179,11 +181,12 @@ async def run_gated[T](
     claimed_ns = clock.monotonic_ns()
     claim = store.claim_or_recall(action.key, scope=action.scope)
     if claim.status == "recalled" and claim.booking_id is not None:
-        return _replay(
+        return await _recall(
             action,
             claim.booking_id,
             recorder=recorder,
             store=store,
+            channel=channel,
             clock=clock,
             claimed_ns=claimed_ns,
         )
@@ -218,7 +221,7 @@ async def run_gated[T](
         recorder.verified(checks, "ok")
         try:
             started_ns = clock.monotonic_ns()
-            booking = await action.execute(subject)
+            booking = await action.execute(subject, action.key)
             release_on_exit = False
             latency_ms = _ms_since(started_ns, clock)
             # Saved and finalized first, so a failure below leaves a booking a retry recalls.
@@ -242,20 +245,32 @@ async def run_gated[T](
             _release(action, store)
 
 
-def _replay[T](
+async def _recall[T](
     action: GatedAction[T],
     booking_id: str,
     *,
     recorder: ActionRecorder,
     store: StateStore,
+    channel: ConfirmationChannel,
     clock: Clock,
     claimed_ns: int,
 ) -> dict[str, Any]:
-    """Return the booking this key already produced. The original approval stands (inv. 2)."""
+    """Return the booking this key already produced. The original approval stands (inv. 2).
+
+    If the tool supplies a new key, run the action under that one instead, gate included.
+    """
     booking = store.get_booking(booking_id)
     latency_ms = _ms_since(claimed_ns, clock)
-    if action.on_recalled is not None:
-        action.on_recalled(booking_id)
+    if action.on_recalled is not None and booking is not None:
+        new_key = action.on_recalled(booking)
+        if new_key is not None:
+            return await run_gated(
+                replace(action, key=new_key),
+                recorder=recorder,
+                store=store,
+                channel=channel,
+                clock=clock,
+            )
     recorder.verified({**action.checks, "idempotency": "recalled"}, "ok")
     recorder.executed(
         provider=action.provider_name,

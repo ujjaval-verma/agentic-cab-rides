@@ -15,7 +15,8 @@ Algorithm:
   3d. Compute generation = count of terminal prior bookings for this intent.
   4. Derive intent-bound idempotency key (intent_hash, generation, nonce).
   5. run_gated (tools/gated.py): claim → gate → provider.confirm() on the verified draft →
-     finalize, then consume_draft + set_booking_intent_hash.
+     finalize, then consume_draft + set_booking_intent_hash. If the key recalls a booking
+     that has since ended, the action runs again under the next generation's key.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -44,6 +45,7 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.types import (
+    TERMINAL_STATUSES,
     AddressRef,
     Booking,
     Draft,
@@ -366,12 +368,20 @@ async def _confirm(
     # process restarts — produces the same key and recalls the booking instead of re-booking.
     key = confirm_idempotency_key(ih, generation, args.intent_override_nonce)
 
-    def record_intent_hash(booking_id: str) -> None:
-        store.set_booking_intent_hash(booking_id, ih)
-
     def close_draft(booking: Booking) -> None:
         store.consume_draft(args.draft_id, at=clock.now())
-        record_intent_hash(booking.booking_id)
+        store.set_booking_intent_hash(booking.booking_id, ih)
+
+    def repair_recalled(booking: Booking) -> str | None:
+        # A confirm that failed after finalizing may have left intent_hash unset, which hides
+        # the booking from the duplicate check and the generation count. Rewriting it is harmless.
+        store.set_booking_intent_hash(booking.booking_id, ih)
+        if booking.status not in TERMINAL_STATUSES:
+            return None
+        # That ride is over, so it must not be reported as confirmed. Now that it is counted,
+        # the generation has advanced and the key is a new one.
+        advanced = store.count_terminal_bookings_by_intent_hash(ih)
+        return confirm_idempotency_key(ih, advanced, args.intent_override_nonce)
 
     # 5. Claim, gate, execute, finalize (invariants 2, 5, 6).
     return await run_gated(
@@ -393,11 +403,9 @@ async def _confirm(
                 expires_at=draft.expires_at,
             ),
             subject=draft,
-            execute=lambda verified: provider.confirm(verified, idempotency_key=key),
+            execute=lambda verified, key: provider.confirm(verified, idempotency_key=key),
             done_status="confirmed",
-            # A confirm that failed after finalizing may have left intent_hash unset, which
-            # would hide the booking from the duplicate check. Rewriting it is harmless.
-            on_recalled=record_intent_hash,
+            on_recalled=repair_recalled,
             on_executed=close_draft,
         ),
         recorder=recorder,

@@ -223,7 +223,7 @@ async def _cancel(
             checks=checks,
             gate=gate,
             subject=booking,
-            execute=lambda current: provider.cancel(current, idempotency_key=key),
+            execute=lambda current, key: provider.cancel(current, idempotency_key=key),
             done_status="cancelled",
             # `booking` predates the gate; a status move while it was open (e.g. a track from
             # another session) would charge a fee the user never approved.

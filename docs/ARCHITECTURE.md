@@ -301,7 +301,10 @@ The gated tool is where most invariants compose. The algorithm
    line-separator characters in interpolated text become spaces, so injected
    text cannot forge a labelled line. After the `executed` row, confirm calls
    `store.consume_draft` and `store.set_booking_intent_hash`. A recall writes the
-   intent hash again, in case the first call failed before reaching it.
+   intent hash again, in case the first call failed before reaching it. If the
+   recalled booking has since ended (cancelled, completed or failed), writing the
+   hash advances `generation`, and confirm runs `run_gated` again with the new key.
+   The user is prompted and gets a new ride, never the old one reported as `confirmed`.
 
 `cancel_booking` is one tool, two-phase under the hood: quote fee → gate on
 fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quote)`,
@@ -319,7 +322,8 @@ Both gated tools run inside an `ActionRecorder` and finish in
 
 1. `store.claim_or_recall(key)`. A recalled key logs a `replayed=true` `executed`
    row and returns the stored booking. The original approval is canonical for the
-   key, so there is no second prompt.
+   key, so there is no second prompt. The exception is a confirm whose recalled booking
+   has ended: it starts again from this step with a new key.
 2. If the tool passed a `Rejection`, reject. This comes before the next step so that
    cancelling a cancelled ride always says so, even if an unfinished claim exists.
 3. If another call holds the claim, return `in_progress`: no prompt, no provider call.
@@ -339,7 +343,7 @@ returned:
 | Gate raised, or the task was cancelled while it was open | Released | Prompts again |
 | Provider call raised or was cancelled | Released | Prompts again and sends the provider the same key |
 | Provider returned, but saving or finalizing failed | Kept, unfinished | Returns `in_progress`; a cancel whose booking was saved returns `already cancelled` |
-| Failure after finalizing | Finalized | Confirm recalls the booking; cancel returns `already cancelled` |
+| Failure after finalizing | Finalized | Confirm recalls the booking, or prompts for a new one if that booking has ended; cancel returns `already cancelled` |
 | Process crashed before finalizing | Kept, unfinished | Returns `in_progress` |
 
 An unfinished claim that is kept never expires. It stops blocking only when the key
