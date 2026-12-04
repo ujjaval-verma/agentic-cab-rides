@@ -48,7 +48,7 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
-from agentic_cab.adapters.policy.yaml_policy import DEFAULT_POLICY_PATH, load_policy
+from agentic_cab.adapters.policy.yaml_policy import DEFAULT_POLICY_PATH, YamlPolicy, load_policy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
@@ -267,6 +267,8 @@ def build_scenario_runtime(
 ) -> Runtime:
     """Wire one deterministic scenario run from its parsed YAML.
 
+    An optional `policy` mapping replaces the default policy for this run.
+
     Each render must be reproducible from a clean slate, so the scenario's DB
     and its writable geocode layer are deleted first. The committed fixtures
     are the only seed and stay read-only, so neither the live web/REPL cache
@@ -303,7 +305,7 @@ def build_scenario_runtime(
         store=store,
         log=JSONLActionLog(log_dir=log_dir),
         sim=sim,
-        policy=load_policy(DEFAULT_POLICY_PATH),
+        policy=YamlPolicy(scn["policy"]) if "policy" in scn else load_policy(DEFAULT_POLICY_PATH),
         channel=ScriptedConfirmationChannel(script=scn["confirmation"]["script"], clock=clock),
         geocoder=build_geocoder(
             cache_dir=run_cache_dir, read_only_dirs=(geocode_fixtures_dir,), http=http
