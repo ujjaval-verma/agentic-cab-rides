@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from structlog.testing import capture_logs
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
@@ -18,6 +20,8 @@ from agentic_cab.core.ids import new_draft_id
 from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
 from agentic_cab.core.types import (
     AddressRef,
+    Booking,
+    Draft,
     Money,
     Option,
     RideIntent,
@@ -25,6 +29,7 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
+from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import (
     ConfirmArgs,
     _intent_route_mismatches,
@@ -248,6 +253,261 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
     outcome = rows[-1]
     assert outcome["status"] == "error"  # noqa: S101 pytest assertion
     assert "provider exploded" in (outcome.get("error") or "")  # noqa: S101 pytest assertion
+
+
+async def _confirm(harness, meter, draft_id: str, channel) -> dict:
+    store, log, clock, sim = harness
+    return await confirm_booking(
+        ConfirmArgs(draft_id=draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=channel,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+
+
+def _confirm_rows(log: JSONLActionLog) -> list[dict]:
+    return [r for r in log.read("S") if r["tool"] == "confirm_booking"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises_in", ["discover", "channel"])
+async def test_exception_before_verification_closes_the_action(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, raises_in: str
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("12 Elm St")
+
+    if raises_in == "discover":
+        monkeypatch.setattr(sim, "discover", boom)
+    else:
+        monkeypatch.setattr(channel, "request", boom)
+
+    with pytest.raises(RuntimeError, match="12 Elm St"):
+        await _confirm(harness, meter, draft_id, channel)
+
+    rows = _confirm_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
+    assert rows[1]["error"] == "RuntimeError"  # type only, never the text (inv. 8)  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_retry_after_provider_exception_prompts_again_with_the_same_key(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+    real_confirm = sim.confirm
+    keys: list[str] = []
+
+    async def fails_once(draft: Draft, idempotency_key: str) -> Booking:
+        keys.append(idempotency_key)
+        if len(keys) == 1:
+            raise RuntimeError("provider exploded")
+        return await real_confirm(draft, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(sim, "confirm", fails_once)
+
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        await _confirm(harness, meter, draft_id, channel)
+    result = await _confirm(harness, meter, draft_id, channel)
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 2  # noqa: S101 pytest assertion
+    assert len(keys) == 2  # noqa: S101 pytest assertion
+    assert keys[0] == keys[1]  # noqa: S101 pytest assertion
+    assert [b.booking_id for b in store.list_active_bookings()] == [result["booking_id"]]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("tty gone"), asyncio.CancelledError()])
+async def test_gate_failure_releases_the_claim(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, error: BaseException
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    broken = CapturingChannel(clock)
+
+    async def boom(_req: ConfirmationRequest) -> ConfirmationResult:
+        raise error
+
+    monkeypatch.setattr(broken, "request", boom)
+
+    with pytest.raises(type(error)):
+        await _confirm(harness, meter, draft_id, broken)
+
+    assert [r["kind"] for r in _confirm_rows(log)] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    result = await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_retry_after_failed_executed_row_recalls_the_booking(
+    harness, tmp_path: Path, meter
+) -> None:
+    """The provider booked and the booking is saved: a retry must not book again."""
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    failing_log = LogFailingOnExecuted(log_dir=tmp_path / "logs")
+    channel = CapturingChannel(clock)
+
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        with pytest.raises(OSError, match="disk full"):
+            await _confirm((store, failing_log, clock, sim), meter, draft_id, channel)
+        booked = store.list_active_bookings()
+        result = await _confirm(harness, meter, draft_id, channel)
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert [b.booking_id for b in booked] == [result["booking_id"]]  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    # The recall repaired the intent_hash the failed call never wrote.
+    again = await _confirm(harness, meter, draft_id, channel)
+    assert again["status"] == "duplicate_intent"  # noqa: S101 pytest assertion
+
+
+async def _fail_confirm_then_cancel(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, fails_at: str
+) -> str:
+    """Book a ride whose confirm fails at `fails_at`, then cancel it. Returns its booking id."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    real_emit = log.emit
+
+    def emit(row: dict) -> None:
+        if row["kind"] == fails_at:
+            raise OSError("disk full")
+        real_emit(row)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        if fails_at in ("executed", "outcome"):
+            m.setattr(log, "emit", emit)
+        else:
+            m.setattr(store, fails_at, boom)
+        with pytest.raises(OSError, match="disk full"):
+            await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+
+    [booked] = store.list_active_bookings()
+    cancelled = await cancel_booking(
+        CancelArgs(booking_id=booked.booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=CapturingChannel(clock),
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+    assert cancelled["status"] == "cancelled"  # noqa: S101 pytest assertion
+    return booked.booking_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fails_at", ["executed", "consume_draft", "set_booking_intent_hash", "outcome"]
+)
+async def test_rebooking_after_a_failed_confirm_was_cancelled_books_a_new_ride(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, fails_at: str
+) -> None:
+    """The key must not recall the cancelled ride and report it as confirmed."""
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    cancelled_id = await _fail_confirm_then_cancel(harness, monkeypatch, meter, fails_at)
+
+    channel = CapturingChannel(clock)
+    draft_id = await _prepare(sim, store, log, clock)
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        result = await _confirm(harness, meter, draft_id, channel)
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert result["booking_id"] != cancelled_id  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+    assert [b.booking_id for b in store.list_active_bookings()] == [result["booking_id"]]  # noqa: S101 pytest assertion
+    # The provider got the key that was claimed and logged, not the cancelled ride's.
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "executed", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[2]["replayed"] is False  # noqa: S101 pytest assertion
+    assert rows[2]["idempotency_key"] == provider_confirm.call_args.kwargs["idempotency_key"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_rebooking_after_failed_finalize_never_reports_the_cancelled_ride(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    """The unfinished claim still blocks, but it says so instead of claiming a booking."""
+    store, log, clock, sim = harness
+    await _fail_confirm_then_cancel(harness, monkeypatch, meter, "finalize_idempotency")
+
+    draft_id = await _prepare(sim, store, log, clock)
+    result = await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+
+    assert result["status"] == "in_progress"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_claim_is_kept_when_saving_a_made_booking_fails(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    """The provider booked but nothing is stored: a retry must not reach the provider."""
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+
+    def boom(_booking: Booking) -> None:
+        raise sqlite3.OperationalError("disk full")
+
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        with monkeypatch.context() as m:
+            m.setattr(store, "put_booking", boom)
+            with pytest.raises(sqlite3.OperationalError):
+                await _confirm(harness, meter, draft_id, channel)
+        result = await _confirm(harness, meter, draft_id, channel)
+
+    assert result["status"] == "in_progress"  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_failed_release_does_not_replace_the_original_exception(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+
+    async def provider_boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("provider exploded")
+
+    def release_boom(*_args: object, **_kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sim, "confirm", provider_boom)
+    monkeypatch.setattr(store, "release_claim", release_boom)
+
+    with capture_logs() as captured, pytest.raises(RuntimeError, match="provider exploded"):
+        await _confirm(harness, meter, draft_id, CapturingChannel(clock))
+
+    assert [e["event"] for e in captured] == ["gated.release_claim_failed"]  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

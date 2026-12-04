@@ -13,11 +13,10 @@ Algorithm:
   3b. Compute intent_hash from stable user inputs + chosen vehicle class.
   3c. Look up active prior booking; if found and no nonce → duplicate_intent (invariant 2).
   3d. Compute generation = count of terminal prior bookings for this intent.
-  4. Derive intent-bound idempotency key (intent_hash, generation, nonce); claim_or_recall.
-  5. Gate via ConfirmationChannel; abort on decline (invariant 2).
-  6. Emit verified row (ok).
-  7. Execute provider.confirm() on the verified draft; put_booking; emit executed row.
-  8. consume_draft + finalize_idempotency + set_booking_intent_hash; emit outcome row.
+  4. Derive intent-bound idempotency key (intent_hash, generation, nonce).
+  5. run_gated (tools/gated.py): claim → gate → provider.confirm() on the verified draft →
+     finalize, then consume_draft + set_booking_intent_hash. If the key recalls a booking
+     that has since ended, the action runs again under the next generation's key.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -35,7 +34,7 @@ from pydantic import BaseModel
 
 from agentic_cab.core.constants import RE_QUOTE_DRIFT_THRESHOLD_CENTS
 from agentic_cab.core.fingerprint import fingerprint
-from agentic_cab.core.ids import confirm_idempotency_key, intent_hash, new_action_id
+from agentic_cab.core.ids import confirm_idempotency_key, intent_hash
 from agentic_cab.core.ports import (
     ActionLog,
     BookingProvider,
@@ -45,9 +44,10 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
-from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import (
+    TERMINAL_STATUSES,
     AddressRef,
+    Booking,
     Draft,
     Option,
     RideIntent,
@@ -55,6 +55,7 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
+from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 DESCRIPTION: Final[str] = "Confirm a draft (gated — user will be asked to approve)."
@@ -196,7 +197,7 @@ def _compute_intent_context(
     """Steps 3a-3d: guard intent type, compute intent_hash, check dedup, derive generation.
 
     Returns (intent_hash_hex, generation, rejection_info | None).
-    rejection_info is a (status, result_dict) tuple for _emit_outcome when not None.
+    rejection_info is a (status, result_dict) tuple for recorder.outcome when not None.
     emit_verified is called with the rejection before returning a non-None rejection.
     """
     # 3a. Intent guard — ride-only for now (appointment hashing tracked in FOLLOWUPS).
@@ -264,77 +265,6 @@ def _compute_intent_context(
     return ih, generation, None
 
 
-def _handle_claim_shortcircuit(
-    claim: Any,
-    *,
-    store: StateStore,
-    log: ActionLog,
-    clock: Clock,
-    provider: BookingProvider,
-    key: str,
-    draft_id: str,
-    session_id: str,
-    action_id: str,
-    requote_drift_cents: int,
-    emit_verified: Callable[..., None],
-    intent_hash_hex: str,
-) -> tuple[str, dict[str, Any] | None] | None:
-    """Handle in_progress and recalled short-circuits after claim_or_recall.
-
-    Returns (status, result_dict) tuple for _emit_outcome when a short-circuit fires,
-    or None when the caller should proceed to the gate and provider call.
-    """
-    if claim.status == "in_progress":
-        emit_verified(
-            {
-                "draft_found": True,
-                "fingerprint_match": True,
-                "requote_price_drift_cents": requote_drift_cents,
-                "idempotency": "in_progress",
-            },
-            "rejected",
-            "concurrent claim in progress",
-        )
-        return "in_progress", {"reason": "concurrent claim"}
-
-    if claim.status == "recalled" and claim.booking_id is not None:
-        # Re-fetch from the store so events and status are current (closes Booking.events
-        # round-trip inconsistency: finalize_idempotency snapshot may have stale events).
-        _bk = store.get_booking(claim.booking_id)
-        # Defensive heal: if the prior confirm crashed between finalize_idempotency and
-        # set_booking_intent_hash, intent_hash is NULL on the booking row. Writing it here
-        # is idempotent (overwrite is a no-op when already set) and ensures future dedup
-        # lookups via find_active_booking_by_intent_hash can find the booking.
-        store.set_booking_intent_hash(claim.booking_id, intent_hash_hex)
-        emit_verified(
-            {
-                "draft_found": True,
-                "fingerprint_match": True,
-                "requote_price_drift_cents": requote_drift_cents,
-                "idempotency": "recalled",
-            },
-            "ok",
-        )
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "executed",
-                "tool": "confirm_booking",
-                "provider": provider.name,
-                "method": "confirm",
-                "idempotency_key": key,
-                "request": {"draft_id": draft_id},
-                "latency_ms": 0,
-                "replayed": True,
-            }
-        )
-        return "confirmed", {"booking_id": _bk.booking_id if _bk else claim.booking_id}
-
-    return None
-
-
 async def confirm_booking(
     args: ConfirmArgs,
     *,
@@ -347,62 +277,34 @@ async def confirm_booking(
     session_id: str,
     turn_id: str,
 ) -> dict[str, Any]:
-    action_id = new_action_id()
-    log.emit(
-        {
-            "ts": clock.now().isoformat(),
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "action_id": action_id,
-            "kind": "requested",
-            "tool": "confirm_booking",
-            "args": {"draft_id": args.draft_id},
-            "actor": "agent",
-        }
-    )
-
-    def _emit_verified(checks: dict[str, Any], result_str: str, reason: str | None = None) -> None:
-        row: dict[str, Any] = {
-            "ts": clock.now().isoformat(),
-            "session_id": session_id,
-            "action_id": action_id,
-            "kind": "verified",
-            "tool": "confirm_booking",
-            "checks": checks,
-            "result": result_str,
-        }
-        if reason is not None:
-            row["reason"] = reason
-        log.emit(row)
-
-    def _emit_outcome(
-        status: str,
-        result: dict[str, Any] | None = None,
-        error: str | None = None,
-    ) -> dict[str, Any]:
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "outcome",
-                "tool": "confirm_booking",
-                "status": status,
-                "result": result,
-                "error": error,
-                **cost_fields(meter.drain()),
-            }
+    with ActionRecorder(
+        tool="confirm_booking",
+        args={"draft_id": args.draft_id},
+        log=log,
+        clock=clock,
+        meter=meter,
+        session_id=session_id,
+        turn_id=turn_id,
+    ) as recorder:
+        return await _confirm(
+            args, recorder=recorder, provider=provider, store=store, channel=channel, clock=clock
         )
-        out: dict[str, Any] = {"status": status, "action_id": action_id}
-        if result:
-            out.update(result)
-        return out
 
+
+async def _confirm(
+    args: ConfirmArgs,
+    *,
+    recorder: ActionRecorder,
+    provider: BookingProvider,
+    store: StateStore,
+    channel: ConfirmationChannel,
+    clock: Clock,
+) -> dict[str, Any]:
     # Steps 1, 2 + 2a: validate draft, fingerprint and intent/route agreement
     draft_or_none, checks, rejection = _validate_draft(args.draft_id, store, clock.now())
     if rejection is not None:
-        _emit_verified(checks, "rejected", rejection)
-        return _emit_outcome("rejected", {"reason": rejection})
+        recorder.verified(checks, "rejected", rejection)
+        return recorder.outcome("rejected", {"reason": rejection})
 
     # Narrowing: _validate_draft guarantees draft is not None when rejection is None
     draft: Draft = draft_or_none  # type: ignore[assignment]
@@ -440,8 +342,8 @@ async def confirm_booking(
                     "requote_price_drift_cents": requote_drift_cents,
                     "new_draft_id": _new_draft_id_for_requote,
                 }
-                _emit_verified(price_changed_checks, "rejected", "price_changed")
-                return _emit_outcome(
+                recorder.verified(price_changed_checks, "rejected", "price_changed")
+                return recorder.outcome(
                     "price_changed",
                     {
                         "new_draft_id": _new_draft_id_for_requote,
@@ -456,93 +358,61 @@ async def confirm_booking(
         nonce=args.intent_override_nonce,
         clock=clock,
         requote_drift_cents=requote_drift_cents,
-        emit_verified=_emit_verified,
+        emit_verified=recorder.verified,
         base_checks=checks,
     )
     if _dedup_rejection is not None:
-        return _emit_outcome(*_dedup_rejection)
+        return recorder.outcome(*_dedup_rejection)
 
-    # 4. Idempotency claim (invariant 5). Key derived from (intent_hash, generation, nonce)
-    # so an agent retry — even across process restarts — produces the same key and hits
-    # claim_or_recall instead of re-booking.
+    # 4. Key derived from (intent_hash, generation, nonce) so an agent retry — even across
+    # process restarts — produces the same key and recalls the booking instead of re-booking.
     key = confirm_idempotency_key(ih, generation, args.intent_override_nonce)
-    claim = store.claim_or_recall(key, scope="confirm")
 
-    # Concurrent or restarted caller: short-circuit without calling the gate or provider.
-    _claim_result = _handle_claim_shortcircuit(
-        claim,
-        store=store,
-        log=log,
-        clock=clock,
-        provider=provider,
-        key=key,
-        draft_id=args.draft_id,
-        session_id=session_id,
-        action_id=action_id,
-        requote_drift_cents=requote_drift_cents,
-        emit_verified=_emit_verified,
-        intent_hash_hex=ih,
-    )
-    if _claim_result is not None:
-        return _emit_outcome(*_claim_result)
-
-    # 5. Gate (invariant 2) — ConfirmationChannel owns the y/n decision
-    req = ConfirmationRequest(
-        subject_id=draft.draft_id,
-        subject_kind="draft",
-        summary=_summary(draft),
-        fingerprint=draft.fingerprint,
-        details={"price_cents": draft.option_snapshot.price.amount_cents},
-        expires_at=draft.expires_at,
-    )
-    confirmation = await channel.request(req)
-    base_checks: dict[str, Any] = {
-        "draft_found": True,
-        "fingerprint_match": True,
-        "requote_price_drift_cents": requote_drift_cents,
-        "confirmation": confirmation.model_dump(mode="json"),
-    }
-    if not confirmation.approved:
-        # Release the in_progress claim so a subsequent retry with the same intent
-        # (same key) is not permanently blocked. Without this, intent-bound keys
-        # turn user-decline into a poison pill — the second attempt would hit
-        # claim_or_recall and short-circuit on "in_progress" forever.
-        store.release_claim(key, scope="confirm")
-        _emit_verified(base_checks, "rejected", "user declined")
-        return _emit_outcome("rejected", {"reason": "user declined"})
-
-    # 6. Emit verified (ok) — after gate passes
-    _emit_verified(base_checks, "ok")
-
-    # 7 + 8. Execute + persist (try/except so the action_id always closes)
-    try:
-        booking = await provider.confirm(draft, idempotency_key=key)
-        # Saved first, so a failure below never loses a ride the provider has booked, and
-        # finalize_idempotency never records a booking a recall could not find.
-        store.put_booking(booking)
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "executed",
-                "tool": "confirm_booking",
-                "provider": provider.name,
-                "method": "confirm",
-                "idempotency_key": key,
-                "request": {"draft_id": args.draft_id},
-                "latency_ms": 0,
-                "replayed": False,
-            }
-        )
+    def close_draft(booking: Booking) -> None:
         store.consume_draft(args.draft_id, at=clock.now())
-        store.finalize_idempotency(key, booking=booking)
         store.set_booking_intent_hash(booking.booking_id, ih)
-    except Exception as e:  # re-raise after closing the action_id in the log
-        _emit_outcome("error", error=str(e))
-        raise
 
-    return _emit_outcome("confirmed", {"booking_id": booking.booking_id})
+    def repair_recalled(booking: Booking) -> str | None:
+        # A confirm that failed after finalizing may have left intent_hash unset, which hides
+        # the booking from the duplicate check and the generation count. Rewriting it is harmless.
+        store.set_booking_intent_hash(booking.booking_id, ih)
+        if booking.status not in TERMINAL_STATUSES:
+            return None
+        # That ride is over, so it must not be reported as confirmed. Now that it is counted,
+        # the generation has advanced and the key is a new one.
+        advanced = store.count_terminal_bookings_by_intent_hash(ih)
+        return confirm_idempotency_key(ih, advanced, args.intent_override_nonce)
+
+    # 5. Claim, gate, execute, finalize (invariants 2, 5, 6).
+    return await run_gated(
+        GatedAction(
+            scope="confirm",
+            key=key,
+            provider_name=provider.name,
+            checks={
+                "draft_found": True,
+                "fingerprint_match": True,
+                "requote_price_drift_cents": requote_drift_cents,
+            },
+            gate=ConfirmationRequest(
+                subject_id=draft.draft_id,
+                subject_kind="draft",
+                summary=_summary(draft),
+                fingerprint=draft.fingerprint,
+                details={"price_cents": draft.option_snapshot.price.amount_cents},
+                expires_at=draft.expires_at,
+            ),
+            subject=draft,
+            execute=lambda verified, key: provider.confirm(verified, idempotency_key=key),
+            done_status="confirmed",
+            on_recalled=repair_recalled,
+            on_executed=close_draft,
+        ),
+        recorder=recorder,
+        store=store,
+        channel=channel,
+        clock=clock,
+    )
 
 
 __all__ = ["ConfirmArgs", "confirm_booking", "confirm_summary"]
