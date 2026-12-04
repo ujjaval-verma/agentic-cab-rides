@@ -42,6 +42,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyPort,
     StateStore,
 )
 from agentic_cab.core.types import (
@@ -271,6 +272,7 @@ async def confirm_booking(
     provider: BookingProvider,
     store: StateStore,
     log: ActionLog,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     meter: CostMeter,
@@ -280,6 +282,7 @@ async def confirm_booking(
     with ActionRecorder(
         tool="confirm_booking",
         args={"draft_id": args.draft_id},
+        policy=policy.ref,
         log=log,
         clock=clock,
         meter=meter,

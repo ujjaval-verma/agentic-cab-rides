@@ -16,6 +16,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyRef,
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
@@ -37,6 +38,7 @@ class ActionRecorder:
         *,
         tool: str,
         args: dict[str, Any],
+        policy: PolicyRef,
         log: ActionLog,
         clock: Clock,
         meter: CostMeter,
@@ -46,6 +48,7 @@ class ActionRecorder:
         self._action_id = new_action_id()
         self._tool = tool
         self._args = args
+        self._policy = policy
         self._log = log
         self._clock = clock
         self._meter = meter
@@ -69,7 +72,13 @@ class ActionRecorder:
     def verified(
         self: Self, checks: dict[str, Any], result: str, reason: str | None = None
     ) -> None:
-        row: dict[str, Any] = {"checks": checks, "result": result}
+        row: dict[str, Any] = {
+            "policy_id": self._policy.policy_id,
+            "policy_version": self._policy.version,
+            "policy_hash": self._policy.content_hash,
+            "checks": checks,
+            "result": result,
+        }
         if reason is not None:
             row["reason"] = reason
         self._emit("verified", row)

@@ -22,7 +22,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import ALLOW_ALL, seed_stops
 
 _START = datetime(2026, 5, 19, 12, 0, tzinfo=UTC)
 
@@ -81,6 +81,7 @@ async def test_re_quote_within_threshold_proceeds(tmp_path: Path, meter) -> None
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -121,6 +122,7 @@ async def test_re_quote_above_threshold_returns_price_changed_with_new_draft(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -162,6 +164,7 @@ async def test_re_quote_above_threshold_returns_price_changed_with_new_draft(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -185,6 +188,7 @@ async def test_re_quote_drift_recorded_in_verified_checks_within_threshold(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -240,6 +244,7 @@ async def test_re_quote_no_intent_snapshot_rejected(tmp_path: Path, meter) -> No
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -270,6 +275,7 @@ async def test_price_drift_stub_test_is_now_a_real_call(tmp_path: Path, meter) -
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,

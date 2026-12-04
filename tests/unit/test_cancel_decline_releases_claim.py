@@ -26,7 +26,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import ALLOW_ALL, seed_stops
 
 
 @pytest.fixture
@@ -74,6 +74,7 @@ async def _book(
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch,
         clock=clock,
         meter=meter,
@@ -110,6 +111,7 @@ async def test_declined_cancel_does_not_block_retry(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=decline_ch,
         clock=clock,
         meter=meter,
@@ -128,6 +130,7 @@ async def test_declined_cancel_does_not_block_retry(harness, meter) -> None:
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=approve_ch,
         clock=clock,
         meter=meter,
@@ -163,6 +166,7 @@ async def test_declined_cancel_leaves_no_unfinalized_claim(harness, meter) -> No
         provider=sim,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=decline_ch,
         clock=clock,
         meter=meter,

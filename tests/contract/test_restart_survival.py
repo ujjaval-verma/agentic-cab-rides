@@ -43,7 +43,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import seed_stops
+from tests._fakes import ALLOW_ALL, seed_stops
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -233,6 +233,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
         provider=sim_a,
         store=store_a,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch1,
         clock=clock,
         meter=meter,
@@ -264,6 +265,7 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
         provider=sim_b,
         store=store_b,
         log=log,
+        policy=ALLOW_ALL,
         channel=ch2,
         clock=clock,
         meter=meter,

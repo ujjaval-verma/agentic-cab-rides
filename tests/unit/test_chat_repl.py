@@ -32,6 +32,7 @@ from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.composition import run_repl
 from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
+from tests._fakes import ALLOW_ALL
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,6 +77,7 @@ def test_build_handlers_has_all_seven_tools(tmp_path: Path, meter) -> None:
         store=deps["store"],
         log=deps["log"],
         clock=deps["clock"],
+        policy=ALLOW_ALL,
         channel=deps["channel"],
         geocoder=deps["geocoder"],
         geocodes=GeocodeLedger(),

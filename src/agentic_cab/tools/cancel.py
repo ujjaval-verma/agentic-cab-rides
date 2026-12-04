@@ -38,6 +38,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     ConfirmationRequest,
     CostMeter,
+    PolicyPort,
     StateStore,
 )
 from agentic_cab.core.types import Booking, Money, NotCancellable, Option, RideOptionDetails
@@ -131,6 +132,7 @@ async def cancel_booking(
     provider: BookingProvider,
     store: StateStore,
     log: ActionLog,
+    policy: PolicyPort,
     channel: ConfirmationChannel,
     clock: Clock,
     meter: CostMeter,
@@ -141,6 +143,7 @@ async def cancel_booking(
     with ActionRecorder(
         tool="cancel_booking",
         args={"booking_id": args.booking_id},
+        policy=policy.ref,
         log=log,
         clock=clock,
         meter=meter,

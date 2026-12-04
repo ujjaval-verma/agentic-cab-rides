@@ -131,6 +131,8 @@ _COMPOSED_ADAPTERS = (
     "CLIConfirmationChannel",
     "ScriptedConfirmationChannel",
     "FrozenClock",
+    "YamlPolicy",
+    "load_policy",
 )
 
 

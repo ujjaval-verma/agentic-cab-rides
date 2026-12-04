@@ -23,7 +23,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import CapturingChannel, seed_stops
+from tests._fakes import ALLOW_ALL, CapturingChannel, seed_stops
 
 ProviderFixture = tuple[BookingProvider, Callable[[], Intent]]
 
@@ -120,6 +120,7 @@ async def test_discover_prepare_confirm_through_the_tools(
         provider=provider,
         store=store,
         log=log,
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
@@ -156,6 +157,7 @@ async def test_unknown_draft_is_rejected_before_the_provider(
             provider=provider,
             store=store,
             log=log,
+            policy=ALLOW_ALL,
             channel=channel,
             clock=clock,
             meter=meter,

@@ -20,7 +20,7 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.tools.catalog import build_handlers
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
-from tests._fakes import DEFAULT_COORDS, CapturingChannel, StubGeocoder
+from tests._fakes import ALLOW_ALL, DEFAULT_COORDS, CapturingChannel, StubGeocoder
 
 _INJECTED_TEXT = "Injected Plaza"
 _INJECTED_LAT = 51.5007
@@ -39,6 +39,7 @@ async def test_injected_route_text_and_coords_never_reach_the_gate(tmp_path: Pat
         store=store,
         log=log,
         clock=clock,
+        policy=ALLOW_ALL,
         channel=channel,
         geocoder=StubGeocoder(),
         geocodes=GeocodeLedger(),

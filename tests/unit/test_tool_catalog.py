@@ -27,6 +27,7 @@ from agentic_cab.core.types import AddressRef, BookingStatus, RideIntent
 from agentic_cab.tools.catalog import CATALOG, ToolHandler, build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.registry import pydantic_to_anthropic_tool
+from tests._fakes import ALLOW_ALL
 
 _NAMES = [
     "geocode_address",
@@ -98,6 +99,7 @@ def _handlers(tmp_path: Path, meter: CostMeter, turn_id_ref: list[str]) -> dict[
         store=store,
         log=JSONLActionLog(log_dir=tmp_path / "logs"),
         clock=clock,
+        policy=ALLOW_ALL,
         channel=ScriptedConfirmationChannel(script=[], clock=clock),
         geocoder=NominatimGeocoder(
             cache=GeocodeCache(cache_dir=tmp_path / "geocode"), http=MagicMock()
@@ -143,6 +145,7 @@ async def test_track_handler_persists_through_session_store(
         store=store,
         log=JSONLActionLog(log_dir=tmp_path / "logs"),
         clock=clock,
+        policy=ALLOW_ALL,
         channel=ScriptedConfirmationChannel(script=[], clock=clock),
         geocoder=NominatimGeocoder(
             cache=GeocodeCache(cache_dir=tmp_path / "geocode"), http=MagicMock()

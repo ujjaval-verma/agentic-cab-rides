@@ -295,6 +295,15 @@ def test_web_dependencies_leave_nothing_open_when_a_mkdir_step_fails(
         model.close.assert_called_once_with()
 
 
+def test_web_dependencies_open_nothing_when_the_policy_is_invalid(tmp_path: Path) -> None:
+    with (
+        patch("agentic_cab.composition.load_policy", side_effect=ValueError("bad policy")),
+        pytest.raises(ValueError, match="bad policy"),
+    ):
+        _web_deps(tmp_path)
+    assert list(tmp_path.iterdir()) == []  # noqa: S101 pytest assertion
+
+
 def test_new_web_session_adapters_are_fresh_per_session() -> None:
     clock = SystemClock()
     a = new_web_session_adapters(clock=clock)

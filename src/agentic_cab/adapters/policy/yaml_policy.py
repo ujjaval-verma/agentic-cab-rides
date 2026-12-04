@@ -105,15 +105,11 @@ class YamlPolicy:
 
     def __init__(self: Self, document: object) -> None:
         self._document = _PolicyDocument.model_validate(document)
-        self._ref = PolicyRef(
+        self.ref = PolicyRef(
             policy_id=self._document.policy_id,
             version=self._document.version,
             content_hash=fingerprint(self._document),
         )
-
-    @property
-    def ref(self: Self) -> PolicyRef:
-        return self._ref
 
     def evaluate(self: Self, request: PolicyRequest) -> PolicyDecision:
         if isinstance(request, CancelPolicyRequest):

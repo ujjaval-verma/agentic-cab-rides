@@ -42,6 +42,7 @@ from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests._fakes import ALLOW_ALL
 
 # ---------------------------------------------------------------------------
 # Constants — shared between both paths
@@ -265,6 +266,7 @@ async def _run_happy_path_sequence(
         provider=store._sim,  # type: ignore[attr-defined]
         store=store,
         log=log,  # type: ignore[arg-type]
+        policy=ALLOW_ALL,
         channel=channel,
         clock=clock,
         meter=meter,
