@@ -250,6 +250,51 @@ async def test_provider_exception_closes_log_with_outcome(harness, monkeypatch, 
     assert "provider exploded" in (outcome.get("error") or "")  # noqa: S101 pytest assertion
 
 
+async def _confirm(harness, meter, draft_id: str, channel) -> dict:
+    store, log, clock, sim = harness
+    return await confirm_booking(
+        ConfirmArgs(draft_id=draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=channel,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+
+
+def _confirm_rows(log: JSONLActionLog) -> list[dict]:
+    return [r for r in log.read("S") if r["tool"] == "confirm_booking"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises_in", ["discover", "channel"])
+async def test_exception_before_verification_closes_the_action(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, raises_in: str
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("12 Elm St")
+
+    if raises_in == "discover":
+        monkeypatch.setattr(sim, "discover", boom)
+    else:
+        monkeypatch.setattr(channel, "request", boom)
+
+    with pytest.raises(RuntimeError, match="12 Elm St"):
+        await _confirm(harness, meter, draft_id, channel)
+
+    rows = _confirm_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
+    assert rows[1]["error"] == "RuntimeError"  # type only, never the text (inv. 8)  # noqa: S101 pytest assertion
+
+
 @pytest.mark.asyncio
 async def test_booking_is_saved_before_the_executed_row(harness, tmp_path: Path, meter) -> None:
     """The provider has booked: a log failure must not lose the booking."""

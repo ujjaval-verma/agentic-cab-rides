@@ -36,7 +36,7 @@ from typing import Any, Final
 from pydantic import BaseModel
 
 from agentic_cab.core.fingerprint import canonical_json
-from agentic_cab.core.ids import cancel_idempotency_key, new_action_id
+from agentic_cab.core.ids import cancel_idempotency_key
 from agentic_cab.core.ports import (
     ActionLog,
     BookingProvider,
@@ -46,8 +46,8 @@ from agentic_cab.core.ports import (
     CostMeter,
     StateStore,
 )
-from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import Booking, Money, NotCancellable, Option, RideOptionDetails
+from agentic_cab.tools.gated import ActionRecorder
 from agentic_cab.tools.summary_format import money_text, one_line, stop_line, when_text
 
 DESCRIPTION: Final[str] = (
@@ -142,62 +142,41 @@ async def cancel_booking(
     turn_id: str,
     key_factory: Callable[[str, int, str], str] = cancel_idempotency_key,
 ) -> dict[str, Any]:
-    action_id = new_action_id()
-    log.emit(
-        {
-            "ts": clock.now().isoformat(),
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "action_id": action_id,
-            "kind": "requested",
-            "tool": "cancel_booking",
-            "args": {"booking_id": args.booking_id},
-            "actor": "agent",
-        }
-    )
-
-    def _emit_verified(checks: dict[str, Any], result_str: str, reason: str | None = None) -> None:
-        row: dict[str, Any] = {
-            "ts": clock.now().isoformat(),
-            "session_id": session_id,
-            "action_id": action_id,
-            "kind": "verified",
-            "tool": "cancel_booking",
-            "checks": checks,
-            "result": result_str,
-        }
-        if reason is not None:
-            row["reason"] = reason
-        log.emit(row)
-
-    def _emit_outcome(
-        status: str,
-        result: dict[str, Any] | None = None,
-        error: str | None = None,
-    ) -> dict[str, Any]:
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "outcome",
-                "tool": "cancel_booking",
-                "status": status,
-                "result": result,
-                "error": error,
-                **cost_fields(meter.drain()),
-            }
+    with ActionRecorder(
+        tool="cancel_booking",
+        args={"booking_id": args.booking_id},
+        log=log,
+        clock=clock,
+        meter=meter,
+        session_id=session_id,
+        turn_id=turn_id,
+    ) as recorder:
+        return await _cancel(
+            args,
+            recorder=recorder,
+            provider=provider,
+            store=store,
+            channel=channel,
+            clock=clock,
+            key_factory=key_factory,
         )
-        out: dict[str, Any] = {"status": status, "action_id": action_id}
-        if result:
-            out.update(result)
-        return out
 
+
+async def _cancel(
+    args: CancelArgs,
+    *,
+    recorder: ActionRecorder,
+    provider: BookingProvider,
+    store: StateStore,
+    channel: ConfirmationChannel,
+    clock: Clock,
+    key_factory: Callable[[str, int, str], str],
+) -> dict[str, Any]:
     # Step 1: Load booking; reject if missing.
     booking = store.get_booking(args.booking_id)
     if booking is None:
-        _emit_verified({"booking_found": False}, "rejected", "unknown booking")
-        return _emit_outcome("rejected", {"reason": "unknown booking"})
+        recorder.verified({"booking_found": False}, "rejected", "unknown booking")
+        return recorder.outcome("rejected", {"reason": "unknown booking"})
 
     # Step 2: Quote BEFORE deriving the idempotency key. The key is bound to
     # (booking_id, fee_cents, status_at_quote) so the user's fee-consent is captured in the
@@ -221,7 +200,7 @@ async def cancel_booking(
         # Re-fetch from the store so events and status are current (closes Booking.events
         # round-trip inconsistency: finalize_idempotency snapshot may have stale events).
         recalled_booking = store.get_booking(claim.booking_id)
-        _emit_verified(
+        recorder.verified(
             {
                 "booking_found": True,
                 "status": booking.status.value,
@@ -229,23 +208,15 @@ async def cancel_booking(
             },
             "ok",
         )
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "executed",
-                "tool": "cancel_booking",
-                "provider": provider.name,
-                "method": "cancel",
-                "idempotency_key": key,
-                "request": {"booking_id": args.booking_id},
-                "latency_ms": 0,
-                "replayed": True,
-            }
+        recorder.executed(
+            provider=provider.name,
+            method="cancel",
+            idempotency_key=key,
+            latency_ms=0,
+            replayed=True,
         )
         booking_id_out = recalled_booking.booking_id if recalled_booking else claim.booking_id
-        return _emit_outcome("cancelled", {"booking_id": booking_id_out})
+        return recorder.outcome("cancelled", {"booking_id": booking_id_out})
 
     # Step 4: A NotCancellable quote rejects BEFORE the gate (AFTER the recall check).
     if isinstance(quote, NotCancellable):
@@ -254,8 +225,8 @@ async def cancel_booking(
             if quote.reason == "already_terminal"
             else f"cannot cancel; ride in status={status_at_quote!r}"
         )
-        _emit_verified({"booking_found": True, "status": status_at_quote}, "rejected", reason)
-        return _emit_outcome("rejected", {"reason": reason})
+        recorder.verified({"booking_found": True, "status": status_at_quote}, "rejected", reason)
+        return recorder.outcome("rejected", {"reason": reason})
 
     # Step 5: Gate (invariant 2) — ConfirmationChannel owns the y/n decision.
     fee = quote.fee
@@ -284,8 +255,8 @@ async def cancel_booking(
         # (booking_id, fee_cents, status_at_quote) is not permanently blocked.
         # Symmetric to confirm_booking's release on decline (invariant 5).
         store.release_claim(key, scope="cancel")
-        _emit_verified(base_checks, "rejected", "user declined")
-        return _emit_outcome("rejected", {"reason": "user declined"})
+        recorder.verified(base_checks, "rejected", "user declined")
+        return recorder.outcome("rejected", {"reason": "user declined"})
 
     # Step 5a: Re-read the booking and re-quote after approval. `booking` predates the gate;
     # a status move while the gate was open (e.g. a track from another session) would charge
@@ -296,38 +267,30 @@ async def cancel_booking(
     if current is None:
         # Release the claim as on a decline: the approved intent was never executed.
         store.release_claim(key, scope="cancel")
-        _emit_verified({**base_checks, "requote": requote_change}, "rejected", "quote changed")
-        return _emit_outcome("rejected", {"reason": "quote changed"})
+        recorder.verified({**base_checks, "requote": requote_change}, "rejected", "quote changed")
+        return recorder.outcome("rejected", {"reason": "quote changed"})
 
     # Step 6: Emit verified(ok) — after gate passes.
-    _emit_verified(base_checks, "ok")
+    recorder.verified(base_checks, "ok")
 
     # Steps 7 + 8: Execute + persist (try/except so the action_id always closes).
     try:
         updated_booking = await provider.cancel(current, idempotency_key=key)
         # Saved first, so a failure below never leaves a cancelled ride stored as active.
         store.put_booking(updated_booking)
-        log.emit(
-            {
-                "ts": clock.now().isoformat(),
-                "session_id": session_id,
-                "action_id": action_id,
-                "kind": "executed",
-                "tool": "cancel_booking",
-                "provider": provider.name,
-                "method": "cancel",
-                "idempotency_key": key,
-                "request": {"booking_id": args.booking_id},
-                "latency_ms": 0,
-                "replayed": False,
-            }
+        recorder.executed(
+            provider=provider.name,
+            method="cancel",
+            idempotency_key=key,
+            latency_ms=0,
+            replayed=False,
         )
         store.finalize_idempotency(key, booking=updated_booking)
     except Exception as e:  # re-raise after closing the action_id in the log
-        _emit_outcome("error", error=str(e))
+        recorder.fail(str(e))
         raise
 
-    return _emit_outcome("cancelled", {"booking_id": updated_booking.booking_id})
+    return recorder.outcome("cancelled", {"booking_id": updated_booking.booking_id})
 
 
 __all__ = ["CancelArgs", "cancel_booking", "cancel_summary"]

@@ -662,6 +662,53 @@ async def test_cancel_booking_gone_after_gate_rejects_and_releases_claim(
     assert store.claim_or_recall(key, scope="cancel").status == "new"  # noqa: S101 pytest assertion
 
 
+async def _cancel(harness, meter, booking_id: str, channel) -> dict:
+    store, log, clock, sim = harness
+    return await cancel_booking(
+        CancelArgs(booking_id=booking_id),
+        provider=sim,
+        store=store,
+        log=log,
+        channel=channel,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T2",
+    )
+
+
+def _cancel_rows(log: JSONLActionLog) -> list[dict]:
+    return [r for r in log.read("S") if r["tool"] == "cancel_booking"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("good_quotes", [0, 1], ids=["first quote", "re-quote after approval"])
+async def test_cancel_quote_exception_closes_the_action(
+    harness, monkeypatch: pytest.MonkeyPatch, meter, good_quotes: int
+) -> None:
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    real_quote = sim.quote_cancel_fee
+    quotes = 0
+
+    async def failing_quote(booking: Booking) -> object:
+        nonlocal quotes
+        quotes += 1
+        if quotes > good_quotes:
+            raise RuntimeError("12 Elm St")
+        return await real_quote(booking)
+
+    monkeypatch.setattr(sim, "quote_cancel_fee", failing_quote)
+
+    with pytest.raises(RuntimeError, match="12 Elm St"):
+        await _cancel(harness, meter, booking_id, _SpyChannel(clock))
+
+    rows = _cancel_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
+    assert rows[1]["error"] == "RuntimeError"  # type only, never the text (inv. 8)  # noqa: S101 pytest assertion
+
+
 @pytest.mark.asyncio
 async def test_cancelled_booking_is_saved_before_the_executed_row(
     harness, tmp_path: Path, meter
