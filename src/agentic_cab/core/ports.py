@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
 from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictInt, model_validator
 
 from agentic_cab.core.types import (
     AddressRef,
@@ -21,6 +23,7 @@ from agentic_cab.core.types import (
     Draft,
     Intent,
     LLMCall,
+    Money,
     NotCancellable,
     Option,
 )
@@ -91,6 +94,77 @@ class PendingConfirmationRecord:
 @runtime_checkable
 class ConfirmationChannel(Protocol):
     async def request(self: Self, req: ConfirmationRequest) -> ConfirmationResult: ...
+
+
+# ---------- PolicyPort ----------
+
+
+class PolicyReason(StrEnum):
+    """Why a policy did not simply allow a ride. Codes only, so no address can leak (inv. 8)."""
+
+    OVER_RIDE_CAP = "over_ride_cap"
+    OVER_DAILY_CAP = "over_daily_cap"
+    OVER_SURGE_CAP = "over_surge_cap"
+    OUTSIDE_TIME_WINDOW = "outside_time_window"
+    OUTSIDE_GEOFENCE = "outside_geofence"
+    CURRENCY_MISMATCH = "currency_mismatch"
+
+
+class PolicyRef(BaseModel):
+    """Which policy is in force. ``content_hash`` changes with any rule, bumped version or not."""
+
+    model_config = ConfigDict(frozen=True)
+    policy_id: str
+    version: int
+    content_hash: str
+
+
+class GeoPoint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    lat: float
+    lng: float
+
+
+class RidePolicyRequest(BaseModel):
+    """A ride about to be put to the human. ``spent_today_cents`` excludes this ride."""
+
+    model_config = ConfigDict(frozen=True)
+    price: Money
+    spent_today_cents: StrictInt
+    pickup_at: AwareDatetime
+    surge_multiplier: Decimal | None
+    pickup: GeoPoint
+    dropoff: GeoPoint
+
+
+class CancelPolicyRequest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    booking_id: str
+
+
+PolicyRequest = RidePolicyRequest | CancelPolicyRequest
+
+
+class PolicyDecision(BaseModel):
+    """``escalate`` means the human must be shown the reasons before deciding."""
+
+    model_config = ConfigDict(frozen=True)
+    decision: Literal["allow", "deny", "escalate"]
+    reasons: tuple[PolicyReason, ...] = ()
+
+    @model_validator(mode="after")
+    def _only_allow_has_no_reason(self: Self) -> Self:
+        if (self.decision == "allow") == bool(self.reasons):
+            raise ValueError("deny and escalate need a reason; allow has none")
+        return self
+
+
+@runtime_checkable
+class PolicyPort(Protocol):
+    @property
+    def ref(self: Self) -> PolicyRef: ...
+
+    def evaluate(self: Self, request: PolicyRequest) -> PolicyDecision: ...
 
 
 # ---------- Clock ----------
