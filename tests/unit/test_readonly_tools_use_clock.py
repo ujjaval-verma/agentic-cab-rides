@@ -121,6 +121,9 @@ class _StubStore:
     ) -> bool:
         raise NotImplementedError
 
+    def booked_cents_since(self, since: object, currency: str) -> int:
+        raise NotImplementedError
+
     def claim_or_recall(self, key: str, scope: Literal["confirm", "cancel"]) -> ClaimResult:
         raise NotImplementedError
 

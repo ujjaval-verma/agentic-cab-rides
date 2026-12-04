@@ -91,6 +91,9 @@ class _StubStore:
     def list_active_bookings(self) -> list[Booking]:
         return self._bookings
 
+    def booked_cents_since(self, since: datetime, currency: str) -> int:
+        raise NotImplementedError
+
     def claim_or_recall(self, key: str, scope: Any) -> Any:
         raise NotImplementedError
 

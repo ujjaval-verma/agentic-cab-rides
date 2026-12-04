@@ -225,6 +225,10 @@ class StateStore(Protocol):
 
     def list_active_bookings(self: Self) -> list[Booking]: ...
 
+    def booked_cents_since(self: Self, since: datetime, currency: str) -> int:
+        """Total price of the bookings made from ``since`` on, less cancelled and failed ones."""
+        ...
+
     # Idempotency
     def claim_or_recall(
         self: Self, key: str, scope: Literal["confirm", "cancel"]
