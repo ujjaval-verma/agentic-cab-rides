@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.adapters.policy.yaml_policy import YamlPolicy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
@@ -1109,6 +1110,106 @@ async def test_policy_sees_the_fingerprinted_option_and_the_days_spend(harness, 
         pickup=GeoPoint(lat=37.7749, lng=-122.4194),
         dropoff=GeoPoint(lat=37.7849, lng=-122.4094),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "status"), [("approve", "confirmed"), ("decline", "rejected")])
+async def test_escalated_ride_shows_the_human_every_reason(
+    harness, meter, answer: str, status: str
+) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    shown: list[str] = []
+
+    class RecordingChannel(ScriptedConfirmationChannel):
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            shown.append(req.summary)
+            return await super().request(req)
+
+    channel = RecordingChannel(script=[{"match": "Policy:", "action": answer}], clock=clock)
+    escalation = PolicyDecision(decision="escalate", reasons=tuple(PolicyReason))
+
+    result = await _confirm(harness, meter, draft_id, channel, StubPolicy(lambda _r: escalation))
+
+    assert result["status"] == status  # noqa: S101 pytest assertion
+    assert len(store.list_active_bookings()) == (status == "confirmed")  # noqa: S101 pytest assertion
+    draft = store.get_draft(draft_id)
+    policy_line = (
+        "Policy: over the per-ride spend cap; over the daily spend cap; surge is above the cap;"
+        " outside the allowed hours; outside the service area; not in the policy's currency"
+    )
+    assert shown == [f"{confirm_summary(draft.option_snapshot)}\n{policy_line}"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_two_open_prompts_cannot_exceed_the_daily_cap_together(harness, meter) -> None:
+    from unittest.mock import patch
+
+    store, log, clock, sim = harness
+
+    class HeldChannel(CapturingChannel):
+        def __init__(self) -> None:
+            super().__init__(clock)
+            self.opened = asyncio.Event()
+            self.answer = asyncio.Event()
+
+        async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+            self.opened.set()
+            await self.answer.wait()
+            return await super().request(req)
+
+    draft_ids = [await _prepare(sim, store, log, clock, party_size=n) for n in (1, 2)]
+    prices = [store.get_draft(d).option_snapshot.price.amount_cents for d in draft_ids]
+    policy = YamlPolicy(
+        {
+            "policy_id": "daily",
+            "version": 1,
+            "currency": "USD",
+            "rules": {"daily_spend_cap": {"max_cents": sum(prices) - 1}},
+        }
+    )
+    channels = [HeldChannel(), HeldChannel()]
+
+    with patch.object(sim, "confirm", wraps=sim.confirm) as provider_confirm:
+        tasks = [
+            asyncio.create_task(_confirm(harness, meter, draft_id, channel, policy))
+            for draft_id, channel in zip(draft_ids, channels, strict=True)
+        ]
+        for channel in channels:
+            await asyncio.wait_for(channel.opened.wait(), timeout=5)
+        results = []
+        for channel, task in zip(channels, tasks, strict=True):
+            channel.answer.set()
+            results.append(await task)
+
+    assert [r["status"] for r in results] == ["confirmed", "rejected"]  # noqa: S101 pytest assertion
+    assert results[1]["reason"] == "policy changed: over_daily_cap"  # noqa: S101 pytest assertion
+    assert provider_confirm.call_count == 1  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_escalation_the_human_never_saw_stops_the_ride(harness, meter) -> None:
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    channel = CapturingChannel(clock)
+    decisions = [
+        PolicyDecision(decision="allow"),
+        PolicyDecision(decision="escalate", reasons=(PolicyReason.OUTSIDE_TIME_WINDOW,)),
+    ]
+
+    result = await _confirm(
+        harness, meter, draft_id, channel, StubPolicy(lambda _r: decisions.pop(0))
+    )
+
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    rows = _confirm_rows(log)
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["policy"]["decision"] == "allow"  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["policy_recheck"] == {  # noqa: S101 pytest assertion
+        "decision": "escalate",
+        "reasons": ["outside_time_window"],
+    }
 
 
 _ROUTE_WHEN = datetime(2026, 5, 19, 12, 30, tzinfo=UTC)

@@ -17,6 +17,7 @@ from agentic_cab.core.ports import (
     ConfirmationRequest,
     CostMeter,
     PolicyPort,
+    PolicyReason,
     PolicyRef,
     PolicyRequest,
     StateStore,
@@ -25,6 +26,16 @@ from agentic_cab.core.pricing import cost_fields
 from agentic_cab.core.types import Booking
 
 _log = structlog.get_logger(__name__)
+
+# What the human reads on an escalated action. Fixed text, so nothing can be injected into it.
+_REASON_TEXT: dict[PolicyReason, str] = {
+    PolicyReason.OVER_RIDE_CAP: "over the per-ride spend cap",
+    PolicyReason.OVER_DAILY_CAP: "over the daily spend cap",
+    PolicyReason.OVER_SURGE_CAP: "surge is above the cap",
+    PolicyReason.OUTSIDE_TIME_WINDOW: "outside the allowed hours",
+    PolicyReason.OUTSIDE_GEOFENCE: "outside the service area",
+    PolicyReason.CURRENCY_MISMATCH: "not in the policy's currency",
+}
 
 
 class ActionRecorder:
@@ -259,22 +270,34 @@ async def _authorize[T](
     policy: PolicyPort,
     channel: ConfirmationChannel,
 ) -> tuple[dict[str, Any], T | Rejection]:
-    """Put the action to the policy, then the human.
+    """Put the action to the policy, then the human, then the policy again.
 
-    Returns the checks made, and what to execute on or why not.
+    The second evaluation sees what changed while the prompt was open, such as another ride
+    booked under the same daily cap. Returns the checks made, and what to execute on or why not.
     """
     decision = policy.evaluate(action.policy_request())
     checks = {**action.checks, "policy": decision.model_dump(mode="json")}
     if decision.decision == "deny":
         return checks, Rejection(f"policy denied: {', '.join(decision.reasons)}")
+    if decision.decision == "escalate":
+        reasons = "; ".join(_REASON_TEXT[reason] for reason in decision.reasons)
+        gate = gate.model_copy(update={"summary": f"{gate.summary}\nPolicy: {reasons}"})
 
     confirmation = await channel.request(gate)
     checks["confirmation"] = confirmation.model_dump(mode="json")
     if not confirmation.approved:
         return checks, Rejection("user declined")
-    if action.recheck is not None:
-        return checks, await action.recheck()
-    return checks, action.subject
+    subject = action.subject if action.recheck is None else await action.recheck()
+    if isinstance(subject, Rejection):
+        return checks, subject
+
+    latest = policy.evaluate(action.policy_request())
+    if latest.decision != "allow" and latest != decision:  # not what the human approved
+        return checks, Rejection(
+            f"policy changed: {', '.join(latest.reasons)}",
+            {"policy_recheck": latest.model_dump(mode="json")},
+        )
+    return checks, subject
 
 
 async def _recall[T](
