@@ -206,11 +206,11 @@ an invariant, read the file in the "Enforced in" column.
 | # | Invariant (abbrev.) | Enforced in |
 |---|---------------------|-------------|
 | 1 | Strict layer dependency direction | This document + code review, plus `tests/unit/test_import_boundaries.py` (AST check: `agent/` imports no adapter or shell module, `tools/` imports no adapter, agent or shell module; no adapter imports or names a `StateStore`; only `tools/catalog.py` declares tools; only `composition.py` constructs session adapters). Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
-| 2 | Structural confirmation gate | `tools/confirm.py`, `tools/cancel.py`, `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
+| 2 | Structural confirmation gate | `tools/gated.py::run_gated` (the only `channel.request` call; `tools/confirm.py` and `tools/cancel.py` both go through it), `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
-| 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
-| 6 | Four-row action log per gated action | `tools/confirm.py`, `tools/cancel.py`, `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action |
+| 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `tools/gated.py::run_gated` (claim, release, finalize), `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
+| 6 | Four-row action log per gated action | `tools/gated.py::ActionRecorder` (every `requested` row gets an `outcome` row, also on an exception), `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action |
 | 7 | Persistence split (SQLite vs JSONL) | `adapters/state_store.py`, `adapters/action_log.py` |
 | 8 | PII redaction at the log boundary | `adapters/action_log.py::redact`; `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` takes each stop (`formatted`, lat, lng) verbatim from the session geocode ledger (`tools/geocode_ledger.py`) by the `geocode_id` that `geocode_address` returned, so the discover requested row holds only ids + `party_size` and logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
 | 9 | Determinism in scenarios | `adapters/clock.py::FrozenClock`, `core/constants.py::MODEL_ID`, seeded RNGs |
@@ -291,33 +291,65 @@ The gated tool is where most invariants compose. The algorithm
    after a previous trip finishes). The key is invariant across `draft_id`
    regeneration and across process restarts — closing cross-session dedup
    (scenario `06_cross_session_dedup`).
-6. **`store.claim_or_recall(key, "confirm")`.** If recalled, short-circuit
-   with a `replayed=true` executed row and return the recalled booking — the
-   original channel approval is canonical for this key (no re-prompt).
-7. **`await channel.request(ConfirmationRequest(...))`.** The `summary` the
+6. **`run_gated`** (below) with the key, the verified draft and a
+   `ConfirmationRequest`. The `summary` the
    human approves on is rendered by `confirm_summary(draft.option_snapshot)`
    from the fingerprinted snapshot only — never from `intent_snapshot`, tool
    args or the `prepare_booking` result. It is a `Confirm {title}?` header plus
    fixed labelled lines: `Pickup:` and `Dropoff:` (formatted text and
    coordinates), `Pickup time:`, `Party size:`, `Price:`. Control and
    line-separator characters in interpolated text become spaces, so injected
-   text cannot forge a labelled line. If approved →
-   `provider.confirm(draft, idempotency_key)` on the verified draft, then
-   `store.put_booking(booking)`, the `executed` row, `store.consume_draft` and
-   `store.finalize_idempotency(key, booking)`. The booking is saved first, so a
-   later failure never loses a ride the provider has booked. A user-decline calls
-   `release_claim` so a retry with identical intent re-derives the same key
-   but finds it fresh — declines do not become poison pills.
+   text cannot forge a labelled line. After the `executed` row, confirm calls
+   `store.consume_draft` and `store.set_booking_intent_hash`. A recall writes the
+   intent hash again, in case the first call failed before reaching it.
 
 `cancel_booking` is one tool, two-phase under the hood: quote fee → gate on
 fee → execute. Cancel keys are bound to `(booking_id, fee_cents, status_at_quote)`,
 taken from the typed quote (`status_at_quote` as its plain string value; a
-`NotCancellable` quote contributes `fee_cents=0`). A `NotCancellable` quote rejects
-after the idempotency recall check and before the gate, so the action still closes
-with `requested`, `verified(rejected)`, `outcome(rejected)`. After approval the tool
-re-reads the booking and re-quotes it. If the fee or status changed, or the booking is
-gone, it releases the claim and rejects with `quote changed`. Otherwise it passes the
-re-read booking to `provider.cancel` and saves the result before the `executed` row.
+`NotCancellable` quote contributes `fee_cents=0`). It then calls `run_gated` with
+either a `ConfirmationRequest` or, for a `NotCancellable` quote, a `Rejection`. Its
+post-approval check re-reads the booking and re-quotes it. If the fee or status
+changed, or the booking is gone, it rejects with `quote changed`. Otherwise the
+re-read booking goes to `provider.cancel`.
+
+### Shared skeleton: `run_gated`
+
+Both gated tools run inside an `ActionRecorder` and finish in
+`tools/gated.py::run_gated`, which does this in order:
+
+1. `store.claim_or_recall(key)`. A recalled key logs a `replayed=true` `executed`
+   row and returns the stored booking. The original approval is canonical for the
+   key, so there is no second prompt.
+2. If the tool passed a `Rejection`, reject. This comes before the next step so that
+   cancelling a cancelled ride always says so, even if an unfinished claim exists.
+3. If another call holds the claim, return `in_progress`: no prompt, no provider call.
+4. `channel.request(...)`. Reject on decline.
+5. The tool's post-approval check, if any. Reject if it fails.
+6. Log `verified(ok)` and call the provider.
+7. `store.put_booking`, `store.finalize_idempotency`, then the `executed` row. Saving
+   first means a later failure never loses a ride the provider has booked.
+8. The tool's follow-up writes.
+
+Only the call that created a claim releases it, and never after the provider has
+returned:
+
+| What happened | Claim | A retry with the same key |
+|---------------|-------|---------------------------|
+| User declined, or the post-approval check failed | Released | Prompts again |
+| Gate raised, or the task was cancelled while it was open | Released | Prompts again |
+| Provider call raised or was cancelled | Released | Prompts again and sends the provider the same key |
+| Provider returned, but saving or finalizing failed | Kept, unfinished | Returns `in_progress`; a cancel whose booking was saved returns `already cancelled` |
+| Failure after finalizing | Finalized | Confirm recalls the booking; cancel returns `already cancelled` |
+| Process crashed before finalizing | Kept, unfinished | Returns `in_progress` |
+
+An unfinished claim that is kept never expires. It stops blocking only when the key
+changes: for a cancel, when the ride's status or fee changes.
+
+Retrying after a provider exception is safe only if the provider honours
+`idempotency_key`: a timeout can hide a call that succeeded, and the same key then
+returns the same booking. The key must also stay the same. A "now" ride retried in a
+later 10-minute bucket, or with a new nonce, gets a different key, so the provider
+cannot recognise it as a retry.
 
 `track_booking` is not gated, but it is not purely read-only. It loads the booking (an
 unknown id is an error and never reaches the provider) and passes it to
@@ -365,7 +397,7 @@ identity.
 // executed
 {"ts":"...","action_id":"...","tool":"confirm_booking","kind":"executed",
  "provider":"uber-sim","method":"confirm","idempotency_key":"...",
- "request":{...},"latency_ms":0}
+ "request":{...},"latency_ms":182,"replayed":false}
 
 // outcome
 {"ts":"...","action_id":"...","tool":"confirm_booking","kind":"outcome",
@@ -373,8 +405,13 @@ identity.
  "llm_calls_since_last_action":[{...}],"cost_microcents_since_last_action":1125000}
 ```
 
+`executed.latency_ms` is the provider call's duration on the injected
+`Clock.monotonic_ns`, without the time spent waiting at the gate. On a replayed row
+it is the time taken to recall the stored booking.
+
 `verified.result == "rejected"` short-circuits — no `executed` row follows
-(invariant 6). PII redaction (raw address text, phone, names) happens at the
+(invariant 6). An action that raises before it is verified logs `requested` and
+`outcome(error)` only. PII redaction (raw address text, phone, names) happens at the
 log boundary in `adapters/action_log.py::redact` (invariant 8).
 
 ### `session_cost`: the session-level cost row (outside the four-row contract)
@@ -415,14 +452,14 @@ One more row kind exists, and it is **not** part of any gated action:
 Cost fields on gated `outcome` rows (`llm_calls_since_last_action`,
 `cost_microcents_since_last_action`, P8) do **not** report the cost of the
 action they're attached to. The `CostMeter` is one per session, drained by the
-gated tool's `_emit_outcome` and, at session close, by `session_cost`. So the
+gated tool's `ActionRecorder.outcome` and, at session close, by `session_cost`. So the
 value on an outcome row is the cost of every Anthropic call recorded on this
 session's meter since the previous drain — not "this action's cost" and not
 "this turn's cost". It **over-counts** by including every conversational turn
 since the last gated action (discovery chit-chat, re-quotes, clarifying
 questions). And it **under-counts** by excluding the current turn's wrap-up
 call — the model call made after the tool returns, which happens after
-`_emit_outcome` has already drained the meter. That wrap-up call is no longer
+`ActionRecorder.outcome` has already drained the meter. That wrap-up call is no longer
 lost: it is recorded on the next gated action's outcome row or, if none
 follows, on the `session_cost` row at session close. It is still not
 attributed to the action it wraps up. A reader must not treat this number as
@@ -437,10 +474,10 @@ latency is pure machine noise carrying no auditable signal, whereas token
 counts and cost are the artifact under audit even though they vary run to run.
 
 Outcome statuses emitted today (`outcome.status` in `confirm_booking` /
-`cancel_booking`): `confirmed` (happy path), `rejected` (gate decline,
-fingerprint mismatch, draft expiry, etc.), `price_changed`, `in_progress`
+`cancel_booking`): `confirmed` and `cancelled` (happy paths), `rejected` (gate
+decline, fingerprint mismatch, draft expiry, etc.), `price_changed`, `in_progress`
 (claim exists but was never finalised — process crash or concurrent retry),
-`duplicate_intent`. `verified.result` uses a different vocabulary —
+`duplicate_intent`, `error` (the tool raised). `verified.result` uses a different vocabulary —
 `"ok"` / `"rejected"`; the two layers are intentionally distinct (verified
 records gate verdict, outcome records the tool's terminal state).
 
