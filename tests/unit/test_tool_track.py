@@ -311,9 +311,16 @@ async def test_track_provider_error_leaves_store_untouched(tmp_path: Path) -> No
     store = _real_store(tmp_path, BookingStatus.REQUESTED)
     log = JSONLActionLog(log_dir=tmp_path / "logs")
 
-    result = await _track(store, _StubProvider(ValueError("unknown booking")), log)
+    result = await _track(store, _StubProvider(ValueError("no driver near 12 Elm St")), log)
 
-    assert result == {"status": "error", "error": "unknown booking"}  # noqa: S101 pytest assertion
+    assert result == {"status": "error", "error": "ValueError"}  # noqa: S101 pytest assertion
+    rows = log.read("S-P")
+    assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["status"] == "error"  # noqa: S101 pytest assertion
+    assert rows[1]["error"] == "ValueError"  # noqa: S101 pytest assertion
+    log_text = "".join(p.read_text() for p in (tmp_path / "logs").glob("*.jsonl"))
+    assert "S-P" in "".join(p.name for p in (tmp_path / "logs").glob("*.jsonl"))  # noqa: S101 pytest assertion
+    assert "12 Elm St" not in log_text  # noqa: S101 pytest assertion
     stored = store.get_booking("BID-001")
     assert stored is not None  # noqa: S101 pytest assertion
     assert stored.status is BookingStatus.REQUESTED  # noqa: S101 pytest assertion

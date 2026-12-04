@@ -115,7 +115,8 @@ async def track_booking(
     try:
         booking = await provider.track(prior)
     except ValueError as exc:
-        return _emit_error(str(exc))
+        # Type name only: provider exception text may carry raw addresses (invariant 8).
+        return _emit_error(type(exc).__name__)
 
     _record_status_change(store, prior, booking, clock)
 
