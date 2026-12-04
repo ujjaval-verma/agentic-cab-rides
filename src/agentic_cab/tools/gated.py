@@ -215,17 +215,9 @@ async def run_gated[T](
             )
             return recorder.outcome("in_progress", {"reason": "concurrent claim"})
 
-        confirmation = await channel.request(action.gate)
-        checks = {**action.checks, "confirmation": confirmation.model_dump(mode="json")}
-        if not confirmation.approved:
-            return _reject(recorder, checks, Rejection("user declined"))
-
-        subject = action.subject
-        if action.recheck is not None:
-            rechecked = await action.recheck()
-            if isinstance(rechecked, Rejection):
-                return _reject(recorder, checks, rechecked)
-            subject = rechecked
+        checks, subject = await _authorize(action, action.gate, channel=channel)
+        if isinstance(subject, Rejection):
+            return _reject(recorder, checks, subject)
 
         recorder.verified(checks, "ok")
         try:
@@ -252,6 +244,19 @@ async def run_gated[T](
     finally:
         if release_on_exit:
             _release(action, store)
+
+
+async def _authorize[T](
+    action: GatedAction[T], gate: ConfirmationRequest, *, channel: ConfirmationChannel
+) -> tuple[dict[str, Any], T | Rejection]:
+    """Put the action to the human. Returns the checks made, and what to execute on or why not."""
+    confirmation = await channel.request(gate)
+    checks = {**action.checks, "confirmation": confirmation.model_dump(mode="json")}
+    if not confirmation.approved:
+        return checks, Rejection("user declined")
+    if action.recheck is not None:
+        return checks, await action.recheck()
+    return checks, action.subject
 
 
 async def _recall[T](
