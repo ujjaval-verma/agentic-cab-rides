@@ -78,11 +78,15 @@ async def test_resolve_clears_pending_row(tmp_path: Path) -> None:
     await asyncio.sleep(0)
 
     channel.resolve(req.subject_id, approved=True)
-    await asyncio.wait_for(task, timeout=2.0)
+    result = await asyncio.wait_for(task, timeout=2.0)
 
     pending = store.list_pending_confirmations(now=datetime.now(UTC))
     ids = {r.request.subject_id for r in pending}
     assert "draft-resolve-test" not in ids  # noqa: S101 pytest assertion
+    # The evidence is the channel's own, from its clock, whatever the store holds.
+    assert result.evidence is not None  # noqa: S101 pytest assertion
+    assert result.evidence.presented_at == clock.now()  # noqa: S101 pytest assertion
+    assert result.evidence.decided_at == clock.now()  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

@@ -7,9 +7,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentic_cab.adapters.clock import FrozenClock
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.ids import new_principal_id
 from agentic_cab.core.ports import ConfirmationChannel, ConfirmationRequest
-from agentic_cab.core.types import Money
+from agentic_cab.core.types import ConfirmationDetails, Money
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.sse import SessionEventBus
 from tests.unit._web_helpers import await_pending
@@ -30,10 +32,86 @@ def _make_req(
     )
 
 
-def _channel(bus: SessionEventBus, principal_id: str | None = None) -> WebConfirmationChannel:
+_CLOCK_START = datetime(2026, 5, 20, 12, 0, tzinfo=UTC)
+
+
+def _channel(
+    bus: SessionEventBus,
+    principal_id: str | None = None,
+    *,
+    clock: FrozenClock | None = None,
+) -> WebConfirmationChannel:
     return WebConfirmationChannel(
-        bus=bus, session_id=_SESSION, principal_id=principal_id or new_principal_id()
+        bus=bus,
+        session_id=_SESSION,
+        principal_id=principal_id or new_principal_id(),
+        clock=clock or FrozenClock(start=_CLOCK_START),
     )
+
+
+def test_clock_is_required() -> None:
+    with pytest.raises(TypeError):
+        WebConfirmationChannel(  # type: ignore[call-arg]
+            bus=SessionEventBus(), session_id=_SESSION, principal_id=new_principal_id()
+        )
+
+
+@pytest.mark.asyncio
+async def test_evidence_times_come_from_the_injected_clock() -> None:
+    clock = FrozenClock(start=_CLOCK_START)
+    principal_id = new_principal_id()
+    channel = _channel(SessionEventBus(), principal_id, clock=clock)
+    req = _make_req(subject_id="draft-evidence")
+
+    task = asyncio.ensure_future(channel.request(req))
+    await await_pending(channel)
+    clock.tick(timedelta(seconds=30))
+    assert channel.resolve(req.subject_id, approved=True) is True  # noqa: S101 pytest assertion
+    result = await asyncio.wait_for(task, timeout=2.0)
+
+    decided = _CLOCK_START + timedelta(seconds=30)
+    assert result.approved_at == decided  # noqa: S101 pytest assertion
+    assert result.evidence == ConfirmationDetails(  # noqa: S101 pytest assertion
+        presented_payload_hash=presented_payload_hash(req),
+        option_fingerprint=req.fingerprint,
+        displayed_price=req.displayed_price,
+        presented_at=_CLOCK_START,
+        decided_at=decided,
+        channel="web",
+        approver_id=principal_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_decline_evidence_has_no_approver() -> None:
+    clock = FrozenClock(start=_CLOCK_START)
+    channel = _channel(SessionEventBus(), clock=clock)
+    req = _make_req(subject_id="draft-evidence-decline")
+
+    task = asyncio.ensure_future(channel.request(req))
+    await await_pending(channel)
+    channel.resolve(req.subject_id, approved=False)
+    result = await asyncio.wait_for(task, timeout=2.0)
+
+    assert result.evidence is not None  # noqa: S101 pytest assertion
+    assert result.evidence.approver_id is None  # noqa: S101 pytest assertion
+    assert result.evidence.channel == "web"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_timeout_evidence_has_no_approver() -> None:
+    clock = FrozenClock(start=_CLOCK_START)
+    channel = _channel(SessionEventBus(), clock=clock)
+    req = _make_req(subject_id="draft-evidence-timeout", seconds_until_expiry=0.05)
+
+    result = await asyncio.wait_for(channel.request(req), timeout=3.0)
+
+    assert result.reason == "timeout"  # noqa: S101 pytest assertion
+    assert result.evidence is not None  # noqa: S101 pytest assertion
+    assert result.evidence.approver_id is None  # noqa: S101 pytest assertion
+    assert result.evidence.channel == "web"  # noqa: S101 pytest assertion
+    assert result.evidence.presented_at == _CLOCK_START  # noqa: S101 pytest assertion
+    assert result.evidence.presented_payload_hash == presented_payload_hash(req)  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
