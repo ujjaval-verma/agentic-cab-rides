@@ -835,6 +835,32 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
     assert fastapi_app.state.bus.session_count() == 0  # noqa: S101 pytest assertion
 
 
+def test_startup_hook_purges_undecodable_pending_confirmations(tmp_path: Path) -> None:
+    """A pending row in an old request shape is dropped by the startup flush."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from agentic_cab.adapters.state_store import SqliteStateStore
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    store = SqliteStateStore(db_path=data_dir / "state.db")
+    store.apply_schema()
+    expires_at = datetime.now(UTC) + timedelta(seconds=3600)
+    store.put_pending_confirmation(
+        subject_id="draft-old-shape",
+        session_id="sess-old-shape",
+        request_json=json.dumps({"subject_id": "draft-old-shape", "details": {}}),
+        expires_at=expires_at,
+    )
+
+    fastapi_app = _new_app(tmp_path)
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL, raise_server_exceptions=True):
+        pass
+
+    assert store.purge_undecodable_pending_confirmations() == 0  # noqa: S101 pytest assertion
+
+
 def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> None:
     """Startup hook must call bus.publish(session_id, ...) — not publish(subject_id, ...).
 

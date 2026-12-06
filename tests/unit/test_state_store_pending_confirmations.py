@@ -93,8 +93,7 @@ def test_list_filters_expired_entries(store: SqliteStateStore) -> None:
     assert "s-expired" not in ids  # noqa: S101 pytest assertion
 
 
-def test_list_drops_a_row_that_no_longer_validates(store: SqliteStateStore) -> None:
-    """A row in an old request shape is treated as expired, so the web startup flush survives."""
+def _seed_old_and_current(store: SqliteStateStore) -> None:
     expires_at = datetime.now(UTC) + timedelta(seconds=600)
     old_shape = {
         "subject_id": "s-old",
@@ -118,16 +117,33 @@ def test_list_drops_a_row_that_no_longer_validates(store: SqliteStateStore) -> N
         expires_at=current.expires_at,
     )
 
-    with capture_logs() as captured:
-        results = store.list_pending_confirmations(now=datetime.now(UTC))
 
-    assert [r.request.subject_id for r in results] == ["s-new"]  # noqa: S101 pytest assertion
+def test_purge_drops_a_row_that_no_longer_validates(store: SqliteStateStore) -> None:
+    """A row in an old request shape is treated as expired, so the web startup flush survives."""
+    _seed_old_and_current(store)
+
+    with capture_logs() as captured:
+        purged = store.purge_undecodable_pending_confirmations()
+
+    assert purged == 1  # noqa: S101 pytest assertion
     assert [e["event"] for e in captured] == ["state_store.pending_confirmation_undecodable"]  # noqa: S101 pytest assertion
     assert captured[0]["subject_id"] == "s-old"  # noqa: S101 pytest assertion
-    # Dropped, not just skipped: a later listing finds nothing to log.
+    results = store.list_pending_confirmations(now=datetime.now(UTC))
+    assert [r.request.subject_id for r in results] == ["s-new"]  # noqa: S101 pytest assertion
+    # Dropped, not just skipped: a second purge finds nothing to log.
     with capture_logs() as again:
-        store.list_pending_confirmations(now=datetime.now(UTC))
+        assert store.purge_undecodable_pending_confirmations() == 0  # noqa: S101 pytest assertion
     assert again == []  # noqa: S101 pytest assertion
+
+
+def test_list_skips_an_undecodable_row_without_deleting_it(store: SqliteStateStore) -> None:
+    """Listing is read-only: the undecodable row is left for the purge to drop."""
+    _seed_old_and_current(store)
+
+    results = store.list_pending_confirmations(now=datetime.now(UTC))
+
+    assert [r.request.subject_id for r in results] == ["s-new"]  # noqa: S101 pytest assertion
+    assert store.purge_undecodable_pending_confirmations() == 1  # noqa: S101 pytest assertion
 
 
 def test_pop_unknown_subject_returns_none(store: SqliteStateStore) -> None:

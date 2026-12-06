@@ -380,18 +380,36 @@ class SqliteStateStore:
         return req
 
     def list_pending_confirmations(self: Self, now: datetime) -> list[PendingConfirmationRecord]:
+        """Unexpired pending confirmations. Read-only: a row in an older request shape is
+        skipped here and left for :meth:`purge_undecodable_pending_confirmations`."""
         rows = self._conn.execute(
             "SELECT subject_id, session_id, request_json FROM pending_confirmations"
             " WHERE expires_at > ?",
             (now.isoformat(),),
         ).fetchall()
         records: list[PendingConfirmationRecord] = []
-        for subject_id, session_id, request_json in rows:
+        for _subject_id, session_id, request_json in rows:
             try:
                 request = ConfirmationRequest.model_validate_json(request_json)
             except ValidationError:
-                # Written in an older request shape: no channel can answer it any more, so it
-                # is dropped like an expired one. Ids only, never the summary (invariant 8).
+                continue
+            records.append(PendingConfirmationRecord(session_id=session_id, request=request))
+        return records
+
+    def purge_undecodable_pending_confirmations(self: Self) -> int:
+        """Delete pending confirmations written in an older request shape. Returns how many.
+
+        No channel can answer such a row any more, so it is dropped like an expired one.
+        Each is logged by ids only, never the summary (invariant 8).
+        """
+        rows = self._conn.execute(
+            "SELECT subject_id, session_id, request_json FROM pending_confirmations"
+        ).fetchall()
+        purged = 0
+        for subject_id, session_id, request_json in rows:
+            try:
+                ConfirmationRequest.model_validate_json(request_json)
+            except ValidationError:
                 _log.warning(
                     "state_store.pending_confirmation_undecodable",
                     subject_id=subject_id,
@@ -401,6 +419,5 @@ class SqliteStateStore:
                     conn.execute(
                         "DELETE FROM pending_confirmations WHERE subject_id = ?", (subject_id,)
                     )
-                continue
-            records.append(PendingConfirmationRecord(session_id=session_id, request=request))
-        return records
+                purged += 1
+        return purged
