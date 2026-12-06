@@ -40,7 +40,7 @@ from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import ALLOW_ALL, LogFailingOnExecuted, seed_stops
+from tests._fakes import ALLOW_ALL, LogFailingOnExecuted, approve, seed_stops
 
 
 @pytest.fixture
@@ -189,9 +189,7 @@ async def test_cancel_unknown_booking(harness, meter) -> None:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             nonlocal call_count
             call_count += 1
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id="nonexistent-booking"),
@@ -238,9 +236,7 @@ async def test_cancel_already_cancelled_short_circuits(harness, meter) -> None:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             nonlocal call_count
             call_count += 1
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     # Cancel again — already cancelled, must short-circuit without gate
     r2 = await cancel_booking(
@@ -274,9 +270,7 @@ async def test_cancel_idempotency_replay(harness, meter) -> None:
             invoke_count += 1
             if invoke_count > 1:
                 raise AssertionError("gate invoked more than once — idempotency replay broken")
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="scripted"
-            )
+            return approve(req, clock, approver="scripted")
 
     def fixed_key(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
         return "K-CANCEL-FIXED"
@@ -332,9 +326,7 @@ async def test_cancel_request_uses_subject_kind_booking(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured.append(req)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id=booking_id),
@@ -398,9 +390,7 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
             invoke_count += 1
             if invoke_count > 1:
                 raise AssertionError("gate invoked more than once — idempotency replay broken")
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="scripted"
-            )
+            return approve(req, clock, approver="scripted")
 
     captured_keys: list[str] = []
 
@@ -466,9 +456,7 @@ async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured_summary.append(req.summary)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id=booking_id),
@@ -507,9 +495,7 @@ class _SpyChannel:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         self.requests.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 def _set_status(store: SqliteStateStore, booking_id: str, status: BookingStatus) -> None:
@@ -595,9 +581,7 @@ class _ApproveAfterStatusMove:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         _set_status(self._store, req.subject_id, self._to)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 @pytest.mark.asyncio
@@ -1003,9 +987,7 @@ class _CapturingApprover:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         self.requests.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 @pytest.mark.asyncio

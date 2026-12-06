@@ -56,6 +56,7 @@ from tests._fakes import (
     CapturingChannel,
     LogFailingOnExecuted,
     StubPolicy,
+    approve,
     seed_stops,
 )
 
@@ -610,8 +611,6 @@ async def test_provider_receives_the_verified_draft_not_a_re_read(harness, meter
 @pytest.mark.asyncio
 async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
     """confirm_booking must emit subject_kind='draft' and subject_id=draft_id on the gate."""
-    from agentic_cab.core.ports import ConfirmationResult
-
     store, log, clock, sim = harness
     draft_id = await _prepare(sim, store, log, clock)
 
@@ -620,9 +619,7 @@ async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured.append(req)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
