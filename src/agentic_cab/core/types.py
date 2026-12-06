@@ -7,7 +7,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt
 
 
 class Money(BaseModel):
@@ -16,6 +16,27 @@ class Money(BaseModel):
     model_config = ConfigDict(frozen=True)
     amount_cents: StrictInt
     currency: str
+
+
+ConfirmationChannelKind = Literal["cli", "web", "scripted"]
+
+
+class ConfirmationDetails(BaseModel):
+    """What the approver was shown, when, through which channel and by whom.
+
+    Logged on the ``verified`` row; the tool re-derives the hash and fingerprint from what
+    it sent and executes only if they match (invariants 2 and 3). The summary itself is
+    hashed, never logged (invariant 8).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    presented_payload_hash: str  # sha256 of the canonical request handed to the channel
+    option_fingerprint: str  # the request fingerprint the approver saw
+    displayed_price: Money  # confirm: the option price; cancel: the quoted fee
+    presented_at: AwareDatetime
+    decided_at: AwareDatetime
+    channel: ConfirmationChannelKind
+    approver_id: str | None  # server-issued principal; None unless approved
 
 
 # Why microcents and not cents: a single model call costs a fraction of a cent, so

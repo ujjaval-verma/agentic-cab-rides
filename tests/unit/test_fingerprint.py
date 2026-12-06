@@ -6,7 +6,8 @@ from decimal import Decimal
 from hypothesis import given
 from hypothesis import strategies as st
 
-from agentic_cab.core.fingerprint import canonical_json, fingerprint
+from agentic_cab.core.fingerprint import canonical_json, fingerprint, presented_payload_hash
+from agentic_cab.core.ports import ConfirmationRequest, confirmation_evidence
 from agentic_cab.core.types import Money, Option, RideOptionDetails, RideRoute, RouteStop
 
 # Pinned sha256 digest of _opt(). If this breaks because Pydantic changed serialization,
@@ -118,6 +119,64 @@ def test_fingerprint_survives_json_round_trip() -> None:
     opt = _opt()
     parsed = Option.model_validate_json(opt.model_dump_json())
     assert fingerprint(opt) == fingerprint(parsed)  # noqa: S101 pytest assertion
+
+
+def _request(**overrides: object) -> ConfirmationRequest:
+    fields: dict[str, object] = {
+        "subject_id": "01J000000000000000000DRAFT",
+        "subject_kind": "draft",
+        "summary": "Book UberX for 15.00 USD",
+        "fingerprint": "f" * 64,
+        "displayed_price": {"amount_cents": 1500, "currency": "USD"},
+        "expires_at": datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
+    }
+    fields.update(overrides)
+    return ConfirmationRequest.model_validate(fields)
+
+
+def test_presented_payload_hash_is_64_hex_and_stable_across_key_order() -> None:
+    a = _request()
+    b = _request(displayed_price={"currency": "USD", "amount_cents": 1500})
+    digest = presented_payload_hash(a)
+    assert len(digest) == 64  # noqa: S101 pytest assertion
+    assert digest == presented_payload_hash(b)  # noqa: S101 pytest assertion
+
+
+def test_presented_payload_hash_changes_with_displayed_price() -> None:
+    assert presented_payload_hash(_request()) != presented_payload_hash(  # noqa: S101 pytest assertion
+        _request(displayed_price=Money(amount_cents=1501, currency="USD"))
+    )
+
+
+def test_presented_payload_hash_changes_with_summary() -> None:
+    a = _request()
+    b = _request(summary="Book UberX for 15.00 USD\nPolicy: over the per-ride spend cap")
+    assert presented_payload_hash(a) != presented_payload_hash(b)  # noqa: S101 pytest assertion
+
+
+def test_presented_payload_hash_changes_with_fingerprint() -> None:
+    assert presented_payload_hash(_request()) != presented_payload_hash(  # noqa: S101 pytest assertion
+        _request(fingerprint="e" * 64)
+    )
+
+
+def test_confirmation_evidence_binds_to_the_request() -> None:
+    req = _request()
+    at = datetime(2026, 5, 19, 11, 0, tzinfo=UTC)
+    evidence = confirmation_evidence(
+        req,
+        presented_at=at,
+        decided_at=at,
+        channel="scripted",
+        approver_id="scripted",
+    )
+    assert evidence.option_fingerprint == req.fingerprint  # noqa: S101 pytest assertion
+    assert evidence.displayed_price == req.displayed_price  # noqa: S101 pytest assertion
+    assert evidence.presented_payload_hash == presented_payload_hash(req)  # noqa: S101 pytest assertion
+    assert evidence.presented_at == at  # noqa: S101 pytest assertion
+    assert evidence.decided_at == at  # noqa: S101 pytest assertion
+    assert evidence.channel == "scripted"  # noqa: S101 pytest assertion
+    assert evidence.approver_id == "scripted"  # noqa: S101 pytest assertion
 
 
 def test_canonical_json_nfc_normalises_strings() -> None:

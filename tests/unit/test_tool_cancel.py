@@ -30,12 +30,19 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
-from agentic_cab.tools.cancel import CancelArgs, cancel_booking, cancel_summary
+from agentic_cab.tools import cancel as cancel_module
+from agentic_cab.tools.cancel import (
+    CancelArgs,
+    _cancel_fingerprint,
+    _CancelSubject,
+    cancel_booking,
+    cancel_summary,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
-from tests._fakes import ALLOW_ALL, LogFailingOnExecuted, seed_stops
+from tests._fakes import ALLOW_ALL, LogFailingOnExecuted, approve, seed_stops
 
 
 @pytest.fixture
@@ -184,9 +191,7 @@ async def test_cancel_unknown_booking(harness, meter) -> None:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             nonlocal call_count
             call_count += 1
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id="nonexistent-booking"),
@@ -233,9 +238,7 @@ async def test_cancel_already_cancelled_short_circuits(harness, meter) -> None:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             nonlocal call_count
             call_count += 1
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     # Cancel again — already cancelled, must short-circuit without gate
     r2 = await cancel_booking(
@@ -269,9 +272,7 @@ async def test_cancel_idempotency_replay(harness, meter) -> None:
             invoke_count += 1
             if invoke_count > 1:
                 raise AssertionError("gate invoked more than once — idempotency replay broken")
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="scripted"
-            )
+            return approve(req, clock, approver="scripted")
 
     def fixed_key(booking_id: str, fee_cents: int, status_at_quote: str) -> str:
         return "K-CANCEL-FIXED"
@@ -327,9 +328,7 @@ async def test_cancel_request_uses_subject_kind_booking(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured.append(req)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id=booking_id),
@@ -393,9 +392,7 @@ async def test_cancel_idempotency_key_is_deterministic_in_tool_path(
             invoke_count += 1
             if invoke_count > 1:
                 raise AssertionError("gate invoked more than once — idempotency replay broken")
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="scripted"
-            )
+            return approve(req, clock, approver="scripted")
 
     captured_keys: list[str] = []
 
@@ -461,9 +458,7 @@ async def test_cancel_fee_in_gate_summary(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured_summary.append(req.summary)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await cancel_booking(
         CancelArgs(booking_id=booking_id),
@@ -502,9 +497,7 @@ class _SpyChannel:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         self.requests.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 def _set_status(store: SqliteStateStore, booking_id: str, status: BookingStatus) -> None:
@@ -574,10 +567,19 @@ async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
     assert key_args == [(booking_id, 500, "driver_arriving")]  # noqa: S101 pytest assertion
     assert type(key_args[0][2]) is str, "status_at_quote must be passed as a plain str"  # noqa: S101 pytest assertion
     assert ch.calls == 1  # noqa: S101 pytest assertion
-    details = ch.requests[0].details
-    assert details["fee_cents"] == 500  # noqa: S101 pytest assertion
-    assert details["status_at_quote"] == "driver_arriving"  # noqa: S101 pytest assertion
+    assert ch.requests[0].displayed_price == Money(amount_cents=500, currency="USD")  # noqa: S101 pytest assertion
+    # The fingerprint binds the fee and the status the approver saw.
+    assert ch.requests[0].fingerprint == _cancel_fingerprint(booking_id, 500, "driver_arriving")  # noqa: S101 pytest assertion
     assert ch.requests[0].summary.splitlines()[-1] == "Fee: $5.00 USD"  # noqa: S101 pytest assertion
+    verified = next(
+        r
+        for r in log.read("S")
+        if r["action_id"] == result["action_id"] and r["kind"] == "verified"
+    )
+    evidence = verified["checks"]["confirmation"]["evidence"]
+    assert evidence["displayed_price"] == {"amount_cents": 500, "currency": "USD"}  # noqa: S101 pytest assertion
+    assert evidence["option_fingerprint"] == ch.requests[0].fingerprint  # noqa: S101 pytest assertion
+    assert verified["checks"]["approval_fingerprint_match"] is True  # noqa: S101 pytest assertion
 
 
 class _ApproveAfterStatusMove:
@@ -590,9 +592,7 @@ class _ApproveAfterStatusMove:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         _set_status(self._store, req.subject_id, self._to)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 @pytest.mark.asyncio
@@ -647,6 +647,64 @@ async def test_cancel_quote_change_during_gate_aborts_before_provider(harness, m
     assert stored is not None  # noqa: S101 pytest assertion
     assert stored.status is BookingStatus.DRIVER_ARRIVING  # noqa: S101 pytest assertion
     # The claim is released, as on a decline: the same intent can be retried.
+    assert store.claim_or_recall(used_keys[0], scope="cancel").status == "new"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_cancel_executed_fingerprint_comes_from_the_reread_state(
+    harness, monkeypatch: pytest.MonkeyPatch, meter
+) -> None:
+    """With the re-quote check stubbed to pass, a status move while the gate was open still
+    fails the approval check: the executed fingerprint is built from the re-read booking's
+    own quote, not from what the approver was shown."""
+    store, log, clock, sim = harness
+    booking_id = await _book(sim, store, log, clock, meter)
+    _set_status(store, booking_id, BookingStatus.MATCHED)
+
+    async def lenient_recheck(
+        provider: UberSimAdapter,
+        store: SqliteStateStore,
+        booking_id: str,
+        fee_cents: int,
+        status_at_quote: str,
+    ) -> _CancelSubject:
+        booking = store.get_booking(booking_id)
+        assert booking is not None  # noqa: S101 pytest assertion
+        requote = await provider.quote_cancel_fee(booking)
+        assert isinstance(requote, CancelQuote)  # noqa: S101 pytest assertion
+        return _CancelSubject(booking, requote.fee.amount_cents, requote.status_at_quote.value)
+
+    monkeypatch.setattr(cancel_module, "_reread_and_requote", lenient_recheck)
+    used_keys: list[str] = []
+
+    def spy_factory(bid: str, fee_cents: int, status: str) -> str:
+        used_keys.append(cancel_idempotency_key(bid, fee_cents, status))
+        return used_keys[-1]
+
+    with patch.object(sim, "cancel", wraps=sim.cancel) as provider_cancel:
+        result = await cancel_booking(
+            CancelArgs(booking_id=booking_id),
+            provider=sim,
+            store=store,
+            log=log,
+            policy=ALLOW_ALL,
+            channel=_ApproveAfterStatusMove(clock, store, BookingStatus.DRIVER_ARRIVING),
+            clock=clock,
+            meter=meter,
+            session_id="S",
+            turn_id="T2",
+            key_factory=spy_factory,
+        )
+
+    assert provider_cancel.call_count == 0  # noqa: S101 pytest assertion
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "approval mismatch"  # noqa: S101 pytest assertion
+    rows = [r for r in log.read("S") if r["action_id"] == result["action_id"]]
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    assert rows[1]["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert rows[1]["checks"]["approval_check"]["fingerprint_match"] is False  # noqa: S101 pytest assertion
+    # The key still binds what was quoted before the gate, and the claim is released.
+    assert used_keys == [cancel_idempotency_key(booking_id, 0, "matched")]  # noqa: S101 pytest assertion
     assert store.claim_or_recall(used_keys[0], scope="cancel").status == "new"  # noqa: S101 pytest assertion
 
 
@@ -998,9 +1056,7 @@ class _CapturingApprover:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         self.requests.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 @pytest.mark.asyncio

@@ -56,6 +56,7 @@ from tests._fakes import (
     CapturingChannel,
     LogFailingOnExecuted,
     StubPolicy,
+    approve,
     seed_stops,
 )
 
@@ -140,6 +141,56 @@ async def test_verified_row_records_approver_id_and_channel(harness, meter) -> N
     confirmation = next(r for r in rows if r["kind"] == "verified")["checks"]["confirmation"]
     assert confirmation["approver_id"] == "scripted"  # noqa: S101 pytest assertion
     assert confirmation["channel"] == "scripted"  # noqa: S101 pytest assertion
+
+
+_EVIDENCE_FIELDS = {
+    "presented_payload_hash",
+    "option_fingerprint",
+    "displayed_price",
+    "presented_at",
+    "decided_at",
+    "channel",
+    "approver_id",
+}
+
+
+@pytest.mark.asyncio
+async def test_verified_row_records_approval_evidence(harness, meter) -> None:
+    """Read back from the JSONL log, so redact() and the hash chain are shown to keep it."""
+    store, log, clock, sim = harness
+    draft_id = await _prepare(sim, store, log, clock)
+    draft = store.get_draft(draft_id)
+    assert draft is not None  # noqa: S101 pytest assertion
+    ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
+    result = await confirm_booking(
+        ConfirmArgs(draft_id=draft_id),
+        provider=sim,
+        store=store,
+        log=log,
+        policy=ALLOW_ALL,
+        channel=ch,
+        clock=clock,
+        meter=meter,
+        session_id="S",
+        turn_id="T",
+    )
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    verified = next(
+        r
+        for r in log.read("S")
+        if r["action_id"] == result["action_id"] and r["kind"] == "verified"
+    )
+    checks = verified["checks"]
+    evidence = checks["confirmation"]["evidence"]
+    assert set(evidence) == _EVIDENCE_FIELDS  # noqa: S101 pytest assertion
+    assert all(evidence[k] is not None for k in _EVIDENCE_FIELDS)  # noqa: S101 pytest assertion
+    assert evidence["option_fingerprint"] == draft.fingerprint  # noqa: S101 pytest assertion
+    assert evidence["displayed_price"] == draft.option_snapshot.price.model_dump(mode="json")  # noqa: S101 pytest assertion
+    assert evidence["channel"] == "scripted"  # noqa: S101 pytest assertion
+    assert evidence["approver_id"] == "scripted"  # noqa: S101 pytest assertion
+    assert checks["approval_fingerprint_match"] is True  # noqa: S101 pytest assertion
+    # The summary carries route stops: only its digest may reach the log (invariant 8).
+    assert "Testville" not in str(evidence)  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
@@ -610,8 +661,6 @@ async def test_provider_receives_the_verified_draft_not_a_re_read(harness, meter
 @pytest.mark.asyncio
 async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
     """confirm_booking must emit subject_kind='draft' and subject_id=draft_id on the gate."""
-    from agentic_cab.core.ports import ConfirmationResult
-
     store, log, clock, sim = harness
     draft_id = await _prepare(sim, store, log, clock)
 
@@ -620,9 +669,7 @@ async def test_confirm_request_uses_subject_kind_draft(harness, meter) -> None:
     class CapturingChannel:
         async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
             captured.append(req)
-            return ConfirmationResult(
-                approved=True, reason="approved", approved_at=clock.now(), approver="spy"
-            )
+            return approve(req, clock)
 
     result = await confirm_booking(
         ConfirmArgs(draft_id=draft_id),
@@ -745,6 +792,7 @@ async def test_confirm_request_summary_shows_route_time_party_and_price(harness,
     assert "Party size: 1" in lines  # noqa: S101 pytest assertion
     assert f"Price: ${cents // 100}.{cents % 100:02d} USD" in lines  # noqa: S101 pytest assertion
     assert summary == confirm_summary(draft.option_snapshot)  # noqa: S101 pytest assertion
+    assert ch.captured[0].displayed_price == draft.option_snapshot.price  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

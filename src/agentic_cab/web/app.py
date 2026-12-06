@@ -403,8 +403,10 @@ def _publish_pending_confirmations(
     """Re-publish pending confirmations that survived a prior process crash.
 
     Each goes to its original session's SSE channel (keyed by `session_id`,
-    not `subject_id`) so a reloaded browser tab can render the modal.
+    not `subject_id`) so a reloaded browser tab can render the modal. Rows written in an
+    older request shape are purged first: no channel can answer them any more.
     """
+    store.purge_undecodable_pending_confirmations()
     for record in store.list_pending_confirmations(now=clock.now()):
         req = record.request
         _log.info(

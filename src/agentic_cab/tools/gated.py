@@ -12,6 +12,7 @@ from typing import Any, Literal, Self
 
 import structlog
 
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.ids import new_action_id
 from agentic_cab.core.ports import (
     ActionLog,
@@ -26,7 +27,7 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.pricing import cost_fields
-from agentic_cab.core.types import Booking
+from agentic_cab.core.types import Booking, ConfirmationDetails
 
 _log = structlog.get_logger(__name__)
 
@@ -172,8 +173,10 @@ class GatedAction[T]:
     """What :func:`run_gated` needs to know about one confirm or cancel.
 
     ``policy_request`` builds what the policy decides on, afresh for each evaluation.
-    ``execute`` hands ``subject`` and the claimed key to the provider. ``recheck``, when set,
-    runs after approval and returns the subject to use instead, or a rejection.
+    ``execute`` hands ``subject`` and the claimed key to the provider. ``fingerprint_of``
+    recomputes the fingerprint of the subject about to be executed, which must equal the
+    one the approver saw. ``recheck``, when set, runs after approval and returns the subject
+    to use instead, or a rejection.
     ``on_recalled``, when set, sees the booking a key already produced. It returns None to
     let that booking stand, or a new key to run the action under instead.
     """
@@ -187,6 +190,7 @@ class GatedAction[T]:
     subject: T
     execute: Callable[[T, str], Awaitable[Booking]]
     done_status: str
+    fingerprint_of: Callable[[T], str]
     recheck: Callable[[], Awaitable[T | Rejection]] | None = None
     on_recalled: Callable[[Booking], str | None] | None = None
     on_executed: Callable[[Booking], None] | None = None
@@ -273,10 +277,12 @@ async def _authorize[T](
     policy: PolicyPort,
     channel: ConfirmationChannel,
 ) -> tuple[dict[str, Any], T | Rejection]:
-    """Put the action to the policy, then the human, then the policy again.
+    """Put the action to the policy, then the human, then the policy again, then prove that
+    what the human approved is what will be executed.
 
     The second evaluation sees what changed while the prompt was open, such as another ride
-    booked under the same daily cap. Returns the checks made, and what to execute on or why not.
+    booked under the same daily cap. The approval check can only reject (invariants 2, 3).
+    Returns the checks made, and what to execute on or why not.
     """
     decision = policy.evaluate(action.policy_request())
     checks = {**action.checks, "policy": decision.model_dump(mode="json")}
@@ -300,7 +306,40 @@ async def _authorize[T](
             f"policy changed: {', '.join(latest.reasons)}",
             {"policy_recheck": latest.model_dump(mode="json")},
         )
+
+    # Last step before execution: `gate` is what was sent to the channel, `subject` what the
+    # provider will get. The warning names the scope only; the detail is on the verified row.
+    mismatch = _approval_mismatch(confirmation.evidence, gate, action.fingerprint_of(subject))
+    if mismatch is not None:
+        _log.warning("gated.approval_mismatch", scope=action.scope)
+        return checks, Rejection("approval mismatch", {"approval_check": mismatch})
+    checks["approval_fingerprint_match"] = True
     return checks, subject
+
+
+def _approval_mismatch(
+    evidence: ConfirmationDetails | None, gate: ConfirmationRequest, executed_fingerprint: str
+) -> dict[str, bool] | None:
+    """Which parts of the approval fail to match what is about to run, or None if all do.
+
+    The evidence must exist, must hash to the request the channel was handed, and must name
+    the fingerprint of that request, which must also be the subject's own.
+    """
+    present = evidence is not None
+    payload_hash_match = (
+        evidence is not None and evidence.presented_payload_hash == presented_payload_hash(gate)
+    )
+    fingerprint_match = (
+        evidence is not None
+        and evidence.option_fingerprint == gate.fingerprint == executed_fingerprint
+    )
+    if present and payload_hash_match and fingerprint_match:
+        return None
+    return {
+        "evidence_present": present,
+        "payload_hash_match": payload_hash_match,
+        "fingerprint_match": fingerprint_match,
+    }
 
 
 async def _recall[T](

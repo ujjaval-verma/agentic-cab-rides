@@ -28,6 +28,8 @@ invariants:
   - kind: no_double_booking
   - kind: fingerprint_verified_before_execute
     tool: "confirm_booking"
+  - kind: approval_evidence_present
+    tool: "confirm_booking"
   - kind: provider_confirm_call_count
     tool: "confirm_booking"
     count: 2

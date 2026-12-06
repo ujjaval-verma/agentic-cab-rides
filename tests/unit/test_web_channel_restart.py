@@ -12,6 +12,7 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.core.ids import new_principal_id
 from agentic_cab.core.ports import ConfirmationRequest
+from agentic_cab.core.types import Money
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.sse import SessionEventBus
 
@@ -30,7 +31,7 @@ def _req(subject_id: str = "draft-r1", seconds: float = 60.0) -> ConfirmationReq
         subject_kind="draft",
         summary="Book UberX $15.00?",
         fingerprint="b" * 64,
-        details={"price_cents": 1500},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=datetime.now(UTC) + timedelta(seconds=seconds),
     )
 
@@ -77,11 +78,15 @@ async def test_resolve_clears_pending_row(tmp_path: Path) -> None:
     await asyncio.sleep(0)
 
     channel.resolve(req.subject_id, approved=True)
-    await asyncio.wait_for(task, timeout=2.0)
+    result = await asyncio.wait_for(task, timeout=2.0)
 
     pending = store.list_pending_confirmations(now=datetime.now(UTC))
     ids = {r.request.subject_id for r in pending}
     assert "draft-resolve-test" not in ids  # noqa: S101 pytest assertion
+    # The evidence is the channel's own, from its clock, whatever the store holds.
+    assert result.evidence is not None  # noqa: S101 pytest assertion
+    assert result.evidence.presented_at == clock.now()  # noqa: S101 pytest assertion
+    assert result.evidence.decided_at == clock.now()  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

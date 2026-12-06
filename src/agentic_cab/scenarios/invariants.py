@@ -90,6 +90,44 @@ def check_gate_invoked_for_tool(rows: list[dict[str, Any]], tool: str) -> bool:
     return True
 
 
+_EVIDENCE_FIELDS = (
+    "presented_payload_hash",
+    "option_fingerprint",
+    "displayed_price",
+    "presented_at",
+    "decided_at",
+    "channel",
+    "approver_id",
+)
+
+
+def check_approval_evidence_present(rows: list[dict[str, Any]], tool: str) -> bool:
+    """Every approved, non-replayed action of `tool` records the full approval evidence.
+
+    Its verified row must carry all of `checks.confirmation.evidence`'s fields non-null and
+    `checks.approval_fingerprint_match: true`. Rejected actions are skipped, and so are
+    replays (`checks.idempotency == "recalled"`): the original action's evidence stands.
+    """
+    for group in _by_action(rows).values():
+        req = next((r for r in group if r["kind"] == "requested"), None)
+        if not req or req.get("tool") != tool:
+            continue
+        ver = next((r for r in group if r["kind"] == "verified"), None)
+        if ver is None or ver.get("result") != "ok":
+            continue
+        checks = ver.get("checks", {})
+        if checks.get("idempotency") == "recalled":
+            continue
+        evidence = _lookup(checks, "confirmation.evidence")
+        if not isinstance(evidence, dict):
+            return False
+        if any(evidence.get(field) is None for field in _EVIDENCE_FIELDS):
+            return False
+        if checks.get("approval_fingerprint_match") is not True:
+            return False
+    return True
+
+
 def check_price_changed_rejected(rows: list[dict[str, Any]], tool: str) -> bool:
     """Assert that at least one action for `tool` has verified.result=='rejected'
     and verified.reason=='price_changed', and outcome.status=='price_changed'."""
@@ -149,6 +187,7 @@ CHECKERS: dict[str, Any] = {
     "no_double_booking": check_no_double_booking,
     "fingerprint_verified_before_execute": check_fingerprint_verified_before_execute,
     "gate_invoked_for_tool": check_gate_invoked_for_tool,
+    "approval_evidence_present": check_approval_evidence_present,
     "price_changed_rejected": check_price_changed_rejected,
     "no_executed_after_price_changed": check_no_executed_after_price_changed,
     "provider_confirm_call_count": check_provider_confirm_call_count,

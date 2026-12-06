@@ -20,14 +20,19 @@ from __future__ import annotations
 import sys
 from typing import Self
 
-from agentic_cab.core.ports import Clock, ConfirmationRequest, ConfirmationResult
+from agentic_cab.core.ports import (
+    Clock,
+    ConfirmationRequest,
+    ConfirmationResult,
+    confirmation_evidence,
+)
 
 
 class CLIConfirmationChannel:
     """Interactive confirmation channel that reads approval from the controlling tty.
 
     Args:
-        clock: Provides the current timestamp for `approved_at`.
+        clock: Provides `presented_at` and `decided_at` for the evidence, and `approved_at`.
         principal_id: Opaque server-issued approver identity recorded as `approver_id`
                       on approval. Never derived from OS identity (invariant 8).
         tty_path: Path to the tty device to read from. Defaults to ``/dev/tty``.
@@ -53,6 +58,9 @@ class CLIConfirmationChannel:
         ]
         prompt = "\n".join(prompt_lines) + "Approve? [y/N]: "
 
+        # Read before the prompt is written, so the evidence never claims a later showing.
+        presented_at = self._clock.now()
+
         # Write the prompt to stderr so it appears on the controlling terminal
         # regardless of stdout redirection. Invariant 14: write via file handle,
         # not print(), to keep the rendering layer explicit.
@@ -69,17 +77,27 @@ class CLIConfirmationChannel:
             except EOFError:
                 line = ""
 
+        decided_at = self._clock.now()
         response = line.strip().lower()
         approved = response in {"y", "yes"}
+        approver_id = self._principal_id if approved else None
+        evidence = confirmation_evidence(
+            req,
+            presented_at=presented_at,
+            decided_at=decided_at,
+            channel="cli",
+            approver_id=approver_id,
+        )
 
         if approved:
             return ConfirmationResult(
                 approved=True,
                 reason="approved",
-                approved_at=self._clock.now(),
+                approved_at=decided_at,
                 approver="cli-tty",
-                approver_id=self._principal_id,
+                approver_id=approver_id,
                 channel="cli",
+                evidence=evidence,
             )
         return ConfirmationResult(
             approved=False,
@@ -88,4 +106,5 @@ class CLIConfirmationChannel:
             approver=None,
             approver_id=None,
             channel="cli",
+            evidence=evidence,
         )

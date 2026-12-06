@@ -14,12 +14,15 @@ from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictInt, model_validator
 
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
     BookingStatus,
     CancelQuote,
+    ConfirmationChannelKind,
+    ConfirmationDetails,
     Draft,
     Intent,
     LLMCall,
@@ -55,15 +58,15 @@ class BookingProvider(Protocol):
 
 
 class ConfirmationRequest(BaseModel):
+    """What the human is asked to approve. ``displayed_price`` is the option price for a
+    confirm and the quoted fee for a cancel."""
+
     subject_id: str
     subject_kind: Literal["draft", "booking"]
     summary: str
     fingerprint: str
-    details: dict[str, Any]
+    displayed_price: Money
     expires_at: datetime
-
-
-ConfirmationChannelKind = Literal["cli", "web", "scripted"]
 
 
 class ConfirmationResult(BaseModel):
@@ -73,6 +76,9 @@ class ConfirmationResult(BaseModel):
     it is None unless approved. `channel` names the gate surface that decided.
     Both default to None so ad-hoc test channels stay valid; every real channel
     fills `channel` and, on approval, `approver_id`.
+
+    `evidence` attests to the request handed to the channel. It defaults to None so a fake that
+    never approves stays valid; the gated tools reject an approval without it.
     """
 
     approved: bool
@@ -81,6 +87,28 @@ class ConfirmationResult(BaseModel):
     approver: str | None
     approver_id: str | None = None
     channel: ConfirmationChannelKind | None = None
+    evidence: ConfirmationDetails | None = None
+
+
+def confirmation_evidence(
+    req: ConfirmationRequest,
+    *,
+    presented_at: datetime,
+    decided_at: datetime,
+    channel: ConfirmationChannelKind,
+    approver_id: str | None,
+) -> ConfirmationDetails:
+    """Build the evidence for ``req``, the request handed to the channel. The one place the
+    hash rule is applied."""
+    return ConfirmationDetails(
+        presented_payload_hash=presented_payload_hash(req),
+        option_fingerprint=req.fingerprint,
+        displayed_price=req.displayed_price,
+        presented_at=presented_at,
+        decided_at=decided_at,
+        channel=channel,
+        approver_id=approver_id,
+    )
 
 
 @dataclass

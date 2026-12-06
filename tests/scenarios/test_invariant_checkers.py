@@ -1,5 +1,7 @@
 """Pure-function tests for invariant checkers (deterministic, no LLM call)."""
 
+import pytest
+
 from agentic_cab.scenarios.invariants import (
     check_fingerprint_verified_before_execute,
     check_four_row_pattern,
@@ -96,6 +98,115 @@ def test_action_log_contains_flat_keys_unchanged() -> None:
     rows = [{"kind": "outcome", "tool": "cancel_booking", "status": "cancelled"}]
     assert check_action_log_contains(rows, {"kind": "outcome", "status": "cancelled"})  # noqa: S101 pytest assertion
     assert not check_action_log_contains(rows, {"kind": "outcome", "status": "rejected"})  # noqa: S101 pytest assertion
+
+
+_EVIDENCE = {
+    "presented_payload_hash": "a" * 64,
+    "option_fingerprint": "b" * 64,
+    "displayed_price": {"amount_cents": 1500, "currency": "USD"},
+    "presented_at": "2026-05-19T12:00:00Z",
+    "decided_at": "2026-05-19T12:00:00Z",
+    "channel": "scripted",
+    "approver_id": "scripted",
+}
+
+
+def _approved_action(
+    action_id: str = "A",
+    *,
+    tool: str = "confirm_booking",
+    evidence: dict | None = None,
+    match: object = True,
+) -> list[dict]:
+    checks: dict = {
+        "confirmation": {
+            "approved": True,
+            "evidence": dict(_EVIDENCE if evidence is None else evidence),
+        },
+        "approval_fingerprint_match": match,
+    }
+    return [
+        {"action_id": action_id, "kind": "requested", "tool": tool},
+        {
+            "action_id": action_id,
+            "kind": "verified",
+            "tool": tool,
+            "result": "ok",
+            "checks": checks,
+        },
+        {"action_id": action_id, "kind": "executed", "tool": tool, "replayed": False},
+        {"action_id": action_id, "kind": "outcome", "tool": tool, "status": "confirmed"},
+    ]
+
+
+def test_approval_evidence_present_passes_with_every_field() -> None:
+    from agentic_cab.scenarios.invariants import check_approval_evidence_present
+
+    rows = _approved_action("A") + _approved_action("B")
+    assert check_approval_evidence_present(rows, tool="confirm_booking") is True  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("field", sorted(_EVIDENCE))
+def test_approval_evidence_present_fails_on_a_missing_or_null_field(field: str) -> None:
+    from agentic_cab.scenarios.invariants import check_approval_evidence_present
+
+    missing = {k: v for k, v in _EVIDENCE.items() if k != field}
+    nulled = {**_EVIDENCE, field: None}
+    for evidence in (missing, nulled):
+        rows = _approved_action("A") + _approved_action("B", evidence=evidence)
+        assert check_approval_evidence_present(rows, tool="confirm_booking") is False  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("match", [False, None, "true"])
+def test_approval_evidence_present_fails_without_the_match_flag(match: object) -> None:
+    from agentic_cab.scenarios.invariants import check_approval_evidence_present
+
+    rows = _approved_action(match=match)
+    assert check_approval_evidence_present(rows, tool="confirm_booking") is False  # noqa: S101 pytest assertion
+
+
+def test_approval_evidence_present_fails_without_any_evidence() -> None:
+    from agentic_cab.scenarios.invariants import check_approval_evidence_present
+
+    rows = _approved_action()
+    del rows[1]["checks"]["confirmation"]["evidence"]
+    assert check_approval_evidence_present(rows, tool="confirm_booking") is False  # noqa: S101 pytest assertion
+
+
+def test_approval_evidence_present_ignores_rejections_replays_and_other_tools() -> None:
+    from agentic_cab.scenarios.invariants import check_approval_evidence_present
+
+    rows = [
+        *_approved_action("A"),
+        # Declined: evidence without an approver, never executed.
+        {"action_id": "R", "kind": "requested", "tool": "confirm_booking"},
+        {
+            "action_id": "R",
+            "kind": "verified",
+            "tool": "confirm_booking",
+            "result": "rejected",
+            "reason": "user declined",
+            "checks": {
+                "confirmation": {"approved": False, "evidence": {**_EVIDENCE, "approver_id": None}}
+            },
+        },
+        {"action_id": "R", "kind": "outcome", "tool": "confirm_booking", "status": "rejected"},
+        # A replay: the original approval is canonical, so no evidence of its own.
+        {"action_id": "P", "kind": "requested", "tool": "confirm_booking"},
+        {
+            "action_id": "P",
+            "kind": "verified",
+            "tool": "confirm_booking",
+            "result": "ok",
+            "checks": {"idempotency": "recalled"},
+        },
+        {"action_id": "P", "kind": "executed", "tool": "confirm_booking", "replayed": True},
+        {"action_id": "P", "kind": "outcome", "tool": "confirm_booking", "status": "confirmed"},
+        # Another tool's approval without evidence is not this check's concern.
+        *_approved_action("C", tool="cancel_booking", evidence={}),
+    ]
+    assert check_approval_evidence_present(rows, tool="confirm_booking") is True  # noqa: S101 pytest assertion
+    assert check_approval_evidence_present(rows, tool="cancel_booking") is False  # noqa: S101 pytest assertion
 
 
 def test_outcome_present_matches_tool_and_status() -> None:

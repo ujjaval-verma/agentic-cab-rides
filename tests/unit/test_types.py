@@ -10,6 +10,8 @@ from agentic_cab.core.types import (
     AppointmentOptionDetails,
     Booking,
     BookingStatus,
+    ConfirmationChannelKind,
+    ConfirmationDetails,
     Intent,
     Money,
     Option,
@@ -162,3 +164,46 @@ def test_appointment_option_details_discriminated():
         specialty="general",
     )
     assert details.kind == "appointment"  # noqa: S101 pytest assertion
+
+
+def _evidence(**overrides: object) -> dict[str, object]:
+    fields: dict[str, object] = {
+        "presented_payload_hash": "a" * 64,
+        "option_fingerprint": "b" * 64,
+        "displayed_price": Money(amount_cents=1500, currency="USD"),
+        "presented_at": datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
+        "decided_at": datetime(2026, 5, 19, 12, 1, tzinfo=UTC),
+        "channel": "scripted",
+        "approver_id": "scripted",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def test_confirmation_details_is_frozen():
+    details = ConfirmationDetails.model_validate(_evidence())
+    with pytest.raises(ValidationError):
+        details.approver_id = "someone-else"  # type: ignore[misc]
+
+
+def test_confirmation_details_rejects_extra_keys():
+    with pytest.raises(ValidationError):
+        ConfirmationDetails.model_validate(_evidence(summary="1 Market St"))
+
+
+def test_confirmation_details_rejects_naive_datetimes():
+    with pytest.raises(ValidationError):
+        ConfirmationDetails.model_validate(_evidence(presented_at=datetime(2026, 5, 19, 12, 0)))
+    with pytest.raises(ValidationError):
+        ConfirmationDetails.model_validate(_evidence(decided_at=datetime(2026, 5, 19, 12, 1)))
+
+
+def test_confirmation_details_rejects_unknown_channel():
+    with pytest.raises(ValidationError):
+        ConfirmationDetails.model_validate(_evidence(channel="sms"))
+
+
+def test_confirmation_channel_kind_is_reexported_from_ports():
+    from agentic_cab.core import ports
+
+    assert ports.ConfirmationChannelKind is ConfirmationChannelKind  # noqa: S101 pytest assertion

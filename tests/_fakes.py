@@ -13,6 +13,7 @@ from agentic_cab.core.ports import (
     PolicyDecision,
     PolicyRef,
     PolicyRequest,
+    confirmation_evidence,
 )
 from agentic_cab.core.types import AddressRef
 from agentic_cab.tools.discover import DiscoverArgs
@@ -58,6 +59,25 @@ class StubGeocoder:
         )
 
 
+def approve(req: ConfirmationRequest, clock: Clock, *, approver: str = "spy") -> ConfirmationResult:
+    """An approval of ``req`` as shown, with the evidence a real channel would attest.
+
+    The gated tools reject an approval without evidence, so every approving fake uses this.
+    """
+    at = clock.now()
+    return ConfirmationResult(
+        approved=True,
+        reason="approved",
+        approved_at=at,
+        approver=approver,
+        approver_id=approver,
+        channel="scripted",
+        evidence=confirmation_evidence(
+            req, presented_at=at, decided_at=at, channel="scripted", approver_id=approver
+        ),
+    )
+
+
 class CapturingChannel:
     """ConfirmationChannel fake: approves every request and keeps it in `captured`."""
 
@@ -67,9 +87,7 @@ class CapturingChannel:
 
     async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
         self.captured.append(req)
-        return ConfirmationResult(
-            approved=True, reason="approved", approved_at=self._clock.now(), approver="spy"
-        )
+        return approve(req, self._clock)
 
 
 def _allow(_request: PolicyRequest) -> PolicyDecision:

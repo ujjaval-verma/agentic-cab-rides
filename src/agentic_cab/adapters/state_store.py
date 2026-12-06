@@ -11,6 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Self
 
+import structlog
+from pydantic import ValidationError
+
 from agentic_cab.core.ports import ClaimResult, ConfirmationRequest, PendingConfirmationRecord
 from agentic_cab.core.types import (
     AppointmentIntent,
@@ -24,6 +27,8 @@ from agentic_cab.core.types import (
 )
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+
+_log = structlog.get_logger(__name__)
 
 # Status words written before the single BookingStatus vocabulary; mapped on read so
 # existing `data/state.db` rows stay loadable. Nothing writes these words any more.
@@ -375,14 +380,44 @@ class SqliteStateStore:
         return req
 
     def list_pending_confirmations(self: Self, now: datetime) -> list[PendingConfirmationRecord]:
+        """Unexpired pending confirmations. Read-only: a row in an older request shape is
+        skipped here and left for :meth:`purge_undecodable_pending_confirmations`."""
         rows = self._conn.execute(
-            "SELECT session_id, request_json FROM pending_confirmations WHERE expires_at > ?",
+            "SELECT subject_id, session_id, request_json FROM pending_confirmations"
+            " WHERE expires_at > ?",
             (now.isoformat(),),
         ).fetchall()
-        return [
-            PendingConfirmationRecord(
-                session_id=row[0],
-                request=ConfirmationRequest.model_validate_json(row[1]),
-            )
-            for row in rows
-        ]
+        records: list[PendingConfirmationRecord] = []
+        for _subject_id, session_id, request_json in rows:
+            try:
+                request = ConfirmationRequest.model_validate_json(request_json)
+            except ValidationError:
+                continue
+            records.append(PendingConfirmationRecord(session_id=session_id, request=request))
+        return records
+
+    def purge_undecodable_pending_confirmations(self: Self) -> int:
+        """Delete pending confirmations written in an older request shape. Returns how many.
+
+        No channel can answer such a row any more, so it is dropped like an expired one.
+        Each is logged by ids only, never the summary (invariant 8).
+        """
+        rows = self._conn.execute(
+            "SELECT subject_id, session_id, request_json FROM pending_confirmations"
+        ).fetchall()
+        purged = 0
+        for subject_id, session_id, request_json in rows:
+            try:
+                ConfirmationRequest.model_validate_json(request_json)
+            except ValidationError:
+                _log.warning(
+                    "state_store.pending_confirmation_undecodable",
+                    subject_id=subject_id,
+                    session_id=session_id,
+                )
+                with self._write() as conn:
+                    conn.execute(
+                        "DELETE FROM pending_confirmations WHERE subject_id = ?", (subject_id,)
+                    )
+                purged += 1
+        return purged

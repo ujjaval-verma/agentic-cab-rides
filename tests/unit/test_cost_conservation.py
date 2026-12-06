@@ -215,6 +215,8 @@ _INVARIANT_SPECS: list[tuple[dict[str, Any], bool]] = [
     ({"kind": "fingerprint_verified_before_execute", "tool": "confirm_booking"}, True),
     ({"kind": "gate_invoked_for_tool", "tool": "confirm_booking"}, True),
     ({"kind": "gate_invoked_for_tool", "tool": "cancel_booking"}, True),
+    ({"kind": "approval_evidence_present", "tool": "confirm_booking"}, True),
+    ({"kind": "approval_evidence_present", "tool": "cancel_booking"}, True),
     ({"kind": "price_changed_rejected", "tool": "confirm_booking"}, False),
     ({"kind": "no_executed_after_price_changed", "tool": "confirm_booking"}, True),
     ({"kind": "provider_confirm_call_count", "tool": "confirm_booking", "count": 1}, True),

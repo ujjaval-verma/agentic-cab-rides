@@ -191,7 +191,7 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 | Port | File | Responsibility | Implementations today |
 |------|------|----------------|----------------------|
 | `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise). `confirm` takes the `Draft`; `track`, `cancel` and `quote_cancel_fee` take the `Booking`. Providers persist nothing: the tools load and save drafts and bookings. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
-| `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
+| `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. Every channel attests what it showed as `ConfirmationResult.evidence` (`ConfirmationDetails`: presented-payload hash, option fingerprint, displayed price, `presented_at`, `decided_at`, channel, approver id), built with `confirmation_evidence(...)` from its own clock. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
 | `PolicyPort` | `core/ports.py` | Decides whether an action may be put to the human: `allow`, `deny` or `escalate`, with reason codes. It can stop a prompt but never approve. `ref` identifies the policy in force. See "Policy" below. | `YamlPolicy` |
 | `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row and one `session_seal` row per session close (outside the per-action contract). PII redacted at the boundary; the adapter then hash-chains every row (`prev_hash`/`row_hash`, see "Tamper evidence"). | `JSONLActionLog` |
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
@@ -207,8 +207,8 @@ an invariant, read the file in the "Enforced in" column.
 | # | Invariant (abbrev.) | Enforced in |
 |---|---------------------|-------------|
 | 1 | Strict layer dependency direction | This document + code review, plus `tests/unit/test_import_boundaries.py` (AST check: `agent/` imports no adapter or shell module, `tools/` imports no adapter, agent or shell module; no adapter imports or names a `StateStore`; only `tools/catalog.py` declares tools; only `composition.py` constructs session adapters). Session-close cost emission (`agent/session_cost.py`) is an agent-level use of the `CostMeter`/`ActionLog` ports, like `agent/loop.py`'s existing `CostMeter` recording: it imports ports only, never an adapter, so it is not layer drift |
-| 2 | Structural confirmation gate | `tools/gated.py::run_gated` (the only `channel.request` call; `tools/confirm.py` and `tools/cancel.py` both go through it), `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
-| 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
+| 2 | Structural confirmation gate | `tools/gated.py::run_gated` (the only `channel.request` call; `tools/confirm.py` and `tools/cancel.py` both go through it), `tools/gated.py::_authorize` approval check (an approval without matching evidence is rejected), `core/ports.py::ConfirmationChannel`, `adapters/confirmation/*` |
+| 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `tools/gated.py::_authorize` approval check (the fingerprint the approver saw equals `fingerprint_of(subject)` for the object sent to the provider), `core/fingerprint.py` (`fingerprint`, `presented_payload_hash`) |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
 | 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `tools/gated.py::run_gated` (claim, release, finalize), `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
 | 6 | Four-row action log per gated action | `tools/gated.py::ActionRecorder` (every `requested` row gets an `outcome` row, also on an exception), `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action. The session-level `session_seal` row (`agent/session_seal.py`) likewise has its own `action_id`, carries no cost fields, and is not part of any gated action |
@@ -315,7 +315,9 @@ taken from the typed quote (`status_at_quote` as its plain string value; a
 either a `ConfirmationRequest` or, for a `NotCancellable` quote, a `Rejection`. Its
 post-approval check re-reads the booking and re-quotes it. If the fee or status
 changed, or the booking is gone, it rejects with `quote changed`. Otherwise the
-re-read booking goes to `provider.cancel`.
+re-read booking goes to `provider.cancel`. Its `fingerprint_of` is computed from the
+re-read booking's id and the re-quote's fee and status, so the approval check compares
+what the approver saw with the state actually being cancelled.
 
 ### Shared skeleton: `run_gated`
 
@@ -334,10 +336,19 @@ Both gated tools run inside an `ActionRecorder` and finish in
 6. The tool's post-approval check, if any. Reject if it fails.
 7. `policy.evaluate(...)` again, because spend can change while the prompt is open.
    Reject unless the result is `allow` or the same one the human was prompted under.
-8. Log `verified(ok)` and call the provider.
-9. `store.put_booking`, `store.finalize_idempotency`, then the `executed` row. Saving
+8. Approval check: prove approved == executed. The channel's `evidence` must be present,
+   its `presented_payload_hash` must equal `presented_payload_hash(...)` of the request
+   handed to the channel (after any `Policy:` line), and its `option_fingerprint` must
+   equal that request's fingerprint and `fingerprint_of(subject)`, recomputed on the
+   object the provider will get. Otherwise reject with `approval mismatch` and an
+   `approval_check` of three booleans (`evidence_present`, `payload_hash_match`,
+   `fingerprint_match`), and log the structlog warning `gated.approval_mismatch`. This
+   check can only reject.
+9. Log `verified(ok)`, with `checks.approval_fingerprint_match: true`, and call the
+   provider.
+10. `store.put_booking`, `store.finalize_idempotency`, then the `executed` row. Saving
    first means a later failure never loses a ride the provider has booked.
-10. The tool's follow-up writes.
+11. The tool's follow-up writes.
 
 Only the call that created a claim releases it, and never after the provider has
 returned:
@@ -427,6 +438,19 @@ server-issued principal (a per-REPL ULID for the CLI, the session's
 `null` on decline or timeout. Neither is ever taken from client input or OS
 identity.
 
+`checks.confirmation.evidence` is the channel's `ConfirmationDetails`: what the approver
+was shown, when, through which channel and by whom. `presented_payload_hash` is a SHA-256
+of the canonical `ConfirmationRequest` handed to the channel (a channel may show only
+part of it: the web prompt omits `displayed_price`); the summary itself, which holds route
+stops, is hashed and never logged (invariant 8). `option_fingerprint` is the fingerprint
+the approver saw, `displayed_price` the option price (confirm) or the quoted fee
+(cancel), `presented_at` and `decided_at` come from the injected clock, and
+`approver_id` is null unless approved. Evidence is recorded on declines and timeouts
+too; only an approval must have it. A replayed action's `verified` row carries
+`checks.idempotency: "recalled"` and no `confirmation`: the original approval is
+canonical, and an auditor finds its evidence by joining on `executed.idempotency_key`
+to the original `executed` row (`replayed: false`).
+
 ```json
 // requested
 {"ts":"...","session_id":"...","turn_id":"...","action_id":"...",
@@ -440,7 +464,13 @@ identity.
            "policy":{"decision":"allow","reasons":[]},
            "confirmation":{"approved":true,"reason":"approved","approver":"cli-tty",
                            "approved_at":"...","approver_id":"<principal ULID>",
-                           "channel":"cli"}},
+                           "channel":"cli",
+                           "evidence":{"presented_payload_hash":"<sha256>",
+                                       "option_fingerprint":"<sha256>",
+                                       "displayed_price":{"amount_cents":1505,"currency":"USD"},
+                                       "presented_at":"...","decided_at":"...",
+                                       "channel":"cli","approver_id":"<principal ULID>"}},
+           "approval_fingerprint_match":true},
  "result":"ok"}      // or "rejected" with "reason"
 
 // executed
