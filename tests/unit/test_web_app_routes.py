@@ -1309,7 +1309,10 @@ def test_evicted_session_cost_row_goes_through_the_shared_log_to_its_own_file(
     with patch.object(shared_log, "emit", wraps=shared_log.emit) as shared_emit:
         fresh_sid = _mint(client)  # runs the eviction sweep
 
-    assert [c.args[0]["kind"] for c in shared_emit.call_args_list] == ["session_cost"]  # noqa: S101 pytest assertion
+    assert [c.args[0]["kind"] for c in shared_emit.call_args_list] == [  # noqa: S101 pytest assertion
+        "session_cost",
+        "session_seal",
+    ]
     _assert_one_evicted_session_cost_row(shared_log, stale_sid)
     assert not (tmp_path / "logs" / f"{fresh_sid}.jsonl").exists()  # noqa: S101 pytest assertion
 
@@ -1704,8 +1707,10 @@ def _record_tail(state: _SessionState) -> None:
 
 def _assert_one_evicted_session_cost_row(log: ActionLog, sid: str) -> None:
     rows = log.read(sid)
-    assert [r["kind"] for r in rows] == ["session_cost"]  # noqa: S101 pytest assertion
+    assert [r["kind"] for r in rows] == ["session_cost", "session_seal"]  # noqa: S101 pytest assertion
     assert rows[0]["reason"] == "web_evicted"  # noqa: S101 pytest assertion
+    assert rows[1]["reason"] == "web_evicted"  # noqa: S101 pytest assertion
+    assert rows[1]["final_hash"] == rows[0]["row_hash"]  # noqa: S101 pytest assertion
     assert rows[0]["cost_microcents_since_last_action"] == _TAIL_TOTAL_MICROCENTS  # noqa: S101 pytest assertion
     calls = rows[0]["llm_calls_since_last_action"]
     assert [(c["input_tokens"], c["output_tokens"]) for c in calls] == [(100, 10), (200, 20)]  # noqa: S101 pytest assertion
@@ -1786,7 +1791,9 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
     _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
 
     assert sid in sessions  # noqa: S101 pytest assertion
-    assert [r for r in log.read(sid) if r["kind"] == "session_cost"] == []  # noqa: S101 pytest assertion
+    assert [  # noqa: S101 pytest assertion
+        r for r in log.read(sid) if r["kind"] in ("session_cost", "session_seal")
+    ] == []
     assert len(state.meter.drain()) == len(_TAIL_CALLS), "a pinned session keeps its meter"  # noqa: S101 pytest assertion
 
     state.channel.resolve("draft-pinned", approved=False)

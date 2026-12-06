@@ -30,6 +30,7 @@ from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.composition import run_repl
+from agentic_cab.core.audit_chain import verify_chain
 from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from tests._fakes import ALLOW_ALL
@@ -463,14 +464,18 @@ async def test_repl_exit_records_the_session_tail_as_session_cost(
         f for f in (tmp_path / "logs").glob("*.jsonl") if not f.name.endswith(".chat.jsonl")
     ]
     assert len(action_logs) == 1  # noqa: S101 pytest assertion
-    rows = [json.loads(line) for line in action_logs[0].read_text().splitlines()]
-    last = rows[-1]
-    assert last["kind"] == "session_cost"  # noqa: S101 pytest assertion
-    assert last["reason"] == "repl_exit"  # noqa: S101 pytest assertion
-    assert last["cost_microcents_since_last_action"] == 225_000  # noqa: S101 pytest assertion
-    calls = last["llm_calls_since_last_action"]
+    lines = action_logs[0].read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    seal = rows[-1]
+    assert seal["kind"] == "session_seal"  # noqa: S101 pytest assertion
+    assert seal["reason"] == "repl_exit"  # noqa: S101 pytest assertion
+    cost = next(r for r in rows if r["kind"] == "session_cost")
+    assert cost["reason"] == "repl_exit"  # noqa: S101 pytest assertion
+    assert cost["cost_microcents_since_last_action"] == 225_000  # noqa: S101 pytest assertion
+    calls = cost["llm_calls_since_last_action"]
     assert [(c["input_tokens"], c["output_tokens"]) for c in calls] == [(100, 10), (200, 20)]  # noqa: S101 pytest assertion
     assert [r["kind"] for r in rows].count("session_cost") == 1  # noqa: S101 pytest assertion
+    assert verify_chain(seal["session_id"], lines).status == "ok"  # noqa: S101 pytest assertion
 
 
 _REPL_ERROR = "terminal went away"

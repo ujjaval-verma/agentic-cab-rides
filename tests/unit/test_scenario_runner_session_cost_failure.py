@@ -9,6 +9,7 @@ No real API call: `Anthropic` is a stub whose second model call raises.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 
+from agentic_cab.core.audit_chain import verify_chain
 from agentic_cab.scenarios.runner import run_scenario
 from tests.unit._cost_helpers import SessionCostFailingLog
 
@@ -73,3 +75,10 @@ async def test_failing_session_cost_emit_still_closes_client_and_keeps_run_error
         await run_scenario(scenario_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
 
     http_client.aclose.assert_awaited_once()
+
+    (log_file,) = (tmp_path / "logs").glob("*.jsonl")
+    lines = log_file.read_text().splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert rows[-1]["kind"] == "session_seal"  # noqa: S101 pytest assertion
+    assert "session_cost" not in [r["kind"] for r in rows]  # noqa: S101 pytest assertion
+    assert verify_chain(log_file.stem, lines).status == "ok"  # noqa: S101 pytest assertion

@@ -74,6 +74,7 @@ from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.agent.session_seal import emit_session_seal
 from agentic_cab.composition import (
     WebDependencies,
     build_web_dependencies,
@@ -312,17 +313,19 @@ def _evict_session(
     log: ActionLog,
     reason: Literal["idle", "lru"],
 ) -> None:
-    """Drop one session: record its meter tail, then remove its state and bus entry.
+    """Drop one session: record its meter tail, seal its log, then remove its state.
 
     The `session_cost` row is emitted first, while the session's meter is still
     reachable — eviction is the web's session end, so calls made after the last
-    gated drain would otherwise be lost with the record. The emit never raises, so a
-    broken log can neither leave the session half-evicted nor fail the unrelated
-    request whose sweep triggered this.
+    gated drain would otherwise be lost with the record. The `session_seal` row
+    follows, so it is the file's last row. Neither emit raises, so a broken log can
+    neither leave the session half-evicted nor fail the unrelated request whose
+    sweep triggered this.
     """
     emit_session_cost(
         meter=sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"
     )
+    emit_session_seal(log=log, clock=clock, session_id=sid, reason="web_evicted")
     del sessions[sid]
     bus.close_session(sid)
     _log.info("web.session.evicted", session_id=sid, reason=reason)
