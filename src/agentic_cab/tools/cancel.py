@@ -13,8 +13,9 @@ Algorithm:
   4. run_gated (tools/gated.py): claim → reject or gate on the quoted fee → re-read the
      booking and re-quote → provider.cancel() on the re-read booking → finalize. Any fee or
      status change since the quote aborts ("quote changed"), so provider.cancel never
-     charges a fee the user did not approve. The policy is evaluated too, but the YAML
-     policy allows every cancel.
+     charges a fee the user did not approve. The executed-side fingerprint is rebuilt from
+     the re-read booking and its re-quote, so the approval check backs this up. The
+     policy is evaluated too, but the YAML policy allows every cancel.
 
 Four-row log pattern (invariant 6):
   requested → verified → executed → outcome
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final
 
@@ -103,17 +105,35 @@ def _cancel_fingerprint(booking_id: str, fee_cents: int, status_at_quote: str) -
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class _CancelSubject:
+    """A booking to cancel, with the fee and status its latest quote gave.
+
+    The executed-side fingerprint is computed from these, so it reflects the state the
+    provider will act on rather than what the approver was shown.
+    """
+
+    booking: Booking
+    fee_cents: int
+    status: str
+
+
+def _subject_fingerprint(subject: _CancelSubject) -> str:
+    return _cancel_fingerprint(subject.booking.booking_id, subject.fee_cents, subject.status)
+
+
 async def _reread_and_requote(
     provider: BookingProvider,
     store: StateStore,
     booking_id: str,
     fee_cents: int,
     status_at_quote: str,
-) -> Booking | Rejection:
+) -> _CancelSubject | Rejection:
     """Re-read the booking and re-quote that copy.
 
-    Returns the booking when the approved quote still holds, else a rejection whose
-    ``requote`` check is the new ``{fee_cents, status}`` (or ``{booking_found: False}``).
+    Returns the re-read booking with its re-quoted fee and status when the approved quote
+    still holds, else a rejection whose ``requote`` check is the new ``{fee_cents, status}``
+    (or ``{booking_found: False}``).
     """
     booking = store.get_booking(booking_id)
     if booking is None:
@@ -122,7 +142,7 @@ async def _reread_and_requote(
     requote_fee_cents = 0 if isinstance(requote, NotCancellable) else requote.fee.amount_cents
     requote_status = requote.status_at_quote.value
     if requote_fee_cents == fee_cents and requote_status == status_at_quote:
-        return booking
+        return _CancelSubject(booking, requote_fee_cents, requote_status)
     return Rejection(
         "quote changed", {"requote": {"fee_cents": requote_fee_cents, "status": requote_status}}
     )
@@ -226,13 +246,12 @@ async def _cancel(
             checks=checks,
             policy_request=lambda: CancelPolicyRequest(booking_id=args.booking_id),
             gate=gate,
-            subject=booking,
-            execute=lambda current, key: provider.cancel(current, idempotency_key=key),
+            subject=_CancelSubject(booking, fee_cents, status_at_quote),
+            execute=lambda current, key: provider.cancel(current.booking, idempotency_key=key),
             done_status="cancelled",
-            # On the re-read booking; a fee or status move is caught first by the re-quote.
-            fingerprint_of=lambda current: _cancel_fingerprint(
-                current.booking_id, fee_cents, status_at_quote
-            ),
+            # From the re-read booking and its re-quote, so a fee or status move fails the
+            # approval check even if the re-quote comparison were to let it through.
+            fingerprint_of=_subject_fingerprint,
             # `booking` predates the gate; a status move while it was open (e.g. a track from
             # another session) would charge a fee the user never approved.
             recheck=lambda: _reread_and_requote(

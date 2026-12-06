@@ -315,7 +315,9 @@ taken from the typed quote (`status_at_quote` as its plain string value; a
 either a `ConfirmationRequest` or, for a `NotCancellable` quote, a `Rejection`. Its
 post-approval check re-reads the booking and re-quotes it. If the fee or status
 changed, or the booking is gone, it rejects with `quote changed`. Otherwise the
-re-read booking goes to `provider.cancel`.
+re-read booking goes to `provider.cancel`. Its `fingerprint_of` is computed from the
+re-read booking's id and the re-quote's fee and status, so the approval check compares
+what the approver saw with the state actually being cancelled.
 
 ### Shared skeleton: `run_gated`
 
