@@ -18,6 +18,7 @@ from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.core.ids import new_principal_id
 from agentic_cab.core.ports import ConfirmationRequest
+from agentic_cab.core.types import Money
 
 _FROZEN_NOW = datetime(2026, 5, 20, 12, 0, 0, tzinfo=UTC)
 _FAKE_FINGERPRINT = "abcdef123456789012345678"
@@ -30,7 +31,7 @@ def _make_request() -> ConfirmationRequest:
         subject_kind="draft",
         summary="Confirm UberX from 123 Main St to 456 Oak Ave — $12.50",
         fingerprint=_FAKE_FINGERPRINT,
-        details={"price_cents": 1250, "currency": "USD"},
+        displayed_price=Money(amount_cents=1250, currency="USD"),
         expires_at=datetime(2026, 5, 20, 12, 5, 0, tzinfo=UTC),
     )
 

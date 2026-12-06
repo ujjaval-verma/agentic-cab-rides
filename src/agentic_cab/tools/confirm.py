@@ -433,7 +433,7 @@ async def _confirm(
                 subject_kind="draft",
                 summary=_summary(draft),
                 fingerprint=draft.fingerprint,
-                details={"price_cents": draft.option_snapshot.price.amount_cents},
+                displayed_price=draft.option_snapshot.price,
                 expires_at=draft.expires_at,
             ),
             subject=draft,

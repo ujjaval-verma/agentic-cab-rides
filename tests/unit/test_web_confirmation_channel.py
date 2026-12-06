@@ -9,6 +9,7 @@ import pytest
 
 from agentic_cab.core.ids import new_principal_id
 from agentic_cab.core.ports import ConfirmationChannel, ConfirmationRequest
+from agentic_cab.core.types import Money
 from agentic_cab.web.channel import WebConfirmationChannel
 from agentic_cab.web.sse import SessionEventBus
 from tests.unit._web_helpers import await_pending
@@ -24,7 +25,7 @@ def _make_req(
         subject_kind="draft",
         summary="Book UberX $15.00 from A to B",
         fingerprint="a" * 64,
-        details={},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=datetime.now(UTC) + timedelta(seconds=seconds_until_expiry),
     )
 

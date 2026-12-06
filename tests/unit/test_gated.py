@@ -26,7 +26,7 @@ from agentic_cab.core.ports import (
     ConfirmationResult,
     CostMeter,
 )
-from agentic_cab.core.types import Booking, Draft
+from agentic_cab.core.types import Booking, Draft, Money
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
@@ -103,7 +103,7 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
             subject_kind="draft",
             summary="Confirm?",
             fingerprint="f",
-            details={},
+            displayed_price=Money(amount_cents=1500, currency="USD"),
             expires_at=clock.now(),
         ),
         subject="D",

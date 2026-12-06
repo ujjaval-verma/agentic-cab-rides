@@ -745,6 +745,7 @@ async def test_confirm_request_summary_shows_route_time_party_and_price(harness,
     assert "Party size: 1" in lines  # noqa: S101 pytest assertion
     assert f"Price: ${cents // 100}.{cents % 100:02d} USD" in lines  # noqa: S101 pytest assertion
     assert summary == confirm_summary(draft.option_snapshot)  # noqa: S101 pytest assertion
+    assert ch.captured[0].displayed_price == draft.option_snapshot.price  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

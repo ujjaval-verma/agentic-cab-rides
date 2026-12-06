@@ -213,11 +213,7 @@ async def _cancel(
             subject_kind="booking",
             summary=cancel_summary(booking.summary, quote.fee),
             fingerprint=_cancel_fingerprint(args.booking_id, fee_cents, status_at_quote),
-            details={
-                "booking_id": args.booking_id,
-                "fee_cents": fee_cents,
-                "status_at_quote": status_at_quote,
-            },
+            displayed_price=quote.fee,
             expires_at=clock.now() + timedelta(seconds=60),
         )
 

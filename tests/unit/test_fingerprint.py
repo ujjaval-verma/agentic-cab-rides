@@ -127,7 +127,7 @@ def _request(**overrides: object) -> ConfirmationRequest:
         "subject_kind": "draft",
         "summary": "Book UberX for 15.00 USD",
         "fingerprint": "f" * 64,
-        "details": {"price_cents": 1500, "currency": "USD"},
+        "displayed_price": {"amount_cents": 1500, "currency": "USD"},
         "expires_at": datetime(2026, 5, 19, 12, 0, tzinfo=UTC),
     }
     fields.update(overrides)
@@ -136,10 +136,16 @@ def _request(**overrides: object) -> ConfirmationRequest:
 
 def test_presented_payload_hash_is_64_hex_and_stable_across_key_order() -> None:
     a = _request()
-    b = _request(details={"currency": "USD", "price_cents": 1500})
+    b = _request(displayed_price={"currency": "USD", "amount_cents": 1500})
     digest = presented_payload_hash(a)
     assert len(digest) == 64  # noqa: S101 pytest assertion
     assert digest == presented_payload_hash(b)  # noqa: S101 pytest assertion
+
+
+def test_presented_payload_hash_changes_with_displayed_price() -> None:
+    assert presented_payload_hash(_request()) != presented_payload_hash(  # noqa: S101 pytest assertion
+        _request(displayed_price=Money(amount_cents=1501, currency="USD"))
+    )
 
 
 def test_presented_payload_hash_changes_with_summary() -> None:
@@ -163,9 +169,9 @@ def test_confirmation_evidence_binds_to_the_request() -> None:
         decided_at=at,
         channel="scripted",
         approver_id="scripted",
-        displayed_price=Money(amount_cents=1500, currency="USD"),
     )
     assert evidence.option_fingerprint == req.fingerprint  # noqa: S101 pytest assertion
+    assert evidence.displayed_price == req.displayed_price  # noqa: S101 pytest assertion
     assert evidence.presented_payload_hash == presented_payload_hash(req)  # noqa: S101 pytest assertion
     assert evidence.presented_at == at  # noqa: S101 pytest assertion
     assert evidence.decided_at == at  # noqa: S101 pytest assertion

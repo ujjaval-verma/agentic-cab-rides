@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from agentic_cab.core.ports import ConfirmationRequest
+from agentic_cab.core.types import Money
 from agentic_cab.web.app import create_app
 from agentic_cab.web.channel import WebConfirmationChannel
 
@@ -195,7 +196,7 @@ async def test_foreign_origin_confirmation_leaves_gate_pending(
                     subject_kind="draft",
                     summary="Book UberX from A to B",
                     fingerprint="a" * 64,
-                    details={},
+                    displayed_price=Money(amount_cents=1500, currency="USD"),
                     expires_at=datetime.now(UTC) + timedelta(seconds=30),
                 )
             )

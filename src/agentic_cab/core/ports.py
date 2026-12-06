@@ -58,11 +58,14 @@ class BookingProvider(Protocol):
 
 
 class ConfirmationRequest(BaseModel):
+    """What the human is asked to approve. ``displayed_price`` is the option price for a
+    confirm and the quoted fee for a cancel."""
+
     subject_id: str
     subject_kind: Literal["draft", "booking"]
     summary: str
     fingerprint: str
-    details: dict[str, Any]
+    displayed_price: Money
     expires_at: datetime
 
 
@@ -94,13 +97,12 @@ def confirmation_evidence(
     decided_at: datetime,
     channel: ConfirmationChannelKind,
     approver_id: str | None,
-    displayed_price: Money,
 ) -> ConfirmationDetails:
     """Build the evidence for ``req`` as rendered. The one place the hash rule is applied."""
     return ConfirmationDetails(
         presented_payload_hash=presented_payload_hash(req),
         option_fingerprint=req.fingerprint,
-        displayed_price=displayed_price,
+        displayed_price=req.displayed_price,
         presented_at=presented_at,
         decided_at=decided_at,
         channel=channel,

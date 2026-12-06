@@ -30,7 +30,12 @@ from agentic_cab.core.types import (
     RideRoute,
     RouteStop,
 )
-from agentic_cab.tools.cancel import CancelArgs, cancel_booking, cancel_summary
+from agentic_cab.tools.cancel import (
+    CancelArgs,
+    _cancel_fingerprint,
+    cancel_booking,
+    cancel_summary,
+)
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -574,9 +579,9 @@ async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
     assert key_args == [(booking_id, 500, "driver_arriving")]  # noqa: S101 pytest assertion
     assert type(key_args[0][2]) is str, "status_at_quote must be passed as a plain str"  # noqa: S101 pytest assertion
     assert ch.calls == 1  # noqa: S101 pytest assertion
-    details = ch.requests[0].details
-    assert details["fee_cents"] == 500  # noqa: S101 pytest assertion
-    assert details["status_at_quote"] == "driver_arriving"  # noqa: S101 pytest assertion
+    assert ch.requests[0].displayed_price == Money(amount_cents=500, currency="USD")  # noqa: S101 pytest assertion
+    # The fingerprint binds the fee and the status the approver saw.
+    assert ch.requests[0].fingerprint == _cancel_fingerprint(booking_id, 500, "driver_arriving")  # noqa: S101 pytest assertion
     assert ch.requests[0].summary.splitlines()[-1] == "Fee: $5.00 USD"  # noqa: S101 pytest assertion
 
 

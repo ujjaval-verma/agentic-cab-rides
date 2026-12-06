@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.core.ports import ActionLog, ConfirmationRequest
+from agentic_cab.core.types import Money
 from agentic_cab.web.app import (
     _MAX_SESSIONS,
     _SESSION_COOKIE_MAX_AGE,
@@ -541,7 +542,7 @@ def _confirmation_req(subject_id: str) -> ConfirmationRequest:
         subject_kind="draft",
         summary="Book UberX from A to B",
         fingerprint="a" * 64,
-        details={},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=datetime.now(UTC) + timedelta(seconds=30),
     )
 
@@ -809,7 +810,7 @@ def test_startup_flushes_pending_confirmations(tmp_path: Path) -> None:
         subject_kind="draft",
         summary="Book UberX $15.00?",
         fingerprint="c" * 64,
-        details={"price_cents": 1500},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=datetime.now(UTC) + timedelta(seconds=3600),
     )
     store.put_pending_confirmation(
@@ -860,7 +861,7 @@ def test_startup_hook_publishes_to_session_id_not_subject_id(tmp_path: Path) -> 
         subject_kind="draft",
         summary="Book UberX $20.00?",
         fingerprint="d" * 64,
-        details={"price_cents": 2000},
+        displayed_price=Money(amount_cents=2000, currency="USD"),
         expires_at=datetime.now(UTC) + timedelta(seconds=3600),
     )
     store.put_pending_confirmation(
@@ -1430,7 +1431,7 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
         subject_kind="draft",
         summary="Book UberX $12.00 from A to B",
         fingerprint="b" * 64,
-        details={},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=clock.now() + timedelta(hours=2),
     )
     task = asyncio.ensure_future(state.channel.request(req))
@@ -1781,7 +1782,7 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
         subject_kind="draft",
         summary="Book UberX $12.00 from A to B",
         fingerprint="c" * 64,
-        details={},
+        displayed_price=Money(amount_cents=1500, currency="USD"),
         expires_at=clock.now() + timedelta(hours=2),
     )
     task = asyncio.ensure_future(state.channel.request(req))

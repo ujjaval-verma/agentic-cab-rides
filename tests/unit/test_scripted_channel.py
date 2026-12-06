@@ -5,6 +5,9 @@ import pytest
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.core.ports import ConfirmationRequest
+from agentic_cab.core.types import Money
+
+_PRICE = Money(amount_cents=1500, currency="USD")
 
 
 @pytest.mark.asyncio
@@ -20,7 +23,7 @@ async def test_match_approve() -> None:
             subject_kind="draft",
             summary="Confirm UberX for $15",
             fingerprint="f",
-            details={},
+            displayed_price=_PRICE,
             expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
         )
     )
@@ -44,7 +47,7 @@ async def test_match_decline() -> None:
             subject_kind="draft",
             summary="Confirm UberX for $15",
             fingerprint="f",
-            details={},
+            displayed_price=_PRICE,
             expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
         )
     )
@@ -60,7 +63,7 @@ def _req(summary: str) -> ConfirmationRequest:
         subject_kind="draft",
         summary=summary,
         fingerprint="f",
-        details={},
+        displayed_price=_PRICE,
         expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
     )
 
@@ -109,7 +112,7 @@ async def test_no_match_raises() -> None:
                 subject_kind="draft",
                 summary="UberX",
                 fingerprint="f",
-                details={},
+                displayed_price=_PRICE,
                 expires_at=datetime(2026, 5, 19, 12, 5, tzinfo=UTC),
             )
         )
