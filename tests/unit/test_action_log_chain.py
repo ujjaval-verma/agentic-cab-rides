@@ -8,9 +8,9 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import pytest
+from structlog.testing import capture_logs
 
-from agentic_cab.adapters.action_log import JSONLActionLog, SessionSealedError
+from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.core.audit_chain import (
     PREV_HASH_KEY,
     ROW_HASH_KEY,
@@ -116,13 +116,36 @@ def test_concurrent_emits_keep_one_chain(tmp_path: Path) -> None:
     assert report.rows == 401  # noqa: S101 pytest assertion
 
 
-def test_emit_after_seal_raises(tmp_path: Path) -> None:
+def test_emit_after_seal_appends_logs_and_breaks_verify(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path)
     log.emit({"session_id": _SID, "kind": "requested"})
     _seal(log)
-    with pytest.raises(SessionSealedError):
+    seal_hash = log.read(_SID)[-1][ROW_HASH_KEY]
+    with capture_logs() as logs:
+        log.emit({"session_id": _SID, "kind": "executed", "action_id": "A1"})
+    rows = log.read(_SID)
+    assert len(rows) == 3  # noqa: S101 pytest assertion
+    late = rows[-1]
+    assert late["kind"] == "executed"  # noqa: S101 pytest assertion
+    assert late[PREV_HASH_KEY] == seal_hash  # noqa: S101 pytest assertion
+    assert late[ROW_HASH_KEY] == compute_row_hash(late)  # noqa: S101 pytest assertion
+    warnings = [e for e in logs if e["event"] == "action_log.emit_after_seal"]
+    assert len(warnings) == 1  # noqa: S101 pytest assertion
+    assert warnings[0]["log_level"] == "warning"  # noqa: S101 pytest assertion
+    assert warnings[0]["session_id"] == _SID  # noqa: S101 pytest assertion
+    assert warnings[0]["kind"] == "executed"  # noqa: S101 pytest assertion
+    report = verify_chain(_SID, _lines(tmp_path))
+    assert report.status == "broken"  # noqa: S101 pytest assertion
+    assert report.first_broken_line == 3  # noqa: S101 pytest assertion
+    assert report.reason == "row after seal"  # noqa: S101 pytest assertion
+
+
+def test_emit_before_seal_logs_nothing(tmp_path: Path) -> None:
+    log = JSONLActionLog(log_dir=tmp_path)
+    with capture_logs() as logs:
         log.emit({"session_id": _SID, "kind": "requested"})
-    assert verify_chain(_SID, _lines(tmp_path)).status == "ok"  # noqa: S101 pytest assertion
+        log.emit({"session_id": _SID, "kind": "requested"})
+    assert logs == []  # noqa: S101 pytest assertion
 
 
 def test_emit_does_not_mutate_input(tmp_path: Path) -> None:

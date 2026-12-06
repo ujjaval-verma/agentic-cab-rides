@@ -13,6 +13,8 @@ import threading
 from pathlib import Path
 from typing import Any, Self, cast
 
+import structlog
+
 from agentic_cab.core.audit_chain import (
     PREV_HASH_KEY,
     ROW_HASH_KEY,
@@ -117,16 +119,14 @@ def redact(payload: Any, *, names: bool = False) -> Any:
     return payload
 
 
-class SessionSealedError(ValueError):
-    """An emit targeted a session whose log already ends with a `session_seal` row."""
-
-
 # One lock for every JSONLActionLog instance in the process: the chain head is read
 # from the file tail and the new row appended under it, so two writers (threads or
 # instances) on one session can never fork the chain. Cross-process writers to one
 # session are not supported; each session belongs to one process.
 _CHAIN_LOCK = threading.Lock()
 _TAIL_CHUNK = 4096
+
+_log = structlog.get_logger(__name__)
 
 
 def _last_line(path: Path) -> str | None:
@@ -150,8 +150,8 @@ def _last_line(path: Path) -> str | None:
         return stripped.decode("utf-8", errors="replace") if stripped else None
 
 
-def _chain_head(path: Path, session_id: str) -> str:
-    """The `prev_hash` for the next row; raises SessionSealedError after a seal.
+def _chain_head(path: Path, session_id: str) -> tuple[str, bool]:
+    """The `prev_hash` for the next row, and whether the file's last row is a seal.
 
     A tail that is unparseable or has no `row_hash` (a torn write, a log from before
     the chain existed) yields an empty `prev_hash`: the verifier already reports the
@@ -159,18 +159,16 @@ def _chain_head(path: Path, session_id: str) -> str:
     """
     last = _last_line(path)
     if last is None:
-        return genesis_hash(session_id)
+        return genesis_hash(session_id), False
     try:
         parsed: object = json.loads(last)
     except ValueError:
-        return ""
+        return "", False
     if not isinstance(parsed, dict):
-        return ""
+        return "", False
     tail = cast(dict[str, Any], parsed)
-    if tail.get("kind") == SEAL_KIND:
-        raise SessionSealedError(f"session {session_id} is sealed")
     head = tail.get(ROW_HASH_KEY)
-    return head if isinstance(head, str) else ""
+    return (head if isinstance(head, str) else ""), tail.get("kind") == SEAL_KIND
 
 
 class JSONLActionLog:
@@ -186,6 +184,11 @@ class JSONLActionLog:
 
         Order is fixed (inv. 8): the hash input is the already-redacted row in exactly
         its persisted JSON shape, so raw PII never reaches the digest.
+
+        A row arriving after the session's seal (an in-flight web turn on an evicted
+        session) is still appended, chained onto the seal, so no audit record is lost
+        (inv. 6); the verifier reports it as "row after seal". The first such row
+        also logs `action_log.emit_after_seal`.
         """
         sid = row.get("session_id")
         if sid is None:
@@ -195,10 +198,18 @@ class JSONLActionLog:
         stamped.pop(PREV_HASH_KEY, None)
         stamped.pop(ROW_HASH_KEY, None)
         with _CHAIN_LOCK:
-            stamped[PREV_HASH_KEY] = _chain_head(path, sid)
+            head, sealed = _chain_head(path, sid)
+            stamped[PREV_HASH_KEY] = head
             stamped[ROW_HASH_KEY] = compute_row_hash(stamped)
             with path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(stamped, separators=(",", ":")) + "\n")
+        if sealed:
+            _log.warning(
+                "action_log.emit_after_seal",
+                session_id=sid,
+                kind=stamped.get("kind"),
+                action_id=stamped.get("action_id"),
+            )
 
     def read(self: Self, session_id: str) -> list[dict[str, Any]]:
         path = self._path(session_id)

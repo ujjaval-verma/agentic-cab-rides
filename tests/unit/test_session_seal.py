@@ -84,7 +84,7 @@ def test_failing_emit_is_logged_not_raised(tmp_path: Path) -> None:
     assert verify_chain(_SID, _lines(tmp_path)).status == "unsealed"  # noqa: S101 pytest assertion
 
 
-def test_second_seal_is_logged_not_raised(tmp_path: Path) -> None:
+def test_second_seal_is_refused_and_logged(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path)
     _seed(log)
     clock = FrozenClock(start=_START)
@@ -92,5 +92,28 @@ def test_second_seal_is_logged_not_raised(tmp_path: Path) -> None:
     with capture_logs() as logs:
         row = emit_session_seal(log=log, clock=clock, session_id=_SID, reason="web_shutdown")
     assert row is None  # noqa: S101 pytest assertion
-    assert [e["event"] for e in logs] == ["session_seal.emit_failed"]  # noqa: S101 pytest assertion
+    assert [e["event"] for e in logs] == ["session_seal.already_sealed"]  # noqa: S101 pytest assertion
+    assert logs[0]["log_level"] == "warning"  # noqa: S101 pytest assertion
+    assert logs[0]["reason"] == "web_shutdown"  # noqa: S101 pytest assertion
+    seals = [r for r in log.read(_SID) if r["kind"] == SEAL_KIND]
+    assert len(seals) == 1  # noqa: S101 pytest assertion
     assert verify_chain(_SID, _lines(tmp_path)).status == "ok"  # noqa: S101 pytest assertion
+
+
+def test_reseal_after_late_row_is_refused(tmp_path: Path) -> None:
+    """A late row after the seal must not be papered over by a second seal."""
+    log = JSONLActionLog(log_dir=tmp_path)
+    _seed(log)
+    clock = FrozenClock(start=_START)
+    emit_session_seal(log=log, clock=clock, session_id=_SID, reason="web_evicted")
+    log.emit({"session_id": _SID, "kind": "outcome", "action_id": "A0"})
+    with capture_logs() as logs:
+        row = emit_session_seal(log=log, clock=clock, session_id=_SID, reason="web_shutdown")
+    assert row is None  # noqa: S101 pytest assertion
+    assert [e["event"] for e in logs] == ["session_seal.already_sealed"]  # noqa: S101 pytest assertion
+    seals = [r for r in log.read(_SID) if r["kind"] == SEAL_KIND]
+    assert len(seals) == 1  # noqa: S101 pytest assertion
+    report = verify_chain(_SID, _lines(tmp_path))
+    assert report.status == "broken"  # noqa: S101 pytest assertion
+    assert report.reason == "row after seal"  # noqa: S101 pytest assertion
+    assert report.first_broken_line == 4  # noqa: S101 pytest assertion

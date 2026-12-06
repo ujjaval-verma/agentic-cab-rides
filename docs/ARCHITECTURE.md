@@ -516,7 +516,13 @@ The order inside `emit` is fixed: `redact(row)`, normalise through
 shape, drop any caller-supplied `prev_hash`/`row_hash`, set `prev_hash`, compute
 `row_hash`, append. The writer holds no file handle: under one process-wide lock it
 reads the chain head from the file's last line on every emit. It never mutates the
-caller's dict, and it refuses (`SessionSealedError`) to append after a seal.
+caller's dict. A row that arrives after the seal is still appended, chained onto the
+seal, so no audit record is lost (invariant 6): this happens when LRU eviction seals a
+web session whose turn is still waiting on its provider call, and the provider's
+`executed`/`outcome` rows land afterwards. The first such row logs
+`action_log.emit_after_seal` (warning), and `make audit-verify` reports
+`BROKEN ... row after seal`, so the anomaly stays visible instead of the booking
+losing its audit trail.
 
 A session ends with one seal row, written after `session_cost`:
 
@@ -531,7 +537,10 @@ A session ends with one seal row, written after `session_cost`:
 
 `agent/session_seal.py::emit_session_seal` writes it (ports only, never raises,
 failures go to structlog as `session_seal.emit_failed`; a session with no rows gets
-no seal and no file). Like `session_cost`, its `action_id` is a fresh ULID shared by no
+no seal and no file). It seals a session at most once: if the log already holds a seal
+row anywhere, even one followed by late rows, it writes nothing and logs
+`session_seal.already_sealed`, so a second seal can never sit after a late row and
+make it look like ordinary content. Like `session_cost`, its `action_id` is a fresh ULID shared by no
 gated row, so invariant 6's per-action readers group it alone. The seal sites:
 
 | Surface | Session end | Seal written |
@@ -562,6 +571,10 @@ the seal, or a seal whose `final_hash`/`row_count` disagree with its position.
   of scope.
 - It does detect a partial edit, deletion, insertion or reordering of rows, a row
   appended after the seal, and a file moved or copied between sessions.
+- A row after the seal is not always tampering: the writer itself appends late rows
+  from an in-flight web turn on an evicted session rather than drop them. Such a log
+  reports `BROKEN ... row after seal` and the app logged `action_log.emit_after_seal`
+  when it happened; check that event before treating the break as an attack.
 - Truncation is detectable only for sealed sessions. A process killed before its
   session end (SIGKILL, power loss) writes no seal and reports `UNSEALED`, which
   cannot be told apart from someone deleting the trailing rows and the seal.

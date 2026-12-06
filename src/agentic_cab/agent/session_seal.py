@@ -9,9 +9,12 @@ The row is session-level, outside the four-row gated contract (CLAUDE.md invaria
 like `session_cost`: it carries its own fresh ULID `action_id`, and no cost fields.
 
 Failure policy: never raises, for the same reason as `emit_session_cost` — callers run
-it as cleanup. Failures go to structlog as `session_seal.emit_failed`. A row emitted
-between `read` and `emit` makes the seal's `row_count`/`final_hash` disagree with its
-position, which the verifier reports as broken.
+it as cleanup. Failures go to structlog as `session_seal.emit_failed`. A session is
+sealed at most once: if any row is already a seal (including one followed by late
+rows), it writes nothing and logs `session_seal.already_sealed`, so a second seal
+can never hide a late row from the verifier. A row emitted between `read` and `emit`
+makes the seal's `row_count`/`final_hash` disagree with its position, which the
+verifier reports as broken.
 
 Layer: agent. Takes ports only (ActionLog, Clock); callers sit above it.
 """
@@ -40,12 +43,16 @@ def emit_session_seal(
 ) -> dict[str, Any] | None:
     """Append one `session_seal` row; emit nothing for a session with no rows.
 
-    Returns the emitted row, or None when nothing was written: an empty session, or a
+    Returns the emitted row, or None when nothing was written: an empty session, a
+    session that already has a seal (logged as `session_seal.already_sealed`), or a
     failure (logged via structlog, never raised).
     """
     try:
         rows = log.read(session_id)
         if not rows:
+            return None
+        if any(r.get("kind") == SEAL_KIND for r in rows):
+            _log.warning("session_seal.already_sealed", session_id=session_id, reason=reason)
             return None
         row: dict[str, Any] = {
             "ts": clock.now().isoformat(),
