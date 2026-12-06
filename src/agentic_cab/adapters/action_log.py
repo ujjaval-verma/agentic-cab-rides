@@ -1,12 +1,27 @@
-"""JSONL action log, per-session file. See spec §8 + CLAUDE.md inv. 6, 7, 8."""
+"""JSONL action log, per-session file. See spec §8 + CLAUDE.md inv. 6, 7, 8.
+
+Every row is hash-chained (`prev_hash`/`row_hash`, see core/audit_chain.py) after
+redaction; docs/ARCHITECTURE.md "Tamper evidence" has the threat model.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Self, cast
 
+import structlog
+
+from agentic_cab.core.audit_chain import (
+    PREV_HASH_KEY,
+    ROW_HASH_KEY,
+    SEAL_KIND,
+    compute_row_hash,
+    genesis_hash,
+)
 from agentic_cab.core.paths import session_log_path
 
 # Tightened phone matcher: must look like an actual phone number, not an ISO
@@ -104,6 +119,58 @@ def redact(payload: Any, *, names: bool = False) -> Any:
     return payload
 
 
+# One lock for every JSONLActionLog instance in the process: the chain head is read
+# from the file tail and the new row appended under it, so two writers (threads or
+# instances) on one session can never fork the chain. Cross-process writers to one
+# session are not supported; each session belongs to one process.
+_CHAIN_LOCK = threading.Lock()
+_TAIL_CHUNK = 4096
+
+_log = structlog.get_logger(__name__)
+
+
+def _last_line(path: Path) -> str | None:
+    """Return the last non-blank line of `path` by reading backwards, or None."""
+    try:
+        f = path.open("rb")
+    except FileNotFoundError:
+        return None
+    with f:
+        pos = f.seek(0, os.SEEK_END)
+        buf = b""
+        while pos > 0:
+            step = min(_TAIL_CHUNK, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+            stripped = buf.rstrip()
+            if b"\n" in stripped:
+                return stripped.rsplit(b"\n", 1)[1].decode("utf-8", errors="replace")
+        stripped = buf.strip()
+        return stripped.decode("utf-8", errors="replace") if stripped else None
+
+
+def _chain_head(path: Path, session_id: str) -> tuple[str, bool]:
+    """The `prev_hash` for the next row, and whether the file's last row is a seal.
+
+    A tail that is unparseable or has no `row_hash` (a torn write, a log from before
+    the chain existed) yields an empty `prev_hash`: the verifier already reports the
+    break at or before that line, and the writer must not take the app down over it.
+    """
+    last = _last_line(path)
+    if last is None:
+        return genesis_hash(session_id), False
+    try:
+        parsed: object = json.loads(last)
+    except ValueError:
+        return "", False
+    if not isinstance(parsed, dict):
+        return "", False
+    tail = cast(dict[str, Any], parsed)
+    head = tail.get(ROW_HASH_KEY)
+    return (head if isinstance(head, str) else ""), tail.get("kind") == SEAL_KIND
+
+
 class JSONLActionLog:
     def __init__(self: Self, log_dir: Path) -> None:
         self._dir = Path(log_dir)
@@ -113,12 +180,36 @@ class JSONLActionLog:
         return session_log_path(self._dir, session_id)
 
     def emit(self: Self, row: dict[str, Any]) -> None:
+        """Redact, normalise, chain-stamp and append `row`; never mutates the input.
+
+        Order is fixed (inv. 8): the hash input is the already-redacted row in exactly
+        its persisted JSON shape, so raw PII never reaches the digest.
+
+        A row arriving after the session's seal (an in-flight web turn on an evicted
+        session) is still appended, chained onto the seal, so no audit record is lost
+        (inv. 6); the verifier reports it as "row after seal". The first such row
+        also logs `action_log.emit_after_seal`.
+        """
         sid = row.get("session_id")
         if sid is None:
             raise ValueError("row missing session_id")
-        redacted = redact(row)
-        with self._path(sid).open("a", encoding="utf-8") as f:
-            f.write(json.dumps(redacted, separators=(",", ":"), default=str) + "\n")
+        path = self._path(sid)
+        stamped = cast(dict[str, Any], json.loads(json.dumps(redact(row), default=str)))
+        stamped.pop(PREV_HASH_KEY, None)
+        stamped.pop(ROW_HASH_KEY, None)
+        with _CHAIN_LOCK:
+            head, sealed = _chain_head(path, sid)
+            stamped[PREV_HASH_KEY] = head
+            stamped[ROW_HASH_KEY] = compute_row_hash(stamped)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(stamped, separators=(",", ":")) + "\n")
+        if sealed:
+            _log.warning(
+                "action_log.emit_after_seal",
+                session_id=sid,
+                kind=stamped.get("kind"),
+                action_id=stamped.get("action_id"),
+            )
 
     def read(self: Self, session_id: str) -> list[dict[str, Any]]:
         path = self._path(session_id)

@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
+from agentic_cab.core.audit_chain import verify_chain
 from agentic_cab.core.ids import SESSION_ID_PATTERN
 from agentic_cab.scenarios.runner import run_scenario
 
@@ -86,3 +87,7 @@ async def test_each_user_turn_gets_its_own_turn_id(tmp_path: Path) -> None:
     assert all(re.fullmatch(SESSION_ID_PATTERN, t) for t in turn_ids)  # noqa: S101 pytest assertion
     session_cost = [r for r in rows if r["kind"] == "session_cost"]
     assert [r["reason"] for r in session_cost] == ["scenario_end"]  # noqa: S101 pytest assertion
+    assert rows[-1]["kind"] == "session_seal"  # noqa: S101 pytest assertion
+    assert rows[-1]["reason"] == "scenario_end"  # noqa: S101 pytest assertion
+    lines = (tmp_path / "logs" / f"{session_id}.jsonl").read_text().splitlines()
+    assert verify_chain(session_id, lines).status == "ok"  # noqa: S101 pytest assertion

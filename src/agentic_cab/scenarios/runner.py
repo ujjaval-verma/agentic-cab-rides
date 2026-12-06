@@ -21,6 +21,7 @@ from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.agent.session_seal import emit_session_seal
 from agentic_cab.composition import SCENARIO_GEOCODE_SUBDIR, build_scenario_runtime
 from agentic_cab.core.ids import new_turn_id
 from agentic_cab.core.paths import session_chat_path
@@ -97,6 +98,10 @@ async def run_scenario(
                 clock=rt.clock,
                 session_id=rt.session_id,
                 reason="scenario_end",
+            )
+            # Seal the hash chain last; never raises either.
+            emit_session_seal(
+                log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="scenario_end"
             )
     finally:
         await http_client.aclose()

@@ -193,7 +193,7 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 | `BookingProvider` | `core/ports.py` | Marketplace adapter: `discover` / `prepare` / `confirm` / `track` / `cancel`, plus `quote_cancel_fee(booking) -> CancelQuote \| NotCancellable` (a not-cancellable status is a typed outcome, never a raise). `confirm` takes the `Draft`; `track`, `cancel` and `quote_cancel_fee` take the `Booking`. Providers persist nothing: the tools load and save drafts and bookings. Idempotency key required on every mutation. | `UberSimAdapter`, `MockAppointmentProvider` |
 | `ConfirmationChannel` | `core/ports.py` | Owns the y/n decision for every state-mutating action. The agent cannot self-approve. | `CLIConfirmationChannel` (TTY), `WebConfirmationChannel` (SSE + POST), `ScriptedConfirmationChannel` (scenarios) |
 | `PolicyPort` | `core/ports.py` | Decides whether an action may be put to the human: `allow`, `deny` or `escalate`, with reason codes. It can stop a prompt but never approve. `ref` identifies the policy in force. See "Policy" below. | `YamlPolicy` |
-| `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row per session close (outside the per-action contract). PII redacted at the boundary. | `JSONLActionLog` |
+| `ActionLog` | `core/ports.py` | Append-only JSONL emission, four rows per gated action, plus at most one session-level `session_cost` row and one `session_seal` row per session close (outside the per-action contract). PII redacted at the boundary; the adapter then hash-chains every row (`prev_hash`/`row_hash`, see "Tamper evidence"). | `JSONLActionLog` |
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
 | `Clock` | `core/ports.py` | Now-source plus a monotonic counter (`monotonic_ns`) for call-latency timing. Real time in interactive mode, frozen/deterministic in scenario mode. | `SystemClock`, `FrozenClock` |
 | `GeocoderPort` | `core/ports.py` | Address → `{formatted, lat, lng, confidence}`. Cached. | `InMemoryGeocoder`, `MapboxGeocoderAdapter` |
@@ -211,9 +211,9 @@ an invariant, read the file in the "Enforced in" column.
 | 3 | Fingerprint check before every gated provider call | `tools/confirm.py` (`prepare`→`confirm` pair), `core/fingerprint.py` |
 | 4 | Re-quote before confirm; drift threshold | `tools/confirm.py` (post-fingerprint, pre-gate) |
 | 5 | Idempotency keys required | `core/ports.py::BookingProvider`, `tools/gated.py::run_gated` (claim, release, finalize), `adapters/state_store.py::claim_or_recall`, schema UNIQUE constraint |
-| 6 | Four-row action log per gated action | `tools/gated.py::ActionRecorder` (every `requested` row gets an `outcome` row, also on an exception), `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action |
+| 6 | Four-row action log per gated action | `tools/gated.py::ActionRecorder` (every `requested` row gets an `outcome` row, also on an exception), `adapters/action_log.py`. The session-level `session_cost` row (`agent/session_cost.py`) has its own `action_id` and is not part of any gated action. The session-level `session_seal` row (`agent/session_seal.py`) likewise has its own `action_id`, carries no cost fields, and is not part of any gated action |
 | 7 | Persistence split (SQLite vs JSONL) | `adapters/state_store.py`, `adapters/action_log.py` |
-| 8 | PII redaction at the log boundary | `adapters/action_log.py::redact`; `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` takes each stop (`formatted`, lat, lng) verbatim from the session geocode ledger (`tools/geocode_ledger.py`) by the `geocode_id` that `geocode_address` returned, so the discover requested row holds only ids + `party_size` and logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
+| 8 | PII redaction at the log boundary | `adapters/action_log.py::redact` (runs before the row is hash-chained in `JSONLActionLog.emit`, so `row_hash` is a digest of the already-redacted row and raw PII never reaches the hash input); `adapters/chat_history.py::write_chat_history` (`redact(..., names=True)` on every persisted chat message); `tools/discover.py` takes each stop (`formatted`, lat, lng) verbatim from the session geocode ledger (`tools/geocode_ledger.py`) by the `geocode_id` that `geocode_address` returned, so the discover requested row holds only ids + `party_size` and logged routes carry geocoder text + lat/lng only; tool error strings carry the exception type only |
 | 9 | Determinism in scenarios | `adapters/clock.py::FrozenClock`, `core/constants.py::MODEL_ID`, seeded RNGs |
 | 10 | `Money(amount_cents, currency)`, never float | `core/types.py::Money` |
 | 11 | ULIDs for all IDs | `core/ids.py` (generation and `SessionId` boundary validation), `core/paths.py` (path containment) |
@@ -495,6 +495,93 @@ One more row kind exists, and it is **not** part of any gated action:
   the session's total recorded spend.
   `tests/unit/test_cost_conservation.py` pins that the sum equals every call
   recorded and that no call appears on two rows.
+
+### Tamper evidence: the hash chain and the `session_seal` row
+
+Every persisted row carries two more fields, stamped by `JSONLActionLog.emit`
+(`adapters/action_log.py`) using the pure functions in `core/audit_chain.py`:
+
+- **`prev_hash`** is the previous row's `row_hash`. Row 1's `prev_hash` is the
+  session's genesis hash, `sha256("agentic-cab-action-log:v1:" + session_id)`, which
+  binds the chain to its session: a file copied or renamed to another session breaks
+  at row 1.
+- **`row_hash`** is `sha256` over the row's canonical JSON with `row_hash` itself
+  removed. Canonical JSON here is sorted keys, `(",", ":")` separators, no ASCII
+  escaping and **no Unicode normalisation**. It deliberately does not reuse
+  `core/fingerprint.py::canonical_json`, which NFC-folds strings so equivalent
+  addresses hash alike; that folding would let a code-point edit pass audit.
+
+The order inside `emit` is fixed: `redact(row)`, normalise through
+`json.loads(json.dumps(..., default=str))` so the hash covers exactly the persisted
+shape, drop any caller-supplied `prev_hash`/`row_hash`, set `prev_hash`, compute
+`row_hash`, append. The writer holds no file handle: under one process-wide lock it
+reads the chain head from the file's last line on every emit. It never mutates the
+caller's dict. A row that arrives after the seal is still appended, chained onto the
+seal, so no audit record is lost (invariant 6): this happens when LRU eviction seals a
+web session whose turn is still waiting on its provider call, and the provider's
+`executed`/`outcome` rows land afterwards. The first such row logs
+`action_log.emit_after_seal` (warning), and `make audit-verify` reports
+`BROKEN ... row after seal`, so the anomaly stays visible instead of the booking
+losing its audit trail.
+
+A session ends with one seal row, written after `session_cost`:
+
+```json
+// session_seal: at most one per session, always the last row
+{"ts":"...","session_id":"...","action_id":"<fresh ULID>","kind":"session_seal",
+ "reason":"repl_exit",   // or "scenario_end" / "web_evicted" / "web_shutdown"
+ "row_count":17,          // rows before the seal
+ "final_hash":"<row_hash of the last pre-seal row>",
+ "prev_hash":"...","row_hash":"..."}
+```
+
+`agent/session_seal.py::emit_session_seal` writes it (ports only, never raises,
+failures go to structlog as `session_seal.emit_failed`; a session with no rows gets
+no seal and no file). It seals a session at most once: if the log already holds a seal
+row anywhere, even one followed by late rows, it writes nothing and logs
+`session_seal.already_sealed`, so a second seal can never sit after a late row and
+make it look like ordinary content. Like `session_cost`, its `action_id` is a fresh ULID shared by no
+gated row, so invariant 6's per-action readers group it alone. The seal sites:
+
+| Surface | Session end | Seal written |
+|---|---|---|
+| REPL | `composition.py::run_repl` `finally` (`/exit`, `/quit`, EOF, crash) | after `emit_session_cost`, `reason="repl_exit"` |
+| Scenario | `scenarios/runner.py::run_scenario` inner `finally` | after `emit_session_cost`, `reason="scenario_end"` |
+| Web, idle or LRU eviction | `web/app.py::_evict_session` | after `emit_session_cost`, `reason="web_evicted"` |
+| Web, server shutdown | `web/app.py` lifespan `finally` | each live session, `reason="web_shutdown"`, before `deps.aclose()` |
+
+**Verifier.** `make audit-verify SESSION=<id>` (`scripts/audit_verify.py`) walks the
+file offline with `core/audit_chain.py::verify_chain` and names the first line that
+fails: a blank or unparseable line, a foreign `session_id`, a `prev_hash` mismatch
+(deletion, insertion or reordering), a `row_hash` mismatch (an edit), any row after
+the seal, or a seal whose `final_hash`/`row_count` disagree with its position.
+
+| Exit | Output | Meaning |
+|---|---|---|
+| 0 | `OK <n> rows, sealed, final_hash=<h>` | every row chains and the seal is consistent; `<h>` is the seal's own `row_hash` |
+| 1 | `BROKEN at row <line>: <reason>` (or `no log at ...` on stderr) | first broken row, 1-based |
+| 2 | usage / `invalid session_id` on stderr | the id is not a canonical ULID |
+| 3 | `UNSEALED: chain intact through row <n>; trailing deletion cannot be ruled out` | no seal at the end |
+
+**Threat model.** The chain is **tamper-evident, not tamper-proof**.
+
+- Anyone with write access to the log file can rewrite the whole chain and a fresh
+  seal, and the verifier will report `OK`. There is no external anchoring: no signing,
+  no RFC 3161 timestamp, no published final hash, no WORM storage. Anchoring is out
+  of scope.
+- It does detect a partial edit, deletion, insertion or reordering of rows, a row
+  appended after the seal, and a file moved or copied between sessions.
+- A row after the seal is not always tampering: the writer itself appends late rows
+  from an in-flight web turn on an evicted session rather than drop them. Such a log
+  reports `BROKEN ... row after seal` and the app logged `action_log.emit_after_seal`
+  when it happened; check that event before treating the break as an attack.
+- Truncation is detectable only for sealed sessions. A process killed before its
+  session end (SIGKILL, power loss) writes no seal and reports `UNSEALED`, which
+  cannot be told apart from someone deleting the trailing rows and the seal.
+- Logs written before the chain existed have no `prev_hash` and report broken at
+  row 1. They are not migrated.
+- One process owns a session's file. Writes to one session from more than one process
+  are not supported (the lock is per process).
 
 ### What the cost fields mean
 

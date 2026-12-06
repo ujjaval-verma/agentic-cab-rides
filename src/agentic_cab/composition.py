@@ -55,6 +55,7 @@ from agentic_cab.adapters.uber_sim.state_machine import DriverAvailability
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.agent.chat import InputSource, repl_loop
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.agent.session_seal import emit_session_seal
 from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import (
@@ -253,6 +254,8 @@ async def run_repl(
         emit_session_cost(
             meter=rt.meter, log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="repl_exit"
         )
+        # Then seal the hash chain; the seal is the file's last row. Never raises.
+        emit_session_seal(log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="repl_exit")
 
     _log.info("repl.end", session_id=rt.session_id)
 

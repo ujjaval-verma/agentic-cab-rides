@@ -46,6 +46,7 @@ make test            # Full pytest suite
 make test-fast       # Unit + contract only
 make verify          # Pre-push gate: fmt-check + lint + typecheck + test-fast
 make replay SESSION=<id>   # Pretty-print a session log
+make audit-verify SESSION=<id>   # Verify a session log's hash chain offline (OK / BROKEN / UNSEALED)
 make reset           # Wipe data/, logs/, chat/
 make status          # Orientation: branch, dirty files, recent commits, current slice
 make help            # Discover targets
