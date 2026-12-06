@@ -33,7 +33,8 @@ nothing. `app.state.sessions` (the session registry) and `app.state.bus` (the
 SSE bus) exist from construction. The lifespan builds `app.state.deps` once
 (`composition.build_web_dependencies`): the store, HTTP client, geocoder,
 model client and action log every session's turns share. On shutdown it
-closes them (`WebDependencies.aclose`). No route builds any of these per
+seals each live session's action log, then closes them
+(`WebDependencies.aclose`). No route builds any of these per
 request.
 
 Layer: web/* may import from composition, agent/, tools/, adapters/. Nothing in
@@ -496,6 +497,12 @@ def create_app(
             _publish_pending_confirmations(deps.store, a.state.bus, clock=_clock)
             yield  # app runs here
         finally:
+            # Shutdown ends every live session: seal each one's hash chain (a no-op
+            # for a session with no rows). The helper never raises.
+            for sid in list(a.state.sessions):
+                emit_session_seal(
+                    log=deps.action_log, clock=_clock, session_id=sid, reason="web_shutdown"
+                )
             await deps.aclose()
 
     app = FastAPI(title="Agentic Cab Rides", lifespan=_lifespan)

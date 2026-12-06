@@ -1293,8 +1293,10 @@ async def test_one_action_log_per_app_still_writes_one_file_per_session(tmp_path
     for sid in sids:
         rows = [json.loads(line) for line in (log_dir / f"{sid}.jsonl").read_text().splitlines()]
         assert {r["session_id"] for r in rows} == {sid}  # noqa: S101 pytest assertion
-        assert [r["kind"] for r in rows] == ["requested", "outcome"]  # noqa: S101 pytest assertion
+        # The app shut down when the client closed, so each live session is sealed.
+        assert [r["kind"] for r in rows] == ["requested", "outcome", "session_seal"]  # noqa: S101 pytest assertion
         assert rows[0]["action_id"] == rows[1]["action_id"]  # noqa: S101 pytest assertion
+        assert rows[2]["reason"] == "web_shutdown"  # noqa: S101 pytest assertion
 
 
 def test_evicted_session_cost_row_goes_through_the_shared_log_to_its_own_file(
@@ -1798,6 +1800,26 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
 
     state.channel.resolve("draft-pinned", approved=False)
     await asyncio.wait_for(task, timeout=2.0)
+
+
+def test_app_shutdown_seals_live_sessions(tmp_path: Path) -> None:
+    """Server shutdown is a session end too: every live session with rows gets a seal."""
+    from agentic_cab.core.audit_chain import verify_chain
+
+    fastapi_app = _app_with(tmp_path, clock=FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC)))
+    with TestClient(fastapi_app, base_url=_LOOPBACK_BASE_URL) as client:
+        active, idle = _mint(client), _mint(client)
+        fastapi_app.state.deps.action_log.emit(
+            {"session_id": active, "action_id": _ulid(9), "kind": "requested"}
+        )
+
+    log_dir = tmp_path / "logs"
+    lines = (log_dir / f"{active}.jsonl").read_text().splitlines()
+    seal = json.loads(lines[-1])
+    assert seal["kind"] == "session_seal"  # noqa: S101 pytest assertion
+    assert seal["reason"] == "web_shutdown"  # noqa: S101 pytest assertion
+    assert verify_chain(active, lines).status == "ok"  # noqa: S101 pytest assertion
+    assert not (log_dir / f"{idle}.jsonl").exists()  # noqa: S101 pytest assertion
 
 
 @pytest.mark.parametrize("route", ["sessions", "chat"])
