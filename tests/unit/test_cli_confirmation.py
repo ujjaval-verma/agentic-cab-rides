@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import io
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.ids import new_principal_id
 from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.core.types import Money
@@ -98,6 +99,63 @@ class TestCLIConfirmationChannel:
         assert result.approved is False  # noqa: S101 pytest assertion
         assert result.approver_id is None  # noqa: S101 pytest assertion
         assert result.channel == "cli"  # noqa: S101 pytest assertion
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("tty_input", "approver_id"), [("y\n", _PRINCIPAL_ID), ("n\n", None)])
+    async def test_evidence_times_bracket_the_prompt_and_the_tty_read(
+        self, monkeypatch: pytest.MonkeyPatch, tty_input: str, approver_id: str | None
+    ) -> None:
+        """presented_at is read before the prompt is written, decided_at after the tty read."""
+        from unittest import mock
+
+        events: list[str] = []
+
+        class _SteppingClock(FrozenClock):
+            def now(self) -> datetime:
+                events.append("now")
+                value = super().now()
+                self.tick(timedelta(seconds=5))
+                return value
+
+        class _RecordingStderr(io.StringIO):
+            def write(self, s: str) -> int:
+                events.append("write")
+                return super().write(s)
+
+        fake_tty = mock.MagicMock()
+        fake_tty.__enter__ = mock.Mock(return_value=fake_tty)
+        fake_tty.__exit__ = mock.Mock(return_value=False)
+
+        def _readline() -> str:
+            events.append("read")
+            return tty_input
+
+        fake_tty.readline.side_effect = _readline
+        monkeypatch.setattr("builtins.open", mock.Mock(return_value=fake_tty))
+        monkeypatch.setattr(sys, "stderr", _RecordingStderr())
+
+        req = _make_request()
+        channel = CLIConfirmationChannel(
+            clock=_SteppingClock(start=_FROZEN_NOW),
+            principal_id=_PRINCIPAL_ID,
+            tty_path="/dev/tty",
+        )
+        result = await channel.request(req)
+
+        assert events[0] == "now"  # noqa: S101 pytest assertion
+        assert "write" in events[1:]  # noqa: S101 pytest assertion
+        assert events[-2:] == ["read", "now"]  # noqa: S101 pytest assertion
+        evidence = result.evidence
+        assert evidence is not None  # noqa: S101 pytest assertion
+        assert evidence.presented_at == _FROZEN_NOW  # noqa: S101 pytest assertion
+        assert evidence.decided_at == _FROZEN_NOW + timedelta(seconds=5)  # noqa: S101 pytest assertion
+        assert evidence.channel == "cli"  # noqa: S101 pytest assertion
+        assert evidence.presented_payload_hash == presented_payload_hash(req)  # noqa: S101 pytest assertion
+        assert evidence.option_fingerprint == req.fingerprint  # noqa: S101 pytest assertion
+        assert evidence.displayed_price == req.displayed_price  # noqa: S101 pytest assertion
+        assert evidence.approver_id == approver_id  # noqa: S101 pytest assertion
+        if result.approved:
+            assert result.approved_at == evidence.decided_at  # noqa: S101 pytest assertion
 
     @pytest.mark.asyncio
     async def test_never_reads_os_identity(

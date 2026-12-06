@@ -4,8 +4,9 @@ import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.ports import ConfirmationRequest
-from agentic_cab.core.types import Money
+from agentic_cab.core.types import ConfirmationDetails, Money
 
 _PRICE = Money(amount_cents=1500, currency="USD")
 
@@ -32,6 +33,35 @@ async def test_match_approve() -> None:
     assert res.approver == "scripted"  # noqa: S101 pytest assertion
     assert res.approver_id == "scripted"  # noqa: S101 pytest assertion
     assert res.channel == "scripted"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_approve_carries_full_evidence_from_the_frozen_clock() -> None:
+    clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "approve"}], clock=clock)
+    req = _req("Confirm UberX for $15")
+    res = await ch.request(req)
+    assert res.evidence == ConfirmationDetails(  # noqa: S101 pytest assertion
+        presented_payload_hash=presented_payload_hash(req),
+        option_fingerprint=req.fingerprint,
+        displayed_price=_PRICE,
+        presented_at=clock.now(),
+        decided_at=clock.now(),
+        channel="scripted",
+        approver_id="scripted",
+    )
+
+
+@pytest.mark.asyncio
+async def test_decline_carries_evidence_without_an_approver() -> None:
+    clock = FrozenClock(start=datetime(2026, 5, 19, 12, 0, tzinfo=UTC))
+    ch = ScriptedConfirmationChannel(script=[{"match": "UberX", "action": "decline"}], clock=clock)
+    req = _req("Confirm UberX for $15")
+    res = await ch.request(req)
+    assert res.evidence is not None  # noqa: S101 pytest assertion
+    assert res.evidence.approver_id is None  # noqa: S101 pytest assertion
+    assert res.evidence.channel == "scripted"  # noqa: S101 pytest assertion
+    assert res.evidence.presented_payload_hash == presented_payload_hash(req)  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

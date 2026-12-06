@@ -99,6 +99,11 @@ _VOLATILE_RESULT_KEYS = frozenset(
     }
 )
 
+# Approval-evidence fields that change between runs, like approved_at and fingerprint.
+_VOLATILE_EVIDENCE_KEYS = frozenset(
+    {"presented_at", "decided_at", "option_fingerprint", "presented_payload_hash"}
+)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -126,12 +131,8 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(opt, dict):
                     opt.pop("option_id", None)
 
-    # "checks" may embed fingerprint.
     if "checks" in out and isinstance(out["checks"], dict):
-        out["checks"].pop("fingerprint", None)
-        # Confirmation inner dict may have an approved_at timestamp — strip it.
-        if "confirmation" in out["checks"] and isinstance(out["checks"]["confirmation"], dict):
-            out["checks"]["confirmation"].pop("approved_at", None)
+        _normalize_checks(out["checks"])
 
     # "request" dict inside executed row embeds draft_id.
     if "request" in out and isinstance(out["request"], dict):
@@ -142,6 +143,22 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     # FrozenClock fixes this: it returns the same instant, so expires_at is deterministic.
 
     return out
+
+
+def _normalize_checks(checks: dict[str, Any]) -> None:
+    """Strip the volatile parts of a verified row's ``checks``, in place."""
+    checks.pop("fingerprint", None)
+    confirmation = checks.get("confirmation")
+    if not isinstance(confirmation, dict):
+        return
+    # The confirmation may have an approved_at timestamp — strip it.
+    confirmation.pop("approved_at", None)
+    # The evidence hashes the request, which names the per-run draft ULID, and carries
+    # its timestamps; the rest of it (price, channel, approver) must agree.
+    evidence = confirmation.get("evidence")
+    if isinstance(evidence, dict):
+        for k in _VOLATILE_EVIDENCE_KEYS:
+            evidence.pop(k, None)
 
 
 def _normalize_log(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

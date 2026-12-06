@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any, Self
 
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.core.ports import ConfirmationRequest, ConfirmationResult
+from agentic_cab.core.ports import (
+    ConfirmationRequest,
+    ConfirmationResult,
+    confirmation_evidence,
+)
 
 # Constant principal so scenario logs stay deterministic (invariant 9).
 _SCRIPTED_PRINCIPAL_ID = "scripted"
@@ -27,13 +31,24 @@ class ScriptedConfirmationChannel:
         for rule in self._script:
             if _matches(rule["match"], req.summary):
                 approved = rule["action"] == "approve"
+                # Shown and decided in the same frozen instant, so scenario logs stay
+                # bit-stable (invariant 9).
+                at = self._clock.now()
+                approver_id = _SCRIPTED_PRINCIPAL_ID if approved else None
                 return ConfirmationResult(
                     approved=approved,
                     reason="approved" if approved else "declined",
-                    approved_at=self._clock.now() if approved else None,
+                    approved_at=at if approved else None,
                     approver="scripted",
-                    approver_id=_SCRIPTED_PRINCIPAL_ID if approved else None,
+                    approver_id=approver_id,
                     channel="scripted",
+                    evidence=confirmation_evidence(
+                        req,
+                        presented_at=at,
+                        decided_at=at,
+                        channel="scripted",
+                        approver_id=approver_id,
+                    ),
                 )
         msg = (
             f"ScriptedConfirmationChannel: no rule matched summary={req.summary!r}; "
