@@ -30,7 +30,7 @@ class ConfirmationDetails(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
-    presented_payload_hash: str  # sha256 of the canonical ConfirmationRequest as rendered
+    presented_payload_hash: str  # sha256 of the canonical request handed to the channel
     option_fingerprint: str  # the request fingerprint the approver saw
     displayed_price: Money  # confirm: the option price; cancel: the quoted fee
     presented_at: AwareDatetime

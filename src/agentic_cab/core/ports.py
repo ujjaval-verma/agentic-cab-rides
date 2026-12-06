@@ -77,7 +77,7 @@ class ConfirmationResult(BaseModel):
     Both default to None so ad-hoc test channels stay valid; every real channel
     fills `channel` and, on approval, `approver_id`.
 
-    `evidence` attests to what the channel rendered. It defaults to None so a fake that
+    `evidence` attests to the request handed to the channel. It defaults to None so a fake that
     never approves stays valid; the gated tools reject an approval without it.
     """
 
@@ -98,7 +98,8 @@ def confirmation_evidence(
     channel: ConfirmationChannelKind,
     approver_id: str | None,
 ) -> ConfirmationDetails:
-    """Build the evidence for ``req`` as rendered. The one place the hash rule is applied."""
+    """Build the evidence for ``req``, the request handed to the channel. The one place the
+    hash rule is applied."""
     return ConfirmationDetails(
         presented_payload_hash=presented_payload_hash(req),
         option_fingerprint=req.fingerprint,

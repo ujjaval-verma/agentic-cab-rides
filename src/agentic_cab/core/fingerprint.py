@@ -50,7 +50,7 @@ def fingerprint(model: BaseModel) -> str:
 
 
 def presented_payload_hash(request: BaseModel) -> str:
-    """Return the sha256 hex digest of a confirmation request as the approver saw it.
+    """Return the sha256 hex digest of the confirmation request handed to the channel.
 
     Same canonical form as :func:`fingerprint`, so a channel and the tool hashing the same
     request always agree, whatever the key order or Unicode normal form.

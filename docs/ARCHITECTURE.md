@@ -440,7 +440,8 @@ identity.
 
 `checks.confirmation.evidence` is the channel's `ConfirmationDetails`: what the approver
 was shown, when, through which channel and by whom. `presented_payload_hash` is a SHA-256
-of the canonical `ConfirmationRequest` as rendered; the summary itself, which holds route
+of the canonical `ConfirmationRequest` handed to the channel (a channel may show only
+part of it: the web prompt omits `displayed_price`); the summary itself, which holds route
 stops, is hashed and never logged (invariant 8). `option_fingerprint` is the fingerprint
 the approver saw, `displayed_price` the option price (confirm) or the quoted fee
 (cancel), `presented_at` and `decided_at` come from the injected clock, and
