@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from agentic_cab.adapters.action_log import JSONLActionLog, redact
+from agentic_cab.core.audit_chain import PREV_HASH_KEY, ROW_HASH_KEY
 from agentic_cab.core.paths import UnsafePathError
 
 _ULID = "01KS5HMK9QJZ8PCJ92B9VM7BRA"
@@ -25,7 +26,11 @@ def test_log_rejects_escaping_session_ids(tmp_path: Path) -> None:
 def test_log_valid_ulid_round_trips(tmp_path: Path) -> None:
     log = JSONLActionLog(log_dir=tmp_path)
     log.emit({"session_id": _ULID, "kind": "requested"})
-    assert log.read(_ULID) == [{"session_id": _ULID, "kind": "requested"}]  # noqa: S101 pytest assertion
+    rows = [
+        {k: v for k, v in r.items() if k not in (PREV_HASH_KEY, ROW_HASH_KEY)}
+        for r in log.read(_ULID)
+    ]
+    assert rows == [{"session_id": _ULID, "kind": "requested"}]  # noqa: S101 pytest assertion
 
 
 def test_log_appends_and_reads(tmp_path: Path) -> None:

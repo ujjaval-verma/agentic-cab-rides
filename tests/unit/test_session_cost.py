@@ -17,6 +17,7 @@ from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.agent.session_cost import emit_session_cost
+from agentic_cab.core.audit_chain import PREV_HASH_KEY, ROW_HASH_KEY
 from agentic_cab.core.constants import MODEL_ID
 from agentic_cab.core.ids import SESSION_ID_PATTERN
 from agentic_cab.core.pricing import cost_fields
@@ -71,7 +72,8 @@ def test_emits_one_session_cost_row_and_empties_the_meter(tmp_path: Path) -> Non
     rows = log.read(_SESSION_ID)
     assert len(rows) == 1  # noqa: S101 pytest assertion
     logged = rows[0]
-    assert logged == row  # noqa: S101 pytest assertion
+    unchained = {k: v for k, v in logged.items() if k not in (PREV_HASH_KEY, ROW_HASH_KEY)}
+    assert unchained == row  # noqa: S101 pytest assertion
     assert logged["kind"] == "session_cost"  # noqa: S101 pytest assertion
     assert logged["reason"] == "repl_exit"  # noqa: S101 pytest assertion
     assert logged["session_id"] == _SESSION_ID  # noqa: S101 pytest assertion
