@@ -439,6 +439,8 @@ async def _confirm(
             subject=draft,
             execute=lambda verified, key: provider.confirm(verified, idempotency_key=key),
             done_status="confirmed",
+            # Recomputed on the draft sent to the provider, not read from draft.fingerprint.
+            fingerprint_of=lambda verified: fingerprint(verified.option_snapshot),
             on_recalled=repair_recalled,
             on_executed=close_draft,
         ),

@@ -229,6 +229,10 @@ async def _cancel(
             subject=booking,
             execute=lambda current, key: provider.cancel(current, idempotency_key=key),
             done_status="cancelled",
+            # On the re-read booking; a fee or status move is caught first by the re-quote.
+            fingerprint_of=lambda current: _cancel_fingerprint(
+                current.booking_id, fee_cents, status_at_quote
+            ),
             # `booking` predates the gate; a status move while it was open (e.g. a track from
             # another session) would charge a fee the user never approved.
             recheck=lambda: _reread_and_requote(

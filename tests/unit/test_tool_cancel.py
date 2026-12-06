@@ -569,6 +569,15 @@ async def test_cancel_key_and_gate_bind_quote(harness, meter) -> None:
     # The fingerprint binds the fee and the status the approver saw.
     assert ch.requests[0].fingerprint == _cancel_fingerprint(booking_id, 500, "driver_arriving")  # noqa: S101 pytest assertion
     assert ch.requests[0].summary.splitlines()[-1] == "Fee: $5.00 USD"  # noqa: S101 pytest assertion
+    verified = next(
+        r
+        for r in log.read("S")
+        if r["action_id"] == result["action_id"] and r["kind"] == "verified"
+    )
+    evidence = verified["checks"]["confirmation"]["evidence"]
+    assert evidence["displayed_price"] == {"amount_cents": 500, "currency": "USD"}  # noqa: S101 pytest assertion
+    assert evidence["option_fingerprint"] == ch.requests[0].fingerprint  # noqa: S101 pytest assertion
+    assert verified["checks"]["approval_fingerprint_match"] is True  # noqa: S101 pytest assertion
 
 
 class _ApproveAfterStatusMove:

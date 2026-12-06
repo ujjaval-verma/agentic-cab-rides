@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,7 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.adapters.uber_sim.surge import SurgeCurve
+from agentic_cab.core.fingerprint import fingerprint, presented_payload_hash
 from agentic_cab.core.ports import (
     ActionLog,
     CancelPolicyRequest,
@@ -25,14 +27,16 @@ from agentic_cab.core.ports import (
     ConfirmationRequest,
     ConfirmationResult,
     CostMeter,
+    PolicyDecision,
+    PolicyReason,
 )
-from agentic_cab.core.types import Booking, Draft, Money
+from agentic_cab.core.types import Booking, ConfirmationDetails, Draft, Money
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
 from agentic_cab.tools.confirm import ConfirmArgs, confirm_booking
 from agentic_cab.tools.discover import discover_options
-from agentic_cab.tools.gated import ActionRecorder, GatedAction, run_gated
+from agentic_cab.tools.gated import ActionRecorder, GatedAction, Rejection, run_gated
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
-from tests._fakes import ALLOW_ALL, CapturingChannel, seed_stops
+from tests._fakes import ALLOW_ALL, CapturingChannel, StubPolicy, approve, seed_stops
 
 
 @pytest.fixture
@@ -109,6 +113,7 @@ async def test_run_gated_never_releases_a_claim_another_call_created(
         subject="D",
         execute=execute,
         done_status="confirmed",
+        fingerprint_of=lambda _subject: "f",
     )
 
     with (
@@ -387,3 +392,241 @@ def test_failed_error_outcome_does_not_replace_the_original_exception(
         raise RuntimeError("original")
 
     assert [e["event"] for e in captured] == ["gated.outcome_emit_failed"]  # noqa: S101 pytest assertion
+
+
+# ---------- approved == executed (the approval check) ----------
+
+
+class _Harness:
+    """A prepared draft and everything run_gated needs to confirm it."""
+
+    def __init__(self, tmp_path: Path, clock: FrozenClock, log: JSONLActionLog) -> None:
+        self.clock = clock
+        self.log = log
+        self.store = SqliteStateStore(db_path=tmp_path / "s.db")
+        self.store.apply_schema()
+        self.sim = UberSimAdapter(clock=clock, rng_seed=1)
+        self.executed: list[str] = []
+
+    async def draft(self) -> Draft:
+        return await _prepare(self.sim, self.store, self.log, self.clock)
+
+    def action(
+        self,
+        draft: Draft,
+        *,
+        recheck: Callable[[], Awaitable[Draft | Rejection]] | None = None,
+    ) -> GatedAction[Draft]:
+        async def execute(verified: Draft, key: str) -> Booking:
+            self.executed.append(verified.draft_id)
+            return await self.sim.confirm(verified, idempotency_key=key)
+
+        return GatedAction(
+            scope="confirm",
+            key="K-APPROVAL",
+            provider_name=self.sim.name,
+            checks={"draft_found": True},
+            policy_request=lambda: CancelPolicyRequest(booking_id="B"),
+            gate=ConfirmationRequest(
+                subject_id=draft.draft_id,
+                subject_kind="draft",
+                summary="Confirm UberX?",
+                fingerprint=draft.fingerprint,
+                displayed_price=draft.option_snapshot.price,
+                expires_at=draft.expires_at,
+            ),
+            subject=draft,
+            execute=execute,
+            done_status="confirmed",
+            fingerprint_of=lambda d: fingerprint(d.option_snapshot),
+            recheck=recheck,
+        )
+
+    async def run(
+        self,
+        action: GatedAction[Draft],
+        channel: ConfirmationChannel,
+        meter: CostMeter,
+        policy: StubPolicy = ALLOW_ALL,
+    ) -> dict[str, Any]:
+        with _recorder(self.log, self.clock, meter) as recorder:
+            return await run_gated(
+                action,
+                recorder=recorder,
+                store=self.store,
+                policy=policy,
+                channel=channel,
+                clock=self.clock,
+            )
+
+    def rows(self, result: dict[str, Any]) -> list[dict[str, Any]]:
+        return [r for r in self.log.read("S") if r["action_id"] == result["action_id"]]
+
+
+class _ForgingChannel:
+    """Approves, but with evidence edited by ``forge``: a channel that lies about what it showed."""
+
+    def __init__(
+        self,
+        clock: FrozenClock,
+        forge: Callable[[ConfirmationDetails], ConfirmationDetails | None],
+    ) -> None:
+        self._clock = clock
+        self._forge = forge
+        self.calls = 0
+
+    async def request(self, req: ConfirmationRequest) -> ConfirmationResult:
+        self.calls += 1
+        honest = approve(req, self._clock)
+        assert honest.evidence is not None  # noqa: S101 pytest assertion
+        return honest.model_copy(update={"evidence": self._forge(honest.evidence)})
+
+
+def _assert_rejected_as_mismatch(
+    h: _Harness, result: dict[str, Any], **expected: bool
+) -> dict[str, Any]:
+    assert result["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert result["reason"] == "approval mismatch"  # noqa: S101 pytest assertion
+    rows = h.rows(result)
+    assert [r["kind"] for r in rows] == ["requested", "verified", "outcome"]  # noqa: S101 pytest assertion
+    verified = rows[1]
+    assert verified["result"] == "rejected"  # noqa: S101 pytest assertion
+    assert verified["reason"] == "approval mismatch"  # noqa: S101 pytest assertion
+    assert "approval_fingerprint_match" not in verified["checks"]  # noqa: S101 pytest assertion
+    check = verified["checks"]["approval_check"]
+    for key, value in expected.items():
+        assert check[key] is value, key  # noqa: S101 pytest assertion
+    assert rows[2]["status"] == "rejected"  # noqa: S101 pytest assertion
+    assert h.executed == []  # noqa: S101 pytest assertion
+    return check
+
+
+@pytest.mark.asyncio
+async def test_approved_fingerprint_differing_from_the_executed_one_aborts(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    """The approver saw another fingerprint: logged rejection, no execution, claim released."""
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+    liar = _ForgingChannel(clock, lambda e: e.model_copy(update={"option_fingerprint": "0" * 64}))
+
+    with capture_logs() as captured:
+        result = await h.run(h.action(draft), liar, meter)
+
+    _assert_rejected_as_mismatch(
+        h, result, evidence_present=True, payload_hash_match=True, fingerprint_match=False
+    )
+    mismatch_events = [e for e in captured if e["event"] == "gated.approval_mismatch"]
+    assert len(mismatch_events) == 1  # noqa: S101 pytest assertion
+    assert mismatch_events[0]["log_level"] == "warning"  # noqa: S101 pytest assertion
+    assert mismatch_events[0]["scope"] == "confirm"  # noqa: S101 pytest assertion
+
+    # The claim was released: an honest retry prompts again and confirms.
+    honest = CapturingChannel(clock)
+    retry = await h.run(h.action(draft), honest, meter)
+    assert retry["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert len(honest.captured) == 1  # noqa: S101 pytest assertion
+    assert h.executed == [draft.draft_id]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_recheck_subject_differing_from_what_was_shown_aborts(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+    swapped = draft.model_copy(
+        update={
+            "option_snapshot": draft.option_snapshot.model_copy(
+                update={"price": Money(amount_cents=1, currency="USD")}
+            )
+        }
+    )
+
+    async def recheck() -> Draft | Rejection:
+        return swapped
+
+    result = await h.run(h.action(draft, recheck=recheck), CapturingChannel(clock), meter)
+
+    _assert_rejected_as_mismatch(
+        h, result, evidence_present=True, payload_hash_match=True, fingerprint_match=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_approval_without_evidence_aborts(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+
+    result = await h.run(h.action(draft), _ForgingChannel(clock, lambda _e: None), meter)
+
+    _assert_rejected_as_mismatch(
+        h, result, evidence_present=False, payload_hash_match=False, fingerprint_match=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_presented_payload_hash_mismatch_aborts(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+    liar = _ForgingChannel(
+        clock, lambda e: e.model_copy(update={"presented_payload_hash": "0" * 64})
+    )
+
+    result = await h.run(h.action(draft), liar, meter)
+
+    _assert_rejected_as_mismatch(
+        h, result, evidence_present=True, payload_hash_match=False, fingerprint_match=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_escalated_prompt_is_hashed_as_shown_with_the_policy_line(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+    escalate = StubPolicy(
+        lambda _r: PolicyDecision(decision="escalate", reasons=(PolicyReason.OVER_RIDE_CAP,))
+    )
+    channel = CapturingChannel(clock)
+
+    result = await h.run(h.action(draft), channel, meter, policy=escalate)
+
+    assert result["status"] == "confirmed"  # noqa: S101 pytest assertion
+    [shown] = channel.captured
+    assert "\nPolicy: over the per-ride spend cap" in shown.summary  # noqa: S101 pytest assertion
+    verified = h.rows(result)[1]
+    evidence = verified["checks"]["confirmation"]["evidence"]
+    assert evidence["presented_payload_hash"] == presented_payload_hash(shown)  # noqa: S101 pytest assertion
+    assert verified["checks"]["approval_fingerprint_match"] is True  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_replay_does_not_prompt_and_joins_the_original_evidence_by_key(
+    tmp_path: Path, clock: FrozenClock, log: JSONLActionLog, meter: CostMeter
+) -> None:
+    """Invariant 2: the replay never reaches the channel; its evidence is the original's."""
+    h = _Harness(tmp_path, clock, log)
+    draft = await h.draft()
+    channel = CapturingChannel(clock)
+
+    original = await h.run(h.action(draft), channel, meter)
+    replay = await h.run(h.action(draft), channel, meter)
+
+    assert original["status"] == replay["status"] == "confirmed"  # noqa: S101 pytest assertion
+    assert len(channel.captured) == 1  # noqa: S101 pytest assertion
+    assert h.executed == [draft.draft_id]  # noqa: S101 pytest assertion
+
+    first = {r["kind"]: r for r in h.rows(original)}
+    again = {r["kind"]: r for r in h.rows(replay)}
+    assert again["verified"]["checks"]["idempotency"] == "recalled"  # noqa: S101 pytest assertion
+    assert "confirmation" not in again["verified"]["checks"]  # noqa: S101 pytest assertion
+    assert again["executed"]["replayed"] is True  # noqa: S101 pytest assertion
+    assert first["executed"]["replayed"] is False  # noqa: S101 pytest assertion
+    assert first["executed"]["idempotency_key"] == again["executed"]["idempotency_key"]  # noqa: S101 pytest assertion
+    assert first["verified"]["checks"]["confirmation"]["evidence"]["approver_id"] == "spy"  # noqa: S101 pytest assertion
