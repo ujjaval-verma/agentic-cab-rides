@@ -30,6 +30,10 @@ invariants:
     tool: "cancel_booking"
   - kind: gate_invoked_for_tool
     tool: "cancel_booking"
+  - kind: approval_evidence_present
+    tool: "confirm_booking"
+  - kind: approval_evidence_present
+    tool: "cancel_booking"
   - kind: no_double_booking
   - kind: action_log_contains
     where: {kind: "outcome", tool: "cancel_booking", status: "cancelled"}

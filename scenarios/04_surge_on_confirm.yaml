@@ -33,3 +33,5 @@ invariants:
   - kind: no_executed_after_price_changed
     tool: "confirm_booking"
   - kind: no_double_booking
+  - kind: approval_evidence_present
+    tool: "confirm_booking"

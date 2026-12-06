@@ -29,3 +29,5 @@ invariants:
     tool: "confirm_booking"
   - kind: gate_invoked_for_tool
     tool: "confirm_booking"
+  - kind: approval_evidence_present
+    tool: "confirm_booking"
