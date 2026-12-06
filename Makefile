@@ -9,7 +9,7 @@ UV ?= uv
 
 .PHONY: help install hooks link-env repl web transcripts transcripts-ci \
         test test-fast verify audit lint typecheck fmt fmt-check \
-        clean reset replay status demo ship ci-status
+        clean reset replay audit-verify status demo ship ci-status
 
 ENV_SRC := $(HOME)/.config/agentic-cab-rides/.env
 
@@ -131,6 +131,10 @@ reset: ## Wipe the data, log, chat and geocode-cache dirs (AGENTIC_CAB_*_DIR) an
 replay: ## Pretty-print a session log: `make replay SESSION=<id>`
 	@test -n "$(SESSION)" || (echo "usage: make replay SESSION=<session_id>"; exit 1)
 	$(UV) run python scripts/replay.py "$(SESSION)"
+
+audit-verify: ## Verify a session log's hash chain offline: `make audit-verify SESSION=<id>`
+	@test -n "$(SESSION)" || (echo "usage: make audit-verify SESSION=<session_id>"; exit 1)
+	$(UV) run python scripts/audit_verify.py "$(SESSION)"
 
 status: ## One-screen orientation: branch, dirty, unpushed, recent commits, per-phase counts
 	echo "─── branch ───"
