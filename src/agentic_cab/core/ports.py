@@ -14,12 +14,15 @@ from typing import Any, ClassVar, Literal, Protocol, Self, runtime_checkable
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictInt, model_validator
 
+from agentic_cab.core.fingerprint import presented_payload_hash
 from agentic_cab.core.types import (
     AddressRef,
     Booking,
     BookingEvent,
     BookingStatus,
     CancelQuote,
+    ConfirmationChannelKind,
+    ConfirmationDetails,
     Draft,
     Intent,
     LLMCall,
@@ -63,9 +66,6 @@ class ConfirmationRequest(BaseModel):
     expires_at: datetime
 
 
-ConfirmationChannelKind = Literal["cli", "web", "scripted"]
-
-
 class ConfirmationResult(BaseModel):
     """Outcome of a gate decision, logged verbatim on the `verified` row.
 
@@ -73,6 +73,9 @@ class ConfirmationResult(BaseModel):
     it is None unless approved. `channel` names the gate surface that decided.
     Both default to None so ad-hoc test channels stay valid; every real channel
     fills `channel` and, on approval, `approver_id`.
+
+    `evidence` attests to what the channel rendered. It defaults to None so a fake that
+    never approves stays valid; the gated tools reject an approval without it.
     """
 
     approved: bool
@@ -81,6 +84,28 @@ class ConfirmationResult(BaseModel):
     approver: str | None
     approver_id: str | None = None
     channel: ConfirmationChannelKind | None = None
+    evidence: ConfirmationDetails | None = None
+
+
+def confirmation_evidence(
+    req: ConfirmationRequest,
+    *,
+    presented_at: datetime,
+    decided_at: datetime,
+    channel: ConfirmationChannelKind,
+    approver_id: str | None,
+    displayed_price: Money,
+) -> ConfirmationDetails:
+    """Build the evidence for ``req`` as rendered. The one place the hash rule is applied."""
+    return ConfirmationDetails(
+        presented_payload_hash=presented_payload_hash(req),
+        option_fingerprint=req.fingerprint,
+        displayed_price=displayed_price,
+        presented_at=presented_at,
+        decided_at=decided_at,
+        channel=channel,
+        approver_id=approver_id,
+    )
 
 
 @dataclass

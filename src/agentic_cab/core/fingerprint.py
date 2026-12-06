@@ -46,4 +46,17 @@ def fingerprint(model: BaseModel) -> str:
     Raw dicts are not accepted — use a Pydantic model to avoid datetime serialization
     divergence (str(datetime) vs ISO-8601 from model_dump).
     """
+    return _digest(model)
+
+
+def presented_payload_hash(request: BaseModel) -> str:
+    """Return the sha256 hex digest of a confirmation request as the approver saw it.
+
+    Same canonical form as :func:`fingerprint`, so a channel and the tool hashing the same
+    request always agree, whatever the key order or Unicode normal form.
+    """
+    return _digest(request)
+
+
+def _digest(model: BaseModel) -> str:
     return hashlib.sha256(canonical_json(model.model_dump(mode="json")).encode("utf-8")).hexdigest()
