@@ -28,9 +28,10 @@ def add_lean_option(parser: pytest.Parser) -> None:
 
 
 def _first_line(report: pytest.TestReport | pytest.CollectReport) -> str:
+    """The failure's headline: the first line of the crash message (or of the report)."""
     crash = getattr(report.longrepr, "reprcrash", None)
-    text = getattr(crash, "message", None) or str(report.longrepr or "")
-    lines = text.strip().splitlines()
+    message = getattr(crash, "message", None) or str(report.longrepr or "")
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
     return lines[0] if lines else ""
 
 
@@ -38,6 +39,10 @@ class LeanReporter:
     """Collects outcomes silently and prints the compact report at session end."""
 
     def __init__(self, writer: TerminalWriter) -> None:
+        # pytest's assertion-diff code reaches the writer through the plugin
+        # registered as "terminalreporter" (`config.get_terminal_writer`), so
+        # this reporter takes that name and keeps `_tw`.
+        self._tw = writer
         self._writer = writer
         self._counts: Counter[str] = Counter()
         self._failures: list[str] = []
@@ -96,4 +101,4 @@ def configure_lean(config: pytest.Config) -> None:
     default = manager.get_plugin("terminalreporter")
     if default is not None:
         manager.unregister(default)
-    manager.register(LeanReporter(writer), "lean-reporter")
+    manager.register(LeanReporter(writer), "terminalreporter")

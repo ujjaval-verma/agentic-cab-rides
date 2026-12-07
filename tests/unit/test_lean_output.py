@@ -41,6 +41,8 @@ def test_lean_failures_print_one_line_each_and_no_traceback(pytester: pytest.Pyt
     failed = [line for line in lines if line.startswith("FAILED")]
     assert len(failed) == 2  # noqa: S101 pytest assertion
     assert all(_FAILED_LINE.match(line) for line in failed)  # noqa: S101 pytest assertion
+    assert any("1 == 2" in line for line in failed)  # noqa: S101 pytest assertion
+    assert any("boom" in line for line in failed)  # noqa: S101 pytest assertion
     assert len(lines) == 3  # noqa: S101 pytest assertion
     assert _SUMMARY_LINE.match(lines[-1])  # noqa: S101 pytest assertion
     assert lines[-1].startswith("2 failed, 1 passed")  # noqa: S101 pytest assertion
