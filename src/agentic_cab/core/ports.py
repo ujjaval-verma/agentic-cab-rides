@@ -1,11 +1,12 @@
 """All port Protocols. Adapters depend on this; the agent never imports an adapter directly.
 
 See spec §3 (layers), §5 (BookingProvider), §6 (ConfirmationChannel), §10 (GeocoderPort),
-§10a (StateStore).
+§10a (StateStore). `ModelRuntime` is the model "brain" the agent drives.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -312,3 +313,42 @@ class CostMeter(Protocol):
 @runtime_checkable
 class GeocoderPort(Protocol):
     async def geocode(self: Self, query: str) -> AddressRef: ...
+
+
+# ---------- ModelRuntime ----------
+
+# One bound tool handler: the args the model sent in, the JSON-able result out.
+ToolCallable = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@runtime_checkable
+class ModelRuntime(Protocol):
+    """Drives one user turn through a model until it returns its final text.
+
+    `tools` are the catalog's Anthropic-shaped tool definitions and `handlers`
+    the catalog's bound closures, keyed by tool name; a runtime exposes exactly
+    those, and every tool call reaches the model's tool only through
+    `handlers[name]` (so the gated tools keep their `ConfirmationChannel`,
+    invariant 2). Each model call is recorded on `meter` as one `LLMCall`.
+    Returns `(final_text, [*history, user_turn, *new_messages])` in Anthropic
+    message shape.
+
+    Tool-exception contract (the same on every runtime). When a handler raises:
+      (a) `run_turn` raises that same exception object;
+      (b) no other handler runs in that turn;
+      (c) the model is not called again in that turn, so no tool result for the
+          failed call reaches it;
+      (d) no history is returned, so the caller keeps its previous history;
+      (e) model calls made before the failure stay recorded on `meter`.
+    """
+
+    async def run_turn(
+        self: Self,
+        *,
+        user_message: str,
+        history: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        handlers: Mapping[str, ToolCallable],
+        meter: CostMeter,
+        clock: Clock,
+    ) -> tuple[str, list[dict[str, Any]]]: ...
