@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -59,9 +58,11 @@ async def test_build_geocoder_writes_cache_under_data_dir(tmp_path: Path) -> Non
         data_dir=tmp_path / "data", geocode_fixtures_dir=fixtures
     )
 
-    geocoder = build_web_geocoder(settings, http=mock_nominatim_http())
-    with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        ref = await geocoder.geocode("somewhere new")
+    clock = FakeClock()
+    geocoder = build_web_geocoder(
+        settings, http=mock_nominatim_http(), monotonic=clock.monotonic, sleep=clock.sleep
+    )
+    ref = await geocoder.geocode("somewhere new")
 
     assert ref.formatted == "1 Test St, Testville"  # noqa: S101 pytest assertion
     # The query key + its formatted-string alias, both in the writable layer.

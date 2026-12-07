@@ -112,8 +112,8 @@ async def test_repl_runtime_geocode_cache_is_writable_under_data_dir(tmp_path: P
     (fixtures / "seed.json").write_text("{}")
     with patch("agentic_cab.composition.httpx.AsyncClient", return_value=_mock_http()):
         rt = build_repl_runtime(_settings(tmp_path), channel=None)
-    with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        await rt.geocoder.geocode("somewhere new")
+    # A lone first miss is never throttled, so no sleeper is needed.
+    await rt.geocoder.geocode("somewhere new")
     assert len(list((tmp_path / "data" / "geocode").glob("*.json"))) == 2  # noqa: S101 pytest assertion
     assert [p.name for p in fixtures.iterdir()] == ["seed.json"]  # noqa: S101 pytest assertion
 

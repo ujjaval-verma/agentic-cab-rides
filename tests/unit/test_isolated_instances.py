@@ -10,7 +10,6 @@ from __future__ import annotations
 from itertools import combinations
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -21,6 +20,7 @@ from agentic_cab import __main__ as cli
 from agentic_cab.composition import build_web_geocoder
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.web.app import create_app
+from tests.unit._fake_clock import FakeClock
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 _PAYLOAD = [{"display_name": "1 Test St", "lat": "1.0", "lon": "2.0", "importance": 0.9}]
@@ -105,9 +105,12 @@ async def test_each_geocoder_caches_only_under_its_own_data_dir(
             transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=_PAYLOAD))
         )
 
-    with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        await build_web_geocoder(a, http=_http()).geocode("query for a")
-        await build_web_geocoder(b, http=_http()).geocode("query for b")
+    clock = FakeClock()
+    for settings, query in ((a, "query for a"), (b, "query for b")):
+        geocoder = build_web_geocoder(
+            settings, http=_http(), monotonic=clock.monotonic, sleep=clock.sleep
+        )
+        await geocoder.geocode(query)
 
     a_files = _files_under(tmp_path / "a")
     b_files = _files_under(tmp_path / "b")
