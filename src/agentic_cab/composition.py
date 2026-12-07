@@ -367,12 +367,8 @@ def build_web_geocoder(
 
     `monotonic`/`sleep` drive the 1 req/s throttle; `None` keeps the adapter's defaults.
     """
-    return build_geocoder(
-        cache_dir=settings.geocode_cache_dir,
-        read_only_dirs=(settings.geocode_fixtures_dir,),
-        http=http,
-        monotonic=monotonic,
-        sleep=sleep,
+    return NominatimGeocoder(
+        cache=_web_geocode_cache(settings), http=http, monotonic=monotonic, sleep=sleep
     )
 
 

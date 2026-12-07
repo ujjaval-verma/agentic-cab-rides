@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -1395,7 +1396,7 @@ def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
 
 
 def test_exceeding_max_sessions_evicts_lru_first(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     """Once `_MAX_SESSIONS` is exceeded, the least-recently-used session goes first.
 
@@ -1430,6 +1431,14 @@ def test_exceeding_max_sessions_evicts_lru_first(
         response = client.post("/chat", json={"session_id": newest, "message": "hi again"})
         assert response.status_code == 200  # noqa: S101 pytest assertion
 
+        # The turn runs as a background task: wait for it to log before the
+        # capture block closes, or the `done` check below could miss it.
+        deadline = time.perf_counter() + 1.5
+        while time.perf_counter() < deadline and not any(
+            e.get("event") == "web.chat.task.done" for e in events
+        ):
+            time.sleep(0.01)
+
     elapsed = time.perf_counter() - started
     assert minted[0] not in sessions, "least-recently-used session should be evicted first"  # noqa: S101 pytest assertion
     assert newest in sessions  # noqa: S101 pytest assertion
@@ -1446,6 +1455,8 @@ def test_exceeding_max_sessions_evicts_lru_first(
     assert all(e.get("exc") is None for e in done)  # noqa: S101 pytest assertion
     captured = capsys.readouterr()
     assert "Traceback" not in captured.out + captured.err  # noqa: S101 pytest assertion
+    stdlib_errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not stdlib_errors, f"unexpected stdlib ERROR records: {stdlib_errors}"  # noqa: S101 pytest assertion
     assert elapsed < 2.0, f"eviction scenario took {elapsed:.2f}s"  # noqa: S101 pytest assertion
 
 
