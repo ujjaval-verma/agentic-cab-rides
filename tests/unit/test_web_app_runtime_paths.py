@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from agentic_cab.composition import build_web_geocoder
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.web.app import create_app
+from tests.unit._fake_clock import FakeClock
 
 _LOOPBACK_BASE_URL = "http://127.0.0.1:8000"
 
@@ -66,6 +67,21 @@ async def test_build_geocoder_writes_cache_under_data_dir(tmp_path: Path) -> Non
     # The query key + its formatted-string alias, both in the writable layer.
     assert len(list((tmp_path / "data" / "geocode").glob("*.json"))) == 2  # noqa: S101 pytest assertion
     assert _snapshot(fixtures) == before  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_build_web_geocoder_uses_injected_sleeper(tmp_path: Path) -> None:
+    clock = FakeClock()
+    settings = RuntimeSettings.from_env({}).with_overrides(data_dir=tmp_path / "data")
+    geocoder = build_web_geocoder(
+        settings, http=mock_nominatim_http(), monotonic=clock.monotonic, sleep=clock.sleep
+    )
+
+    await geocoder.geocode("first miss")
+    clock.now += 0.3
+    await geocoder.geocode("second miss")
+
+    assert clock.sleeps == [pytest.approx(0.7)]  # noqa: S101 pytest assertion
 
 
 def test_explicit_kwargs_win_over_settings(tmp_path: Path) -> None:
