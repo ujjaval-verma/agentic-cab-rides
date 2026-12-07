@@ -54,3 +54,13 @@ def test_without_lean_output_is_unchanged(pytester: pytest.Pytester) -> None:
     assert not any(line.startswith("FAILED") for line in lines)  # noqa: S101 pytest assertion
     assert any("passed" in line for line in lines)  # noqa: S101 pytest assertion
     assert len(lines) > 1  # noqa: S101 pytest assertion
+    assert any(line.startswith("test_sample.py") for line in lines)  # noqa: S101 progress line
+    assert any("1 passed in" in line for line in lines)  # noqa: S101 pytest assertion
+
+
+def test_lean_collection_error_shows_the_real_cause(pytester: pytest.Pytester) -> None:
+    lines = _run(pytester, "import module_that_does_not_exist_xyz\n", "--lean")
+    errors = [line for line in lines if line.startswith("ERROR")]
+    assert len(errors) == 1  # noqa: S101 pytest assertion
+    assert "module_that_does_not_exist_xyz" in errors[0]  # noqa: S101 pytest assertion
+    assert "ImportError while importing" not in errors[0]  # noqa: S101 pytest assertion

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from typing import TYPE_CHECKING
 
 import pytest
-from _pytest._io import TerminalWriter
+
+if TYPE_CHECKING:
+    from _pytest._io import TerminalWriter
 
 LEAN_OPTION = "--lean"
 
@@ -28,11 +31,21 @@ def add_lean_option(parser: pytest.Parser) -> None:
 
 
 def _first_line(report: pytest.TestReport | pytest.CollectReport) -> str:
-    """The failure's headline: the first line of the crash message (or of the report)."""
+    """The failure's headline.
+
+    With a crash message, its first line. Without one (collection errors, fixture
+    lookup errors) the real cause is at the end of the report: the last
+    ``E   ...`` line, else the last non-empty line.
+    """
     crash = getattr(report.longrepr, "reprcrash", None)
-    message = getattr(crash, "message", None) or str(report.longrepr or "")
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-    return lines[0] if lines else ""
+    message = getattr(crash, "message", None)
+    if message:
+        lines = [line.strip() for line in message.splitlines() if line.strip()]
+        return lines[0] if lines else ""
+    lines = [line.rstrip() for line in str(report.longrepr or "").splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("E ")]
+    pick = errors[-1] if errors else (lines[-1] if lines else "")
+    return pick.removeprefix("E").strip()
 
 
 class LeanReporter:
@@ -43,7 +56,6 @@ class LeanReporter:
         # registered as "terminalreporter" (`config.get_terminal_writer`), so
         # this reporter takes that name and keeps `_tw`.
         self._tw = writer
-        self._writer = writer
         self._counts: Counter[str] = Counter()
         self._failures: list[str] = []
         self._started = time.monotonic()
@@ -84,8 +96,8 @@ class LeanReporter:
 
     def pytest_sessionfinish(self) -> None:
         for line in self._failures:
-            self._writer.line(line)
-        self._writer.line(self._summary())
+            self._tw.line(line)
+        self._tw.line(self._summary())
 
 
 def configure_lean(config: pytest.Config) -> None:
