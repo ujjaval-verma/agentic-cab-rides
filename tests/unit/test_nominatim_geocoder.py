@@ -16,6 +16,7 @@ from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.core.ports import GeocoderPort
 from agentic_cab.core.types import AddressRef
+from tests.unit._fake_clock import FakeClock
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -96,9 +97,12 @@ def _make_http_mock(json_data: list[dict[str, Any]]) -> AsyncMock:
 def _make_geocoder(
     tmp_path: Path,
     http: AsyncMock,
+    clock: FakeClock | None = None,
 ) -> NominatimGeocoder:
+    """A geocoder on a fake clock and sleeper, so no test ever waits on the throttle."""
+    clock = clock or FakeClock()
     cache = GeocodeCache(cache_dir=tmp_path)
-    return NominatimGeocoder(cache=cache, http=http)
+    return NominatimGeocoder(cache=cache, http=http, monotonic=clock.monotonic, sleep=clock.sleep)
 
 
 # ---------------------------------------------------------------------------
@@ -276,33 +280,21 @@ def test_formatted_string_is_cached_as_alias_after_seed_hit(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-class _FakeClock:
-    """Monotonic seconds the test advances by hand; the sleeper advances it too."""
-
-    def __init__(self) -> None:
-        self.now = 100.0
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        return self.now
-
-    async def sleep(self, delay: float) -> None:
-        self.sleeps.append(delay)
-        self.now += delay
-
-
-def _throttled_geocoder(tmp_path: Path, http: AsyncMock, clock: _FakeClock) -> NominatimGeocoder:
-    return NominatimGeocoder(
-        cache=GeocodeCache(cache_dir=tmp_path),
-        http=http,
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    )
+def test_no_test_patches_nominatim_asyncio_sleep() -> None:
+    """Throttle waits are injected (`sleep=`), never patched in as `asyncio.sleep`."""
+    needle = "nominatim." + "asyncio.sleep"  # split so this file does not match itself
+    tests_dir = Path(__file__).resolve().parents[1]
+    offenders = [
+        str(path.relative_to(tests_dir))
+        for path in sorted(tests_dir.rglob("*.py"))
+        if needle in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []  # noqa: S101 pytest assertion
 
 
 def test_first_miss_never_sleeps(tmp_path: Path) -> None:
-    clock = _FakeClock()
-    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+    clock = FakeClock()
+    g = _make_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
 
     asyncio.run(g.geocode("query alpha"))
 
@@ -310,8 +302,8 @@ def test_first_miss_never_sleeps(tmp_path: Path) -> None:
 
 
 def test_second_miss_within_one_second_sleeps_the_remainder(tmp_path: Path) -> None:
-    clock = _FakeClock()
-    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+    clock = FakeClock()
+    g = _make_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
 
     async def run() -> None:
         await g.geocode("query alpha")
@@ -324,8 +316,8 @@ def test_second_miss_within_one_second_sleeps_the_remainder(tmp_path: Path) -> N
 
 
 def test_miss_more_than_one_second_after_the_last_does_not_sleep(tmp_path: Path) -> None:
-    clock = _FakeClock()
-    g = _throttled_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
+    clock = FakeClock()
+    g = _make_geocoder(tmp_path, _make_http_mock(_SINGLE_RESULT), clock)
 
     async def run() -> None:
         await g.geocode("query alpha")
@@ -339,7 +331,7 @@ def test_miss_more_than_one_second_after_the_last_does_not_sleep(tmp_path: Path)
 
 def test_concurrent_misses_are_serialised_and_the_second_sleeps(tmp_path: Path) -> None:
     """Two misses racing via gather go one at a time; the second waits out the second."""
-    clock = _FakeClock()
+    clock = FakeClock()
     http = _make_http_mock(_SINGLE_RESULT)
     call_times: list[float] = []
     original_get = http.get
@@ -350,7 +342,7 @@ def test_concurrent_misses_are_serialised_and_the_second_sleeps(tmp_path: Path) 
         return await original_get(*args, **kwargs)
 
     http.get = AsyncMock(side_effect=timed_get)
-    g = _throttled_geocoder(tmp_path, http, clock)
+    g = _make_geocoder(tmp_path, http, clock)
 
     async def run() -> None:
         await asyncio.gather(g.geocode("query alpha"), g.geocode("query beta"))
@@ -362,9 +354,9 @@ def test_concurrent_misses_are_serialised_and_the_second_sleeps(tmp_path: Path) 
 
 
 def test_cache_hits_never_touch_the_throttle(tmp_path: Path) -> None:
-    clock = _FakeClock()
+    clock = FakeClock()
     http = _make_http_mock(_SINGLE_RESULT)
-    g = _throttled_geocoder(tmp_path, http, clock)
+    g = _make_geocoder(tmp_path, http, clock)
 
     async def run() -> None:
         await g.geocode("query alpha")

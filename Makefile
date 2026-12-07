@@ -94,8 +94,8 @@ transcripts-ci: ## Run scenarios and assert invariants only (no LLM, no markdown
 test: ## Full pytest suite
 	$(UV) run pytest
 
-test-fast: ## Unit + contract tests only (no scenarios, no slow)
-	$(UV) run pytest -m "not scenario and not slow"
+test-fast: ## Unit + contract tests only (no scenarios, no slow); lean output
+	$(UV) run pytest --lean -m "not scenario and not slow"
 
 verify: fmt-check lint typecheck test-fast ## Full gate (used by pre-push)
 

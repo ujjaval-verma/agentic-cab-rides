@@ -112,6 +112,13 @@ addopts = [
     "--strict-markers",
     "--strict-config",
     "-q",
+    "--tb=short",
+    "--disable-warnings",
+]
+# Third-party: fastapi.testclient imports starlette's httpx-based TestClient,
+# which warns on every run. Not ours to fix here; only this module is ignored.
+filterwarnings = [
+    "ignore::starlette.exceptions.StarletteDeprecationWarning:fastapi.testclient",
 ]
 asyncio_mode = "auto"
 markers = [

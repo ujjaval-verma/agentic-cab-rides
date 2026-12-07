@@ -35,6 +35,7 @@ from agentic_cab.composition import (
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import CATALOG, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
+from tests.unit._fake_clock import FakeClock
 
 _NOMINATIM_PAYLOAD = [
     {"display_name": "1 Test St, Testville", "lat": "10.0", "lon": "20.0", "importance": 0.9}
@@ -112,8 +113,8 @@ async def test_repl_runtime_geocode_cache_is_writable_under_data_dir(tmp_path: P
     (fixtures / "seed.json").write_text("{}")
     with patch("agentic_cab.composition.httpx.AsyncClient", return_value=_mock_http()):
         rt = build_repl_runtime(_settings(tmp_path), channel=None)
-    with patch("agentic_cab.adapters.geocoding.nominatim.asyncio.sleep", new=AsyncMock()):
-        await rt.geocoder.geocode("somewhere new")
+    # A lone first miss is never throttled, so no sleeper is needed.
+    await rt.geocoder.geocode("somewhere new")
     assert len(list((tmp_path / "data" / "geocode").glob("*.json"))) == 2  # noqa: S101 pytest assertion
     assert [p.name for p in fixtures.iterdir()] == ["seed.json"]  # noqa: S101 pytest assertion
 
@@ -233,6 +234,29 @@ async def test_web_dependencies_geocoder_goes_through_the_shared_http_client(
         assert isinstance(deps.action_log, JSONLActionLog)  # noqa: S101 pytest assertion
     finally:
         await deps.aclose()
+
+
+@pytest.mark.asyncio
+async def test_build_web_dependencies_geocoder_uses_injected_sleeper(tmp_path: Path) -> None:
+    clock = FakeClock()
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=_NOMINATIM_PAYLOAD))
+    )
+    deps = build_web_dependencies(
+        _settings(tmp_path),
+        http_factory=lambda: http,
+        model_client_factory=MagicMock,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    try:
+        await deps.geocoder.geocode("first miss")
+        clock.now += 0.3
+        await deps.geocoder.geocode("second miss")
+    finally:
+        await deps.aclose()
+
+    assert clock.sleeps == [pytest.approx(0.7)]  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

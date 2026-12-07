@@ -356,9 +356,20 @@ def _web_geocode_cache(settings: RuntimeSettings) -> GeocodeCache:
     )
 
 
-def build_web_geocoder(settings: RuntimeSettings, *, http: httpx.AsyncClient) -> NominatimGeocoder:
-    """The web geocoder: live cache writable under the data dir; fixtures are read-only."""
-    return NominatimGeocoder(cache=_web_geocode_cache(settings), http=http)
+def build_web_geocoder(
+    settings: RuntimeSettings,
+    *,
+    http: httpx.AsyncClient,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+) -> NominatimGeocoder:
+    """The web geocoder: live cache writable under the data dir; fixtures are read-only.
+
+    `monotonic`/`sleep` drive the 1 req/s throttle; `None` keeps the adapter's defaults.
+    """
+    return NominatimGeocoder(
+        cache=_web_geocode_cache(settings), http=http, monotonic=monotonic, sleep=sleep
+    )
 
 
 def _default_http_client() -> httpx.AsyncClient:
@@ -370,8 +381,13 @@ def build_web_dependencies(
     *,
     http_factory: Callable[[], httpx.AsyncClient] | None = None,
     model_client_factory: Callable[[], Anthropic] | None = None,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> WebDependencies:
     """Build one web app's shared store, HTTP client, geocoder, model client and log.
+
+    `monotonic`/`sleep` drive the geocoder's 1 req/s throttle; `None` keeps the
+    adapter's defaults (`time.monotonic`, `asyncio.sleep`).
 
     `None` factories mean production: `httpx.AsyncClient(timeout=10)` and
     `Anthropic()` (which makes no request until a turn runs). The geocoder uses
@@ -403,7 +419,9 @@ def build_web_dependencies(
         policy=policy,
         store=store,
         http=http,
-        geocoder=NominatimGeocoder(cache=geocode_cache, http=http),
+        geocoder=NominatimGeocoder(
+            cache=geocode_cache, http=http, monotonic=monotonic, sleep=sleep
+        ),
         model_client=model_client,
         action_log=action_log,
     )

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -1394,38 +1395,69 @@ def test_session_touched_within_ttl_survives(tmp_path: Path) -> None:
     assert kept_sid in fastapi_app.state.sessions  # noqa: S101 pytest assertion
 
 
-def test_exceeding_max_sessions_evicts_lru_first(tmp_path: Path) -> None:
-    """Once `_MAX_SESSIONS` is exceeded, the least-recently-used session goes first."""
+def test_exceeding_max_sessions_evicts_lru_first(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Once `_MAX_SESSIONS` is exceeded, the least-recently-used session goes first.
+
+    Also a guard: the scenario stays fast and never logs an exception or traceback.
+    """
     from datetime import UTC, datetime
 
     from agentic_cab.adapters.clock import FrozenClock
 
+    started = time.perf_counter()
     clock = FrozenClock(start=datetime(2026, 1, 1, tzinfo=UTC))
     fastapi_app = _app_with(tmp_path, clock=clock)
     client = _client(fastapi_app, raise_server_exceptions=False)
     sessions = fastapi_app.state.sessions
 
-    minted = []
-    for _ in range(_MAX_SESSIONS):
-        minted.append(_mint(client))
+    with capture_logs() as events:
+        minted = []
+        for _ in range(_MAX_SESSIONS):
+            minted.append(_mint(client))
+            clock.tick(timedelta(seconds=1))
+        assert len(sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
+
+        # A brand-new session pushes the count to _MAX_SESSIONS + 1; the sweep at
+        # its entry still saw exactly the cap, so no eviction happens yet.
+        newest = _mint(client)
         clock.tick(timedelta(seconds=1))
-    assert len(sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
+        assert len(sessions) == _MAX_SESSIONS + 1  # noqa: S101 pytest assertion
 
-    # A brand-new session pushes the count to _MAX_SESSIONS + 1; the sweep at
-    # its entry still saw exactly the cap, so no eviction happens yet.
-    newest = _mint(client)
-    clock.tick(timedelta(seconds=1))
-    assert len(sessions) == _MAX_SESSIONS + 1  # noqa: S101 pytest assertion
+        # Touching an existing session runs the sweep again, which now sees
+        # _MAX_SESSIONS + 1 and evicts the LRU session (the first minted, oldest
+        # last_used_at) before touching its own state — /chat never grows the dict.
+        response = client.post("/chat", json={"session_id": newest, "message": "hi again"})
+        assert response.status_code == 200  # noqa: S101 pytest assertion
 
-    # Touching an existing session runs the sweep again, which now sees
-    # _MAX_SESSIONS + 1 and evicts the LRU session (the first minted, oldest
-    # last_used_at) before touching its own state — /chat never grows the dict.
-    response = client.post("/chat", json={"session_id": newest, "message": "hi again"})
-    assert response.status_code == 200  # noqa: S101 pytest assertion
+        # The turn runs as a background task: wait for it to log before the
+        # capture block closes, or the `done` check below could miss it.
+        deadline = time.perf_counter() + 1.5
+        while time.perf_counter() < deadline and not any(
+            e.get("event") == "web.chat.task.done" for e in events
+        ):
+            time.sleep(0.01)
 
+    elapsed = time.perf_counter() - started
     assert minted[0] not in sessions, "least-recently-used session should be evicted first"  # noqa: S101 pytest assertion
     assert newest in sessions  # noqa: S101 pytest assertion
     assert len(sessions) == _MAX_SESSIONS  # noqa: S101 pytest assertion
+
+    bad = [
+        e
+        for e in events
+        if e.get("exc_info") or "exception" in e or e.get("log_level") in {"error", "critical"}
+    ]
+    assert not bad, f"unexpected error events: {bad}"  # noqa: S101 pytest assertion
+    done = [e for e in events if e.get("event") == "web.chat.task.done"]
+    assert done, "the /chat turn must log web.chat.task.done"  # noqa: S101 pytest assertion
+    assert all(e.get("exc") is None for e in done)  # noqa: S101 pytest assertion
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err  # noqa: S101 pytest assertion
+    stdlib_errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not stdlib_errors, f"unexpected stdlib ERROR records: {stdlib_errors}"  # noqa: S101 pytest assertion
+    assert elapsed < 2.0, f"eviction scenario took {elapsed:.2f}s"  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio
