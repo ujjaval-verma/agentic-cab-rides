@@ -10,6 +10,7 @@ import pytest
 
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.core.ports import CostMeter
+from tests._plugins.lean_output import add_lean_option, configure_lean
 
 _RUNTIME_ENV_VARS = (
     "AGENTIC_CAB_DATA_DIR",
@@ -18,6 +19,16 @@ _RUNTIME_ENV_VARS = (
     "AGENTIC_CAB_GEOCODE_CACHE_DIR",
     "AGENTIC_CAB_WEB_PORT",
 )
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    add_lean_option(parser)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config: pytest.Config) -> None:
+    # trylast: pytest's own terminal reporter must exist before --lean swaps it.
+    configure_lean(config)
 
 
 @pytest.fixture(autouse=True)
