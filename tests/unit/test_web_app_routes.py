@@ -291,7 +291,8 @@ def _mint(client: TestClient) -> str:
     return response.json()["session_id"]
 
 
-def _call(client: TestClient, route: str, sid: str) -> httpx.Response:
+# Return type inferred: TestClient responses are httpx2's when it is installed.
+def _call(client: TestClient, route: str, sid: str):
     if route == "chat":
         return client.post("/chat", json={"session_id": sid, "message": "hi"})
     if route == "events":
