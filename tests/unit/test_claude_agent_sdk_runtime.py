@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -34,6 +35,17 @@ from tests._model_fakes import (
 )
 
 _START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Every test here runs against a throwaway Claude Code config dir, never `~/.claude`."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    return tmp_path
+
+
+def _transcripts(config_dir: Path) -> list[Path]:
+    return sorted((config_dir / "projects").rglob("*.jsonl"))
 
 
 def _runtime(brain: ScriptedBrain, log: CliLog) -> ClaudeAgentSdkRuntime:
@@ -220,3 +232,16 @@ async def test_construction_is_lazy_and_turns_are_serialized() -> None:
     assert (await second)[0] == "two"  # noqa: S101 pytest assertion
     assert order == ["start first", "end first", "start second", "end second"]  # noqa: S101 pytest assertion
     assert log.options[1].resume == log.instances[0].session_id  # noqa: S101 pytest assertion
+
+
+async def test_fake_cli_writes_forked_transcripts(config_dir: Path) -> None:
+    """The fake reproduces the leak: each forked turn writes a transcript that
+    carries the whole conversation so far, raw prompt text included."""
+    log = CliLog(config_dir=config_dir)
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
+    await _turn(rt, "first prompt")
+    await _turn(rt, "second prompt")
+
+    files = _transcripts(config_dir)
+    assert len(files) == 2  # noqa: S101 pytest assertion
+    assert all("first prompt" in f.read_text() for f in files)  # noqa: S101 pytest assertion
