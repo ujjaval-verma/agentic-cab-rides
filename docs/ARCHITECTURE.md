@@ -1,7 +1,8 @@
 # Architecture
 
 Agentic Cab Rides is a layered Python service: a thin CLI/web shell drives an
-Anthropic-SDK-powered agent, which calls deterministic tool functions, which
+agent that reaches the model through the `ModelRuntime` port (Claude Agent SDK
+by default, the Anthropic API on request), which calls deterministic tool functions, which
 talk to swappable adapters through narrow ports. Every layer depends only on
 the layer below it; nothing reaches across. This document maps that structure,
 the ports that separate the layers, and where each invariant in `CLAUDE.md`
@@ -44,7 +45,12 @@ model, handler factory); every surface builds its tool definitions and handlers
 from it. `composition.py` is the one place that constructs adapters for the
 REPL, the web sessions and the scenario runner, and hands each surface's
 `ConfirmationChannel` to the catalog's gated handlers.
-`tests/unit/test_import_boundaries.py` enforces the `agent/` and `tools/` edges.
+The agent drives the model only through the `ModelRuntime` port
+(`agent/loop.py::run_turn` delegates to it), so `agent/` imports neither
+`anthropic` nor `claude_agent_sdk`; the two runtimes live in
+`adapters/model_runtime/` and only `composition.py` builds them.
+`tests/unit/test_import_boundaries.py` enforces the `agent/`, `tools/` and
+`adapters/` edges.
 
 ## Runtime topology
 
@@ -66,7 +72,8 @@ Shared by all three surfaces:
 - **Action log + chat history** — per-session JSONL: the action log under `<log dir>` (`<session_id>.jsonl`, from `AGENTIC_CAB_LOG_DIR`, default `logs/`) and chat history under `<chat dir>` (`<session_id>.chat.jsonl`, from `AGENTIC_CAB_CHAT_DIR`, default: the log dir). REPL and web of one instance write to the same dirs. `session_id` is validated as a canonical ULID at every input boundary (web request models, `scripts/replay.py`, `make replay`), and path builders in `core/paths.py` resolve the final path and refuse anything outside its dir.
 - **Geocode cache** — read-only committed fixtures + writable cache under the data dir. Both layers hold one JSON per `sha1(query.strip().lower())`. Lookups try the writable cache (`<data dir>/geocode/`, or `AGENTIC_CAB_GEOCODE_CACHE_DIR`; gitignored, because entries keep the raw query) and then the committed `fixtures/geocode/`, which nothing writes at runtime. Scenario runs read the same fixtures but never the live cache: each scenario gets its own writable layer (`<data dir>/scenario-geocode/<name>/`), wiped at the start of every run, so the committed fixtures are the only seed and transcripts stay reproducible.
 - **Runtime settings** — `core/settings.py::RuntimeSettings.from_env` resolves the data, log, chat and geocode-cache dirs and the web port from `AGENTIC_CAB_*` (see `.env.example`). Only composition roots (`__main__.py`, `create_app`, `composition.py::run_repl`, `scripts/replay.py`) call it; `composition.py` builds every surface's adapters from the resolved settings. Instances with disjoint values run side by side; the action log stays under the log dir and chat history under the chat dir (default: the log dir).
-- **Secrets** — `.env` symlinked from `~/.config/agentic-cab-rides/.env`; loaded at process start.
+- **Model runtime** — `AGENTIC_CAB_MODEL_RUNTIME` picks it (`composition.py::build_model_runtimes`). `sdk` (default): `ClaudeAgentSdkRuntime` runs each turn through the Claude Agent SDK on the user's Claude Code login, with the catalog served as an in-process MCP server (`mcp__cab__*`), every built-in Claude Code tool off (`tools=[]`), no user/project settings (`setting_sources=[]`), and the conversation carried by `resume` + `fork_session` of the last committed SDK session. One instance per REPL process, per web session and per scenario run; construction does no I/O. `api`: `AnthropicApiRuntime` calls `AsyncAnthropic.messages.create` with `ANTHROPIC_API_KEY`; one client per app or REPL, closed at shutdown. Neither call blocks the event loop. If `ANTHROPIC_API_KEY` is set in `sdk` mode, composition logs `model_runtime.sdk.api_key_present` (the name only), because Claude Code would bill the key instead of the login.
+- **Secrets** — `.env` symlinked from `~/.config/agentic-cab-rides/.env`; loaded at process start. `ANTHROPIC_API_KEY` is needed only for `AGENTIC_CAB_MODEL_RUNTIME=api`.
 
 ### Web session authentication
 
@@ -157,12 +164,13 @@ and SSE bus (`app.state.bus`) are set when the app is built. The app lifespan
 calls `composition.build_web_dependencies` once and keeps the result on
 `app.state.deps`: one `SqliteStateStore` (schema applied once, one connection
 whose write lock serialises every web writer), one `httpx.AsyncClient`, one
-`NominatimGeocoder` over that client, one model client (`Anthropic`; tests
-inject `model_client_factory` / `http_client_factory`), and one
+`NominatimGeocoder` over that client, one `ModelRuntimes` source (tests
+inject `model_runtimes_factory` / `http_client_factory`; each session takes
+its own runtime from it in `_create_session`), and one
 `JSONLActionLog`. That single log still writes one file per session: it routes
 each row by its own `session_id` to `logs/<session_id>.jsonl` and opens the
 file per `emit`. On shutdown, `WebDependencies.aclose()` closes the model
-client, the HTTP client and the store, each tried even if an earlier close
+runtimes (the `api` client; a no-op for `sdk`), the HTTP client and the store, each tried even if an earlier close
 fails. The log holds no file handle, so it has nothing to close. Per-session
 pieces (sim, cost meter, geocode ledger, `WebConfirmationChannel`) are still
 built per session in `_create_session`.
@@ -197,6 +205,19 @@ Not deployed today: no container, no orchestrator, no horizontal scale. The web 
 | `StateStore` | `core/ports.py` | SQLite-backed durable state: drafts, bookings, booking_events, idempotency_keys, pending_confirmations. `update_booking_status(..., expected_status=)` is a compare-and-set that writes the status and one `booking_events` row in a single transaction and returns whether it applied. | `SqliteStateStore` |
 | `Clock` | `core/ports.py` | Now-source plus a monotonic counter (`monotonic_ns`) for call-latency timing. Real time in interactive mode, frozen/deterministic in scenario mode. | `SystemClock`, `FrozenClock` |
 | `GeocoderPort` | `core/ports.py` | Address → `{formatted, lat, lng, confidence}`. Cached. | `InMemoryGeocoder`, `MapboxGeocoderAdapter` |
+| `ModelRuntime` | `core/ports.py` | Runs one agent turn: `run_turn(user_message, history, tools, handlers, meter, clock) -> (final_text, new_history)`. Calls the model, runs the tools it asks for through `handlers`, and records one `LLMCall` per model call on the meter. Pins `MODEL_ID`, sends no `temperature`. Tool-exception contract below. | `ClaudeAgentSdkRuntime` (default, Claude Code login), `AnthropicApiRuntime` (API key) |
+
+**`ModelRuntime` tool-exception contract.** When a catalog handler raises, both
+runtimes: (a) raise that same exception object from `run_turn`; (b) run no other
+handler in that turn; (c) do not call the model again in that turn, so no
+`tool_result` for the failed call reaches it; (d) return no history, so the caller
+keeps its previous one (the REPL prints the error and continues, the web publishes
+its `error` event, the scenario runner aborts through its `finally`); (e) leave the
+model calls made before the failure recorded on the meter. The SDK runtime gets
+there by parking the failed MCP tool call and cancelling the query, which tears
+down the in-process MCP server and the Claude Code child; a tool result the SDK
+itself marks as an error (for example, arguments that fail the input schema) ends
+the turn the same way, as `ToolCallRejected`.
 
 ## Invariants and where they live
 
@@ -619,7 +640,7 @@ Cost fields on gated `outcome` rows (`llm_calls_since_last_action`,
 `cost_microcents_since_last_action`, P8) do **not** report the cost of the
 action they're attached to. The `CostMeter` is one per session, drained by the
 gated tool's `ActionRecorder.outcome` and, at session close, by `session_cost`. So the
-value on an outcome row is the cost of every Anthropic call recorded on this
+value on an outcome row is the cost of every model call recorded on this
 session's meter since the previous drain — not "this action's cost" and not
 "this turn's cost". It **over-counts** by including every conversational turn
 since the last gated action (discovery chit-chat, re-quotes, clarifying
@@ -631,6 +652,14 @@ follows, on the `session_cost` row at session close. It is still not
 attributed to the action it wraps up. A reader must not treat this number as
 the booking's cost; treat it as a rolling session-cost checkpoint that resets
 on every gated action, with `session_cost` as the final checkpoint.
+
+Each `LLMCall` names the runtime in `provider`: `"anthropic"` for the API
+runtime, `"claude-agent-sdk"` for the SDK runtime, which records one call per
+distinct assistant `message_id` from that message's usage. On the SDK runtime the
+cost is **notional**: the same `core/pricing.py::price_call` API price applied to
+the reported tokens, in integer microcents, so the two runtimes' rows compare
+directly. A Claude Code login is not billed per token, and the SDK's float
+`total_cost_usd` is never read.
 
 These fields carry token counts and integer microcents only —
 `LLMCall.latency_ms` is kept in memory on the meter and deliberately never
