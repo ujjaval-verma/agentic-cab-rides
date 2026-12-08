@@ -48,6 +48,10 @@ class AnthropicApiRuntime:
         self._system_prompt = system_prompt
         self._max_tokens = max_tokens
 
+    def close(self: Self) -> None:
+        """Nothing session-scoped to release: the history is the caller's and the
+        shared client is closed by its owner (`ModelRuntimes.aclose`)."""
+
     async def run_turn(
         self: Self,
         *,

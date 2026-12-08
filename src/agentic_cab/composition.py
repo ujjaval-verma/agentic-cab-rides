@@ -302,9 +302,10 @@ async def run_repl(
 
     _log.info("repl.start", session_id=rt.session_id)
 
+    model_runtime = runtimes.new()
     try:
         await repl_loop(
-            runtime=runtimes.new(),
+            runtime=model_runtime,
             handlers=rt.handlers,
             tools=rt.tools,
             console=console or Console(),
@@ -325,6 +326,9 @@ async def run_repl(
         )
         # Then seal the hash chain; the seal is the file's last row. Never raises.
         emit_session_seal(log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="repl_exit")
+        # End the runtime's session (the SDK runtime deletes its Claude Code
+        # transcripts). Never raises.
+        model_runtime.close()
         # Last: release the model client. A failure is logged, never raised, so it
         # cannot mask a crash out of the loop.
         try:

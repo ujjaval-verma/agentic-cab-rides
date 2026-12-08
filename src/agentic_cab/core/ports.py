@@ -347,7 +347,14 @@ class ModelRuntime(Protocol):
           failed call reaches it;
       (d) no history is returned, so the caller keeps its previous history;
       (e) model calls made before the failure stay recorded on `meter`.
+
+    `close()` ends the session: it releases session-scoped state the runtime
+    keeps (the SDK runtime deletes the Claude Code transcripts its turns
+    wrote). Synchronous, idempotent, and it never raises. Every surface calls
+    it at session end (REPL exit, scenario end, web eviction and shutdown).
     """
+
+    def close(self: Self) -> None: ...
 
     async def run_turn(
         self: Self,

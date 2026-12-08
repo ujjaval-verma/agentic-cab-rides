@@ -116,3 +116,38 @@ async def test_failing_http_client_close_still_closes_owned_model_runtimes(
         await run_scenario(scenario_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
 
     runtimes_aclose.assert_awaited_once()
+
+
+class _RaisingSpyRuntime:
+    """An injected runtime whose turn raises; counts `close()` calls."""
+
+    def __init__(self) -> None:
+        self.closed = 0
+
+    async def run_turn(self, **_kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
+        raise RuntimeError(_RUN_ERROR)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+@pytest.mark.asyncio
+async def test_a_raising_turn_still_closes_the_injected_runtime(tmp_path: Path) -> None:
+    scenario_path = tmp_path / "unit_runtime_close.yaml"
+    scenario_path.write_text(yaml.safe_dump({**_SCENARIO, "name": "unit_runtime_close"}))
+    runtime = _RaisingSpyRuntime()
+    http_client = MagicMock()
+    http_client.aclose = AsyncMock()
+
+    with (
+        patch("agentic_cab.scenarios.runner.httpx.AsyncClient", return_value=http_client),
+        pytest.raises(RuntimeError, match=_RUN_ERROR),
+    ):
+        await run_scenario(
+            scenario_path,
+            data_dir=tmp_path / "data",
+            log_dir=tmp_path / "logs",
+            model_runtime=runtime,
+        )
+
+    assert runtime.closed == 1  # noqa: S101 pytest assertion

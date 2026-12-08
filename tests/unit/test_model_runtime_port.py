@@ -41,6 +41,16 @@ class _RecordingRuntime:
         )
         return self.result
 
+    def close(self: Self) -> None:
+        return None
+
+
+class _NoCloseRuntime:
+    """Has `run_turn` but no `close`: cannot release its session state."""
+
+    async def run_turn(self: Self, **_kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
+        return "", []
+
 
 def test_fake_runtime_satisfies_the_port() -> None:
     assert isinstance(_RecordingRuntime(("", [])), ModelRuntime)  # noqa: S101 pytest assertion
@@ -48,6 +58,10 @@ def test_fake_runtime_satisfies_the_port() -> None:
 
 def test_an_object_without_run_turn_is_not_a_runtime() -> None:
     assert not isinstance(object(), ModelRuntime)  # noqa: S101 pytest assertion
+
+
+def test_an_object_without_close_is_not_a_runtime() -> None:
+    assert not isinstance(_NoCloseRuntime(), ModelRuntime)  # noqa: S101 pytest assertion
 
 
 async def test_run_turn_forwards_every_keyword_and_returns_the_runtime_tuple() -> None:

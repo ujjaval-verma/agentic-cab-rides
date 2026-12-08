@@ -67,6 +67,9 @@ async def _run(
     kind: str, scenario: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> list[dict[str, Any]]:
     monkeypatch.setattr(runner.httpx, "AsyncClient", _offline_client)
+    # The runner closes the runtime, and the SDK runtime's close deletes Claude Code
+    # transcripts: point it at a throwaway config dir, never `~/.claude`.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
     log_dir = tmp_path / kind / "logs"
     session_id = await runner.run_scenario(
         _SCENARIOS / f"{scenario}.yaml",

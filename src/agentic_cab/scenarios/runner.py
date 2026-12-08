@@ -119,6 +119,9 @@ async def run_scenario(
             emit_session_seal(
                 log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="scenario_end"
             )
+            # End the runtime's session, owned or injected (one instance per
+            # conversation): the SDK runtime deletes its transcripts. Never raises.
+            model_runtime.close()
     finally:
         # A failing http close must not leak the owned runtimes (the `api` client).
         try:
