@@ -120,9 +120,12 @@ async def run_scenario(
                 log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="scenario_end"
             )
     finally:
-        await http_client.aclose()
-        if owned_runtimes is not None:
-            await owned_runtimes.aclose()
+        # A failing http close must not leak the owned runtimes (the `api` client).
+        try:
+            await http_client.aclose()
+        finally:
+            if owned_runtimes is not None:
+                await owned_runtimes.aclose()
 
     # Persist chat for transcript renderer (one redacted JSON object per line)
     write_chat_history(session_chat_path(log_dir, rt.session_id), history)

@@ -1,8 +1,9 @@
-"""A failing session-close `session_cost` emit must not break the runner's cleanup.
+"""A failing cleanup step must not skip the runner's other cleanup.
 
 `run_scenario` emits the meter tail in the same `finally` that closes its geocoder
 http client. If that emit raises, the client must still close and the run's own
-exception — not the logging failure — must reach the caller.
+exception — not the logging failure — must reach the caller. If closing the http
+client raises, the model runtimes the runner built must still close.
 
 No real API call: `Anthropic` is a stub whose second model call raises.
 """
@@ -17,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 
+from agentic_cab.composition import ModelRuntimes
 from agentic_cab.core.audit_chain import verify_chain
 from agentic_cab.scenarios.runner import run_scenario
 from tests._model_fakes import api_runtimes
@@ -86,3 +88,31 @@ async def test_failing_session_cost_emit_still_closes_client_and_keeps_run_error
     assert rows[-1]["kind"] == "session_seal"  # noqa: S101 pytest assertion
     assert "session_cost" not in [r["kind"] for r in rows]  # noqa: S101 pytest assertion
     assert verify_chain(log_file.stem, lines).status == "ok"  # noqa: S101 pytest assertion
+
+
+_CLOSE_ERROR = "geocoder client close failed"
+
+
+@pytest.mark.asyncio
+async def test_failing_http_client_close_still_closes_owned_model_runtimes(
+    tmp_path: Path,
+) -> None:
+    scenario_path = tmp_path / "unit_http_close_failure.yaml"
+    scenario_path.write_text(yaml.safe_dump({**_SCENARIO, "name": "unit_http_close_failure"}))
+
+    stub_client = MagicMock()
+    stub_client.messages.create.side_effect = RuntimeError(_RUN_ERROR)
+    built = api_runtimes(stub_client)
+    runtimes_aclose = AsyncMock()
+    owned = ModelRuntimes(new=built.new, aclose=runtimes_aclose)
+    http_client = MagicMock()
+    http_client.aclose = AsyncMock(side_effect=RuntimeError(_CLOSE_ERROR))
+
+    with (
+        patch("agentic_cab.scenarios.runner.build_model_runtimes", return_value=owned),
+        patch("agentic_cab.scenarios.runner.httpx.AsyncClient", return_value=http_client),
+        pytest.raises(RuntimeError),
+    ):
+        await run_scenario(scenario_path, data_dir=tmp_path / "data", log_dir=tmp_path / "logs")
+
+    runtimes_aclose.assert_awaited_once()
