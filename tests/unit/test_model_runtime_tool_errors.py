@@ -16,8 +16,10 @@ import pytest
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.tools.catalog import tool_defs
+from tests._fake_claude_cli import CliLog, FakeClaudeCli
 from tests._model_fakes import FakeAsyncAnthropic, ScriptedBrain, call, released_by, reply, tools
 
 _START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
@@ -84,6 +86,61 @@ async def test_api_handler_exception_ends_turn() -> None:
     assert handlers.discover_calls == []  # noqa: S101 pytest assertion
     assert len(client.calls) == 1  # noqa: S101 pytest assertion
     assert len(meter.drain()) == 1  # noqa: S101 pytest assertion
+
+
+async def test_sdk_handler_exception_ends_turn() -> None:
+    """Through the SDK's real `create_sdk_mcp_server` path (fake CLI transport).
+
+    A naive wrapper that lets the exception reach the SDK fails this test: the
+    SDK's `run_tool` would send an `isError` result back to the CLI and the
+    turn would go on to call discover_options.
+    """
+    log = CliLog()
+    brain = ScriptedBrain(
+        turns=[
+            [reply("hello")],
+            _geocode_then_discover_brain().turns[0],
+            [reply("still here")],
+        ]
+    )
+    runtime = ClaudeAgentSdkRuntime(
+        model=MODEL_ID,
+        system_prompt="system",
+        transport_factory=FakeClaudeCli.factory(brain, log),
+    )
+    handlers = _Handlers()
+    meter = InMemoryCostMeter()
+
+    async def _turn(message: str) -> tuple[str, list[dict[str, Any]]]:
+        return await runtime.run_turn(
+            user_message=message,
+            history=[],
+            tools=tool_defs(),
+            handlers=handlers.mapping(),
+            meter=meter,
+            clock=FrozenClock(start=_START),
+        )
+
+    await _turn("hi")
+    meter.drain()
+    committed = log.instances[0].session_id
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await _turn("Book a ride")
+
+    failed_cli = log.instances[1]
+    assert excinfo.value is handlers.error  # noqa: S101 pytest assertion
+    (sent_name, sent_id), *_ = failed_cli.tool_calls_sent
+    assert sent_name == "geocode_address"  # noqa: S101 pytest assertion
+    assert sent_id not in failed_cli.tool_calls_answered  # noqa: S101 pytest assertion
+    assert failed_cli.closed  # noqa: S101 pytest assertion
+    assert handlers.discover_calls == []  # noqa: S101 pytest assertion
+    assert len(meter.drain()) == 1  # noqa: S101 pytest assertion
+
+    text, _ = await _turn("again")
+    assert text == "still here"  # noqa: S101 pytest assertion
+    assert log.options[1].resume == committed  # noqa: S101 pytest assertion
+    assert log.options[2].resume == committed  # noqa: S101 pytest assertion
 
 
 async def test_api_runtime_does_not_block_the_loop() -> None:
