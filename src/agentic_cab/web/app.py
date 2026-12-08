@@ -32,7 +32,8 @@ State: everything lives on the app, so two `create_app()` instances share
 nothing. `app.state.sessions` (the session registry) and `app.state.bus` (the
 SSE bus) exist from construction. The lifespan builds `app.state.deps` once
 (`composition.build_web_dependencies`): the store, HTTP client, geocoder,
-model client and action log every session's turns share. On shutdown it
+model runtime source and action log every session's turns share (each
+session holds its own `ModelRuntime`). On shutdown it
 seals each live session's action log, then closes them
 (`WebDependencies.aclose`). No route builds any of these per
 request.
@@ -61,7 +62,6 @@ from typing import Any, Literal
 
 import httpx
 import structlog
-from anthropic import Anthropic
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -77,6 +77,7 @@ from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.agent.session_seal import emit_session_seal
 from agentic_cab.composition import (
+    ModelRuntimes,
     WebDependencies,
     build_web_dependencies,
     new_web_session_adapters,
@@ -88,7 +89,7 @@ from agentic_cab.core.ids import (
     new_session_id,
     new_turn_id,
 )
-from agentic_cab.core.ports import ActionLog, Clock
+from agentic_cab.core.ports import ActionLog, Clock, ModelRuntime
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
@@ -173,6 +174,8 @@ class _SessionState:
     must be the same instance `run_turn` fills and the gated tools drain (P8).
     The geocode ledger likewise outlives each turn's handler rebuild, so a
     geocode_id minted in one turn resolves in discover_options in the next.
+    The model runtime is the session's own (an SDK runtime holds the session's
+    Claude Code resume pointer), reused by every turn of this session.
     """
 
     channel: WebConfirmationChannel
@@ -181,6 +184,7 @@ class _SessionState:
     sim: UberSimAdapter
     meter: InMemoryCostMeter
     geocodes: GeocodeLedger
+    model_runtime: ModelRuntime
     last_used_at: datetime
     # Opaque server-issued approver identity (a ULID). Safe to log: an identifier,
     # not a credential. The channel records it as `approver_id` on approval.
@@ -241,6 +245,7 @@ def _create_session(
     bus: SessionEventBus,
     store: SqliteStateStore,
     clock: Clock,
+    model_runtimes: ModelRuntimes,
 ) -> _SessionState:
     """Create the full per-session state record and register it in `sessions`.
 
@@ -250,7 +255,7 @@ def _create_session(
     session's own `WebConfirmationChannel` publishes into the app's `bus`.
     """
     principal_id = new_principal_id()
-    adapters = new_web_session_adapters(clock=clock)
+    adapters = new_web_session_adapters(clock=clock, model_runtimes=model_runtimes)
     state = _SessionState(
         channel=WebConfirmationChannel(
             bus=bus,
@@ -264,6 +269,7 @@ def _create_session(
         sim=adapters.sim,
         meter=adapters.meter,
         geocodes=adapters.geocodes,
+        model_runtime=adapters.model_runtime,
         last_used_at=clock.now(),
         principal_id=principal_id,
         token=secrets.token_urlsafe(_TOKEN_BYTES),
@@ -436,7 +442,7 @@ def create_app(
     bind_host: str | None = None,
     settings: RuntimeSettings | None = None,
     correlation_ids: Callable[[], str] = new_correlation_id,
-    model_client_factory: Callable[[], Anthropic] | None = None,
+    model_runtimes_factory: Callable[[], ModelRuntimes] | None = None,
     http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> FastAPI:
     """Create and return the FastAPI application.
@@ -451,9 +457,12 @@ def create_app(
     `correlation_ids` mints the id returned with every generic error (and logged
     with its detail); tests inject a constant.
 
-    `model_client_factory` and `http_client_factory` are called once, in the
-    lifespan, to build the app's shared model and HTTP clients (`None` means
-    `Anthropic` and `httpx.AsyncClient(timeout=10)`); tests inject stubs.
+    `model_runtimes_factory` and `http_client_factory` are called once, in the
+    lifespan, to build the app's model runtime source and shared HTTP client
+    (`None` means the runtime `AGENTIC_CAB_MODEL_RUNTIME` selects, and
+    `httpx.AsyncClient(timeout=10)`); tests inject stubs. Each session gets
+    its own runtime; every model call is awaited inside the turn's background
+    task, so none blocks the event loop.
     """
     _hosts = _allowed_hosts(bind_host)
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
@@ -492,7 +501,7 @@ def create_app(
         deps = build_web_dependencies(
             _settings,
             http_factory=http_client_factory,
-            model_client_factory=model_client_factory,
+            model_runtimes_factory=model_runtimes_factory,
         )
         a.state.deps = deps
         try:
@@ -582,6 +591,7 @@ def create_app(
             bus=app.state.bus,
             store=_deps().store,
             clock=_clock,
+            model_runtimes=_deps().model_runtimes,
         )
         _log.info("web.session.created", session_id=session_id)
         response = JSONResponse({"session_id": session_id})
@@ -656,7 +666,7 @@ def create_app(
         async def _run_turn() -> None:
             try:
                 text, new_history = await run_turn(
-                    deps.model_client,
+                    state.model_runtime,
                     user_message=body.message,
                     history=history,
                     tools=tool_defs(),

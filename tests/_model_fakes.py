@@ -246,3 +246,40 @@ def released_by(event: asyncio.Event) -> Callable[[], Awaitable[None]]:
         await event.wait()
 
     return _wait
+
+
+# ---------- injecting a model into the surfaces ----------
+
+
+class AwaitingClient:
+    """Serves a synchronous stub client (a `MagicMock` whose `messages.create`
+    returns responses) as the `AsyncAnthropic` shape the API runtime awaits."""
+
+    def __init__(self, sync_client: Any) -> None:
+        self.sync_client = sync_client
+        self.messages = self
+
+    async def create(self, **kwargs: Any) -> Any:
+        return self.sync_client.messages.create(**kwargs)
+
+    async def close(self) -> None:
+        self.sync_client.close()
+
+
+def api_runtimes(client: Any) -> Any:
+    """`ModelRuntimes` in `api` mode over `client`, built by the real composition root.
+
+    `client` is either an async client (`FakeAsyncAnthropic`) or a synchronous
+    stub, which is wrapped in `AwaitingClient`. Pass the result as
+    `model_runtimes=` / `model_runtimes_factory=`, or patch it in for
+    `build_model_runtimes` where a surface looks that up.
+    """
+    from agentic_cab.composition import build_model_runtimes
+    from agentic_cab.core.settings import RuntimeSettings
+
+    async_client: Any = client if isinstance(client, FakeAsyncAnthropic) else AwaitingClient(client)
+    return build_model_runtimes(
+        RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "api"}),
+        environ={},
+        api_client_factory=lambda: async_client,
+    )

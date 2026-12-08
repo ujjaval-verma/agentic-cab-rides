@@ -32,6 +32,7 @@ import yaml
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.scenarios.runner import run_scenario
+from tests._model_fakes import api_runtimes
 from tests.unit._cost_helpers import discover_input, last_tool_result, seed_geocode_fixtures
 
 _SCENARIO: dict[str, Any] = {
@@ -162,7 +163,10 @@ async def test_cost_recorded_by_run_turn_lands_on_the_gated_outcome_rows(tmp_pat
     scenario_path = tmp_path / "unit_cost_ledger_e2e.yaml"
     scenario_path.write_text(yaml.safe_dump(_SCENARIO))
 
-    with patch("agentic_cab.scenarios.runner.Anthropic", return_value=_scripted_client()):
+    with patch(
+        "agentic_cab.scenarios.runner.build_model_runtimes",
+        return_value=api_runtimes(_scripted_client()),
+    ):
         session_id = await run_scenario(
             scenario_path,
             data_dir=tmp_path / "data",

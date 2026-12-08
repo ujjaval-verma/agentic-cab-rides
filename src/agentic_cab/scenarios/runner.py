@@ -9,22 +9,28 @@ use. Each user turn gets a fresh ULID `turn_id` (invariant 11). A scenario may d
 
 from __future__ import annotations
 
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
-from anthropic import Anthropic
 
 from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.agent.session_seal import emit_session_seal
-from agentic_cab.composition import SCENARIO_GEOCODE_SUBDIR, build_scenario_runtime
+from agentic_cab.composition import (
+    SCENARIO_GEOCODE_SUBDIR,
+    build_model_runtimes,
+    build_scenario_runtime,
+)
 from agentic_cab.core.ids import new_turn_id
 from agentic_cab.core.paths import session_chat_path
+from agentic_cab.core.ports import ModelRuntime
+from agentic_cab.core.settings import RuntimeSettings
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -53,9 +59,20 @@ async def run_scenario(
     data_dir: Path,
     log_dir: Path,
     geocode_fixtures_dir: Path | None = None,
+    model_runtime: ModelRuntime | None = None,
 ) -> str:
-    """Run a scenario end-to-end. Returns session_id."""
+    """Run a scenario end-to-end. Returns session_id.
+
+    `model_runtime=None` means the runtime `AGENTIC_CAB_MODEL_RUNTIME` selects
+    (read from `os.environ` here, at call time); tests inject one.
+    """
     scn = _load(scenario_path)
+    owned_runtimes = None
+    if model_runtime is None:
+        owned_runtimes = build_model_runtimes(
+            RuntimeSettings.from_env(os.environ), environ=os.environ
+        )
+        model_runtime = owned_runtimes.new()
     http_client = httpx.AsyncClient()
     try:
         rt = build_scenario_runtime(
@@ -69,7 +86,6 @@ async def run_scenario(
             ),
             http=http_client,
         )
-        client = Anthropic()
         history: list[dict[str, Any]] = []
         try:
             for i, user_msg in enumerate(scn["user_turns"]):
@@ -80,7 +96,7 @@ async def run_scenario(
                     rt.clock.tick(advance)
                 rt.turn_id_ref[0] = new_turn_id()
                 _text, history = await run_turn(
-                    client,
+                    model_runtime,
                     user_message=user_msg,
                     history=history,
                     tools=rt.tools,
@@ -105,6 +121,8 @@ async def run_scenario(
             )
     finally:
         await http_client.aclose()
+        if owned_runtimes is not None:
+            await owned_runtimes.aclose()
 
     # Persist chat for transcript renderer (one redacted JSON object per line)
     write_chat_history(session_chat_path(log_dir, rt.session_id), history)

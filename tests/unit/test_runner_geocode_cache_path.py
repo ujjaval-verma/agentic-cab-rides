@@ -22,6 +22,7 @@ import pytest
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.core.types import AddressRef
 from agentic_cab.scenarios.runner import _DEFAULT_GEOCODE_FIXTURES
+from tests._model_fakes import api_runtimes
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _COMMITTED_FIXTURES = _REPO_ROOT / "fixtures" / "geocode"
@@ -80,7 +81,7 @@ async def test_run_scenario_cache_is_per_run_and_isolated_from_the_live_cache(
         raise _StopBeforeModelError
 
     monkeypatch.setattr(composition, "GeocodeCache", _record_cache)
-    monkeypatch.setattr(runner, "Anthropic", MagicMock())
+    monkeypatch.setattr(runner, "build_model_runtimes", lambda *_a, **_k: api_runtimes(MagicMock()))
     monkeypatch.setattr(runner, "run_turn", _stop)
 
     data_dir = tmp_path / "data"
