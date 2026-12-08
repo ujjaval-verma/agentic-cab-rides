@@ -21,7 +21,15 @@ process, or the injected transport) under a per-instance lock:
 - **Session.** Each turn resumes the last committed Claude Code session and
   forks it (`fork_session=True`); the pointer only advances when a turn
   succeeds, so a failed turn is invisible to the next one, like the API path's
-  unchanged history.
+  unchanged history. Claude Code writes every session (each fork holds the
+  whole conversation, raw text included) as a transcript under its config dir.
+  The runtime records every session id its messages report (init `system`,
+  assistant and result messages, failed turns included) and `close()` deletes
+  exactly those with `claude_agent_sdk.delete_session`; a turn still in flight
+  at `close()` deletes its own when it ends. Persistence is deliberately not
+  redirected: the SDK has no option to turn it off without losing resume,
+  `CLAUDE_CONFIG_DIR` in `env` would hide the user's login, and a
+  `session_store` only adds a second copy (docs/ARCHITECTURE.md, invariant 8).
 - **Metering.** One `LLMCall` per distinct assistant `message_id`, from the
   message's own `usage`, priced with `core/pricing.py::price_call` (integer
   microcents; the SDK's float `total_cost_usd` is never read). A call is
@@ -51,12 +59,14 @@ from claude_agent_sdk import (
     Message,
     ResultMessage,
     SdkMcpTool,
+    SystemMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
     Transport,
     UserMessage,
     create_sdk_mcp_server,
+    delete_session,
     query,
     tool,
 )
@@ -137,6 +147,9 @@ class _Turn:
         self.last_message_id: str | None = None
         self.final_text = ""
         self.session_id: str | None = None
+        # Every Claude Code session id this turn's messages report (each one is
+        # a transcript on disk), failed turns included.
+        self.session_ids: set[str] = set()
         self.input_tokens = 0
         self.output_tokens = 0
 
@@ -263,6 +276,16 @@ class _Turn:
             return
         self.session_id = msg.session_id
 
+    def note_session(self: Self, msg: Message) -> None:
+        """Remember the session id a message reports, so `close()` can delete it."""
+        session_id: object = None
+        if isinstance(msg, AssistantMessage | ResultMessage):
+            session_id = msg.session_id
+        elif isinstance(msg, SystemMessage) and msg.subtype == "init":
+            session_id = msg.data.get("session_id")
+        if isinstance(session_id, str) and session_id:
+            self.session_ids.add(session_id)
+
     def on_message(self: Self, msg: Message) -> None:
         if isinstance(msg, AssistantMessage):
             self.on_assistant(msg)
@@ -312,9 +335,37 @@ class ClaudeAgentSdkRuntime:
         self._transport_factory = transport_factory
         self._session_id: str | None = None
         self._lock = asyncio.Lock()
+        # Every Claude Code session (transcript) this runtime's turns created.
+        self._created: set[str] = set()
+        self._closed = False
+
+    def close(self: Self) -> None:
+        """Delete every Claude Code transcript this session created. Idempotent,
+        never raises. A turn still in flight purges again when it ends."""
+        self._closed = True
+        self._purge()
+
+    def _purge(self: Self) -> None:
+        failed = 0
+        for session_id in sorted(self._created):
+            try:
+                delete_session(session_id)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                failed += 1
+        self._created.clear()
+        if failed:
+            # Count only: a session id or path never enters the log (invariant 8).
+            _log.warning(
+                "model_runtime.sdk.transcript_delete_failed", runtime=RUNTIME_NAME, count=failed
+            )
 
     def options(self: Self, *, mcp_server: Any) -> ClaudeAgentOptions:
-        """The SDK options for one turn (pinned by a unit test)."""
+        """The SDK options for one turn (pinned by a unit test).
+
+        No `session_store` and no `CLAUDE_CONFIG_DIR` in `env`, on purpose: see
+        the module docstring's Session bullet."""
         return ClaudeAgentOptions(
             system_prompt=self._system_prompt,
             tools=[],
@@ -325,6 +376,8 @@ class ClaudeAgentSdkRuntime:
             model=self._model,
             resume=self._session_id,
             fork_session=True,
+            session_store=None,
+            env={},
         )
 
     async def run_turn(
@@ -348,9 +401,15 @@ class ClaudeAgentSdkRuntime:
             try:
                 completed = await self._consume(messages, turn)
             finally:
-                if isinstance(messages, AsyncGenerator):
-                    await messages.aclose()
-                turn.flush()
+                try:
+                    if isinstance(messages, AsyncGenerator):
+                        await messages.aclose()
+                    turn.flush()
+                finally:
+                    # Failed and aborted turns wrote a transcript too.
+                    self._created |= turn.session_ids
+                    if self._closed:
+                        self._purge()
             if turn.error is not None:
                 raise turn.error
             if not completed or turn.session_id is None:
@@ -377,6 +436,7 @@ class ClaudeAgentSdkRuntime:
 
         async def _read() -> None:
             async for msg in messages:
+                turn.note_session(msg)
                 if not turn.abort.is_set():
                     turn.on_message(msg)
 
