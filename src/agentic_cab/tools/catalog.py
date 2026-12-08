@@ -17,7 +17,7 @@ runs, so a test can patch `agentic_cab.tools.catalog.<tool function>`.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +32,7 @@ from agentic_cab.core.ports import (
     GeocoderPort,
     PolicyPort,
     StateStore,
+    ToolCallable,
 )
 from agentic_cab.tools.cancel import DESCRIPTION as CANCEL_DESCRIPTION
 from agentic_cab.tools.cancel import CancelArgs, cancel_booking
@@ -50,7 +51,7 @@ from agentic_cab.tools.registry import pydantic_to_anthropic_tool
 from agentic_cab.tools.track import DESCRIPTION as TRACK_DESCRIPTION
 from agentic_cab.tools.track import TrackArgs, track_booking
 
-ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+ToolHandler = ToolCallable
 
 
 @dataclass(frozen=True)

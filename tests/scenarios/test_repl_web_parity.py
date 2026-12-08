@@ -42,6 +42,7 @@ from agentic_cab.tools.discover import DiscoverArgs, discover_options
 from agentic_cab.tools.geocode import GeocodeArgs, geocode_address
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 from agentic_cab.tools.prepare import PrepareArgs, prepare_booking
+from tests._action_log_normalize import normalize_log
 from tests._fakes import ALLOW_ALL
 
 # ---------------------------------------------------------------------------
@@ -64,106 +65,6 @@ _CONFIRM_SCRIPT = [
         "action": "approve",
     }
 ]
-
-# Volatile keys that differ across every run and must be stripped before comparing.
-_VOLATILE_KEYS = frozenset(
-    {
-        "session_id",
-        "action_id",
-        "turn_id",
-        "ts",
-        # Provider-minted identifiers that are ULIDs, hence per-run.
-        "draft_id",
-        "option_id",
-        "booking_id",
-        # Derived from the above volatile IDs.
-        "idempotency_key",
-        "fingerprint",
-        # Confirm booking outcome embeds booking_id inside "result".
-        # We strip at the top level; nested stripping is handled by _normalize_row.
-    }
-)
-
-# Keys whose *presence* we care about but not their value (they reference volatile IDs).
-_VOLATILE_RESULT_KEYS = frozenset(
-    {
-        # Session ledger ULIDs minted by geocode_address, passed to discover_options.
-        "geocode_id",
-        "pickup_geocode_id",
-        "dropoff_geocode_id",
-        "draft_id",
-        "option_id",
-        "booking_id",
-        "fingerprint",
-        "idempotency_key",
-    }
-)
-
-# Approval-evidence fields that change between runs, like approved_at and fingerprint.
-_VOLATILE_EVIDENCE_KEYS = frozenset(
-    {"presented_at", "decided_at", "option_fingerprint", "presented_payload_hash"}
-)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Strip volatile keys from a log row so two runs can be compared structurally."""
-    out = copy.deepcopy(row)
-    for k in _VOLATILE_KEYS:
-        out.pop(k, None)
-
-    # "args" for prepare_booking contains option_id (volatile).
-    if "args" in out and isinstance(out["args"], dict):
-        for k in _VOLATILE_RESULT_KEYS:
-            out["args"].pop(k, None)
-
-    # "result" dict may embed draft_id, booking_id, fingerprint (volatile).
-    if "result" in out and isinstance(out["result"], dict):
-        for k in _VOLATILE_RESULT_KEYS:
-            out["result"].pop(k, None)
-        # "options" list inside discover outcome: each option has option_id.
-        if "options" in out["result"] and isinstance(out["result"]["options"], list):
-            for opt in out["result"]["options"]:
-                if isinstance(opt, dict):
-                    opt.pop("option_id", None)
-
-    if "checks" in out and isinstance(out["checks"], dict):
-        _normalize_checks(out["checks"])
-
-    # "request" dict inside executed row embeds draft_id.
-    if "request" in out and isinstance(out["request"], dict):
-        for k in _VOLATILE_RESULT_KEYS:
-            out["request"].pop(k, None)
-
-    # expires_at inside prepare outcome — volatile (depends on clock.now() + offset).
-    # FrozenClock fixes this: it returns the same instant, so expires_at is deterministic.
-
-    return out
-
-
-def _normalize_checks(checks: dict[str, Any]) -> None:
-    """Strip the volatile parts of a verified row's ``checks``, in place."""
-    checks.pop("fingerprint", None)
-    confirmation = checks.get("confirmation")
-    if not isinstance(confirmation, dict):
-        return
-    # The confirmation may have an approved_at timestamp — strip it.
-    confirmation.pop("approved_at", None)
-    # The evidence hashes the request, which names the per-run draft ULID, and carries
-    # its timestamps; the rest of it (price, channel, approver) must agree.
-    evidence = confirmation.get("evidence")
-    if isinstance(evidence, dict):
-        for k in _VOLATILE_EVIDENCE_KEYS:
-            evidence.pop(k, None)
-
-
-def _normalize_log(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [_normalize_row(r) for r in rows]
-
 
 # ---------------------------------------------------------------------------
 # In-memory action log — no filesystem, no file handles between paths
@@ -442,8 +343,8 @@ async def test_repl_web_parity_happy_path(tmp_path: Path) -> None:
     )
 
     # 2. Structurally identical rows (modulo volatile IDs).
-    repl_normalized = _normalize_log(repl_rows)
-    web_normalized = _normalize_log(web_rows)
+    repl_normalized = normalize_log(repl_rows)
+    web_normalized = normalize_log(web_rows)
 
     for i, (r_row, w_row) in enumerate(zip(repl_normalized, web_normalized, strict=True)):
         msg = f"Row {i} diverges between REPL and web paths:\n  REPL: {r_row}\n  Web:  {w_row}"

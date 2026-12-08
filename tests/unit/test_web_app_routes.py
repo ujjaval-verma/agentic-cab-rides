@@ -26,6 +26,7 @@ from starlette.datastructures import State
 from structlog.testing import capture_logs
 
 from agentic_cab.adapters.clock import FrozenClock
+from agentic_cab.composition import ModelRuntimes
 from agentic_cab.core.ports import ActionLog, ConfirmationRequest
 from agentic_cab.core.types import Money
 from agentic_cab.web.app import (
@@ -40,6 +41,7 @@ from agentic_cab.web.app import (
     create_app,
 )
 from agentic_cab.web.sse import SessionEventBus
+from tests._model_fakes import api_runtimes
 from tests.unit._web_helpers import await_pending as _await_pending
 from tests.unit._web_helpers import await_subscribers
 
@@ -114,11 +116,15 @@ async def _async_client(
         )
 
 
-def _offline_model_client() -> MagicMock:
+def _offline_model_client() -> MagicMock:  # wrapped by `api_runtimes` at each use
     """A model client whose every call ends the turn; no network, no API key."""
     client = MagicMock()
     client.messages.create.return_value = _end_turn_response()
     return client
+
+
+def _offline_runtimes() -> ModelRuntimes:
+    return api_runtimes(_offline_model_client())
 
 
 def _offline_http_client() -> httpx.AsyncClient:
@@ -291,7 +297,8 @@ def _mint(client: TestClient) -> str:
     return response.json()["session_id"]
 
 
-def _call(client: TestClient, route: str, sid: str) -> httpx.Response:
+# Return type inferred: TestClient responses are httpx2's when it is installed.
+def _call(client: TestClient, route: str, sid: str):
     if route == "chat":
         return client.post("/chat", json={"session_id": sid, "message": "hi"})
     if route == "events":
@@ -429,7 +436,7 @@ def test_loopback_hosts_are_accepted(app: TestClient, host: str) -> None:
 
 def _app_with(tmp_path: Path, **kw: object) -> FastAPI:
     """An app over `tmp_path` dirs with an offline model and HTTP client unless `kw` says else."""
-    kw.setdefault("model_client_factory", _offline_model_client)
+    kw.setdefault("model_runtimes_factory", lambda: api_runtimes(_offline_model_client()))
     kw.setdefault("http_client_factory", _offline_http_client)
     return create_app(
         data_dir=tmp_path / "data",
@@ -1022,7 +1029,7 @@ def test_post_chat_uses_one_meter_for_run_turn_and_both_gated_tools(tmp_path: Pa
         _end_turn_response(),
     ]
 
-    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
+    fastapi_app = _app_with(tmp_path, model_runtimes_factory=lambda: api_runtimes(stub_client))
 
     with (
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
@@ -1143,7 +1150,7 @@ def test_geocode_id_from_one_web_turn_resolves_in_the_next(tmp_path: Path) -> No
         discovered.append(result)
         return result
 
-    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: stub_client)
+    fastapi_app = _app_with(tmp_path, model_runtimes_factory=lambda: api_runtimes(stub_client))
     with (
         patch("agentic_cab.tools.catalog.discover_options", side_effect=_spy_discover),
         TestClient(
@@ -1216,15 +1223,16 @@ async def _until(predicate: Callable[[], bool], *, timeout: float = 5.0) -> None
         await asyncio.sleep(0.01)
 
 
-async def test_turns_of_every_session_share_one_store_geocoder_and_model_client(
+async def test_turns_of_every_session_share_one_store_geocoder_and_runtime_source(
     tmp_path: Path,
 ) -> None:
-    """Two sessions, one turn each: one model client, one store, one geocoder for all."""
+    """Two sessions, one turn each: one store, one geocoder and one model runtime
+    source for all, and one runtime per session (its own, held on its state)."""
     import agentic_cab.web.app as app_mod
     from agentic_cab.adapters.state_store import SqliteStateStore
 
-    model_client = _offline_model_client()
-    model_client_factory = MagicMock(return_value=model_client)
+    runtimes = api_runtimes(_offline_model_client())
+    model_runtimes_factory = MagicMock(return_value=runtimes)
     turn_clients: list[object] = []
     handler_deps: list[tuple[object, object]] = []
     real_build_handlers = app_mod.build_handlers
@@ -1238,7 +1246,7 @@ async def test_turns_of_every_session_share_one_store_geocoder_and_model_client(
         return real_build_handlers(**kwargs)  # type: ignore[arg-type]
 
     real_init = SqliteStateStore.__init__
-    fastapi_app = _app_with(tmp_path, model_client_factory=model_client_factory)
+    fastapi_app = _app_with(tmp_path, model_runtimes_factory=model_runtimes_factory)
     with (
         patch.object(SqliteStateStore, "__init__", autospec=True, side_effect=real_init) as init,
         patch("agentic_cab.web.app.run_turn", side_effect=_spy_run_turn),
@@ -1251,11 +1259,14 @@ async def test_turns_of_every_session_share_one_store_geocoder_and_model_client(
                 assert response.status_code == 200  # noqa: S101 pytest assertion
             await _until(lambda: len(turn_clients) == 2)
             deps = fastapi_app.state.deps
+            session_runtimes = [s.model_runtime for s in fastapi_app.state.sessions.values()]
 
         assert init.call_count == 1, "one SqliteStateStore per app lifespan"  # noqa: S101 pytest assertion
 
-    model_client_factory.assert_called_once_with()
-    assert turn_clients == [model_client, model_client]  # noqa: S101 pytest assertion
+    model_runtimes_factory.assert_called_once_with()
+    assert deps.model_runtimes is runtimes  # noqa: S101 pytest assertion
+    assert turn_clients == session_runtimes  # noqa: S101 pytest assertion
+    assert turn_clients[0] is not turn_clients[1], "each session has its own runtime"  # noqa: S101 pytest assertion
     assert handler_deps == [(deps.store, deps.geocoder)] * 2  # noqa: S101 pytest assertion
 
 
@@ -1265,7 +1276,9 @@ async def test_shutdown_closes_the_http_client_store_and_model_client(tmp_path: 
     model_client = _offline_model_client()
     http = _offline_http_client()
     fastapi_app = _app_with(
-        tmp_path, model_client_factory=lambda: model_client, http_client_factory=lambda: http
+        tmp_path,
+        model_runtimes_factory=lambda: api_runtimes(model_client),
+        http_client_factory=lambda: http,
     )
     async with _async_client(fastapi_app) as client:
         await _amint(client)
@@ -1302,7 +1315,7 @@ async def test_one_action_log_per_app_still_writes_one_file_per_session(tmp_path
         turn_logs.append(kwargs["log"])  # type: ignore[arg-type]
         return real_build_handlers(**kwargs)  # type: ignore[arg-type]
 
-    fastapi_app = _app_with(tmp_path, model_client_factory=lambda: model_client)
+    fastapi_app = _app_with(tmp_path, model_runtimes_factory=lambda: api_runtimes(model_client))
     with patch("agentic_cab.web.app.build_handlers", side_effect=_spy_build_handlers):
         async with _async_client(fastapi_app) as client:
             shared_log = fastapi_app.state.deps.action_log
@@ -1483,7 +1496,14 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
 
     sessions: SessionRegistry = {}
     bus = SessionEventBus()
-    state = _create_session("sess-pinned", sessions=sessions, bus=bus, store=store, clock=clock)
+    state = _create_session(
+        "sess-pinned",
+        sessions=sessions,
+        bus=bus,
+        store=store,
+        clock=clock,
+        model_runtimes=_offline_runtimes(),
+    )
     req = ConfirmationRequest(
         subject_id="draft-pinned",
         subject_kind="draft",
@@ -1505,7 +1525,14 @@ async def test_pinned_session_with_pending_confirmation_survives_eviction(
     # pinned session has the oldest last_used_at of the lot, so it would be
     # the first LRU candidate if it weren't filtered out.
     for i in range(_MAX_SESSIONS + 5):
-        _create_session(f"sess-filler-{i}", sessions=sessions, bus=bus, store=store, clock=clock)
+        _create_session(
+            f"sess-filler-{i}",
+            sessions=sessions,
+            bus=bus,
+            store=store,
+            clock=clock,
+            model_runtimes=_offline_runtimes(),
+        )
     _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
     assert "sess-pinned" in sessions  # noqa: S101 pytest assertion
     assert len(sessions) <= _MAX_SESSIONS + 1  # +1 for the pinned session itself  # noqa: S101 pytest assertion
@@ -1727,7 +1754,14 @@ def test_lru_eviction_closes_session_bus_entry(tmp_path: Path) -> None:
     bus = SessionEventBus()
     sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
     for sid in sids:
-        _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
+        _create_session(
+            sid,
+            sessions=sessions,
+            bus=bus,
+            store=store,
+            clock=clock,
+            model_runtimes=_offline_runtimes(),
+        )
         clock.tick(timedelta(seconds=1))
     bus.open(sids[0])  # least recently used: evicted
     bus.open(sids[1])  # survives
@@ -1788,7 +1822,16 @@ def test_idle_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> Non
     sessions: SessionRegistry = {}
     bus = SessionEventBus()
     sid = _ulid(1)
-    _record_tail(_create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock))
+    _record_tail(
+        _create_session(
+            sid,
+            sessions=sessions,
+            bus=bus,
+            store=store,
+            clock=clock,
+            model_runtimes=_offline_runtimes(),
+        )
+    )
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(seconds=1))
     _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
@@ -1809,7 +1852,14 @@ def test_lru_eviction_records_meter_tail_as_session_cost(tmp_path: Path) -> None
     bus = SessionEventBus()
     sids = [_ulid(i) for i in range(_MAX_SESSIONS + 1)]
     for sid in sids:
-        _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
+        _create_session(
+            sid,
+            sessions=sessions,
+            bus=bus,
+            store=store,
+            clock=clock,
+            model_runtimes=_offline_runtimes(),
+        )
         clock.tick(timedelta(seconds=1))
     _record_tail(sessions[sids[0]])  # least recently used: evicted
 
@@ -1833,7 +1883,14 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
     sessions: SessionRegistry = {}
     bus = SessionEventBus()
     sid = _ulid(1)
-    state = _create_session(sid, sessions=sessions, bus=bus, store=store, clock=clock)
+    state = _create_session(
+        sid,
+        sessions=sessions,
+        bus=bus,
+        store=store,
+        clock=clock,
+        model_runtimes=_offline_runtimes(),
+    )
     _record_tail(state)
     req = ConfirmationRequest(
         subject_id="draft-pinned",
@@ -1848,7 +1905,14 @@ async def test_pinned_session_emits_no_session_cost_on_eviction_sweep(tmp_path: 
 
     clock.tick(_SESSION_IDLE_TTL + timedelta(hours=1))
     for i in range(_MAX_SESSIONS + 5):
-        _create_session(_ulid(100 + i), sessions=sessions, bus=bus, store=store, clock=clock)
+        _create_session(
+            _ulid(100 + i),
+            sessions=sessions,
+            bus=bus,
+            store=store,
+            clock=clock,
+            model_runtimes=_offline_runtimes(),
+        )
     _evict_stale_sessions(clock, sessions=sessions, bus=bus, log=log)
 
     assert sid in sessions  # noqa: S101 pytest assertion

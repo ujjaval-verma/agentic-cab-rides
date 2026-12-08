@@ -26,6 +26,7 @@ from agentic_cab.core.ports import ConfirmationRequest
 from agentic_cab.core.types import Money
 from agentic_cab.web.app import create_app
 from agentic_cab.web.channel import WebConfirmationChannel
+from tests._model_fakes import api_runtimes
 
 _BASE_URL = "http://127.0.0.1:8000"
 _OWN_ORIGIN = _BASE_URL
@@ -55,7 +56,7 @@ def _new_app(tmp_path: Path) -> FastAPI:
         log_dir=tmp_path / "logs",
         geocode_fixtures_dir=tmp_path / "fixtures",
         bind_host=None,
-        model_client_factory=MagicMock,
+        model_runtimes_factory=lambda: api_runtimes(MagicMock()),
     )
 
 
@@ -73,7 +74,8 @@ def _mint(client: TestClient, headers: dict[str, str] | None = None) -> str:
     return response.json()["session_id"]
 
 
-def _post(client: TestClient, route: str, headers: dict[str, str]) -> httpx.Response:
+# Return type inferred: TestClient responses are httpx2's when it is installed.
+def _post(client: TestClient, route: str, headers: dict[str, str]):
     """POST to one of the three state-changing routes, with a valid session where needed."""
     if route == "sessions":
         return client.post("/sessions", headers=headers)

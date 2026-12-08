@@ -1,7 +1,7 @@
-"""Unit tests for the P8 cost-meter seam in agent/loop.py::run_turn.
+"""Unit tests for the P8 cost-meter seam in `AnthropicApiRuntime.run_turn`.
 
 Verifies:
-  - run_turn records exactly one LLMCall per model call, including the final
+  - the API runtime records exactly one LLMCall per model call, including the final
     non-tool_use response of a turn (the "record before the stop_reason branch"
     requirement — a record placed inside the tool_use branch would silently
     drop the last call of every turn).
@@ -15,17 +15,24 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Self
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from agentic_cab.adapters.clock import FrozenClock
-from agentic_cab.agent.loop import run_turn
-from agentic_cab.core.constants import MODEL_ID
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.core.pricing import price_call
 from agentic_cab.core.types import LLMCall
+from tests._model_fakes import FakeAsyncAnthropic, ScriptedBrain, StepUsage, call, reply, tools
 
 _CLOCK_START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
+
+
+def _runtime(client: Any) -> AnthropicApiRuntime:
+    return AnthropicApiRuntime(
+        client, model=MODEL_ID, system_prompt="system", max_tokens=AGENT_MAX_TOKENS
+    )
 
 
 class FakeCostMeter:
@@ -75,33 +82,18 @@ def _end_turn_response(usage: _Usage, text: str = "Done.") -> MagicMock:
     return response
 
 
-def _tool_use_response(usage: _Usage, tool_name: str, tool_input: dict[str, Any]) -> MagicMock:
-    tool_use_block = MagicMock()
-    tool_use_block.type = "tool_use"
-    tool_use_block.name = tool_name
-    tool_use_block.id = "tu_001"
-    tool_use_block.input = tool_input
-
-    response = MagicMock()
-    response.stop_reason = "tool_use"
-    response.content = [tool_use_block]
-    response.usage = usage
-    return response
-
-
 @pytest.mark.asyncio
 async def test_run_turn_records_one_llm_call_on_non_tool_use_final_response() -> None:
     """A turn whose final response has no tool_use block must still be recorded —
     recording only inside the tool_use branch would silently drop it."""
     usage = _Usage(input_tokens=120, output_tokens=30)
     client = MagicMock()
-    client.messages.create.return_value = _end_turn_response(usage)
+    client.messages.create = AsyncMock(return_value=_end_turn_response(usage))
 
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -117,14 +109,16 @@ async def test_run_turn_records_one_llm_call_on_non_tool_use_final_response() ->
 async def test_run_turn_records_one_call_per_iteration_including_tool_use() -> None:
     """A turn with one tool_use round-trip then a final text response records
     exactly two LLMCalls — one per client.messages.create invocation."""
-    tool_usage = _Usage(input_tokens=100, output_tokens=20)
-    final_usage = _Usage(input_tokens=140, output_tokens=15)
-
-    client = MagicMock()
-    client.messages.create.side_effect = [
-        _tool_use_response(tool_usage, "list_active_bookings", {}),
-        _end_turn_response(final_usage),
-    ]
+    client = FakeAsyncAnthropic(
+        ScriptedBrain(
+            turns=[
+                [
+                    tools(call("list_active_bookings"), usage=StepUsage(100, 20)),
+                    reply("Done.", usage=StepUsage(140, 15)),
+                ]
+            ]
+        )
+    )
 
     async def _handler(_args: dict[str, Any]) -> dict[str, Any]:
         return {"status": "ok"}
@@ -132,8 +126,7 @@ async def test_run_turn_records_one_call_per_iteration_including_tool_use() -> N
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="List my bookings",
         history=[],
         tools=[],
@@ -160,13 +153,12 @@ async def test_recorded_llm_call_forwards_usage_token_counts_into_price_call() -
         cache_creation_input_tokens=5,
     )
     client = MagicMock()
-    client.messages.create.return_value = _end_turn_response(usage)
+    client.messages.create = AsyncMock(return_value=_end_turn_response(usage))
 
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -197,13 +189,12 @@ async def test_missing_cache_fields_on_usage_yield_zero_not_a_crash() -> None:
     """Some SDK versions don't carry cache_* fields on usage at all."""
     usage = _Usage(input_tokens=100, output_tokens=10, omit_cache_fields=True)
     client = MagicMock()
-    client.messages.create.return_value = _end_turn_response(usage)
+    client.messages.create = AsyncMock(return_value=_end_turn_response(usage))
 
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -228,13 +219,12 @@ async def test_null_cache_fields_on_usage_yield_zero_not_a_crash() -> None:
         cache_creation_input_tokens=None,
     )
     client = MagicMock()
-    client.messages.create.return_value = _end_turn_response(usage)
+    client.messages.create = AsyncMock(return_value=_end_turn_response(usage))
 
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],
@@ -253,13 +243,12 @@ async def test_recorded_latency_ms_reflects_frozen_clock_advance() -> None:
     """latency_ms is truthful — it comes from Clock.monotonic_ns(), not a hardcoded 0."""
     usage = _Usage(input_tokens=10, output_tokens=5)
     client = MagicMock()
-    client.messages.create.return_value = _end_turn_response(usage)
+    client.messages.create = AsyncMock(return_value=_end_turn_response(usage))
 
     meter = FakeCostMeter()
     clock = FrozenClock(start=_CLOCK_START)
 
-    await run_turn(
-        client,
+    await _runtime(client).run_turn(
         user_message="Hi",
         history=[],
         tools=[],

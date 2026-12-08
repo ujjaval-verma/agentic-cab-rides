@@ -15,6 +15,7 @@ _VARS = {
     "AGENTIC_CAB_CHAT_DIR": "logs",
     "AGENTIC_CAB_GEOCODE_CACHE_DIR": "data/geocode",
     "AGENTIC_CAB_WEB_PORT": "8000",
+    "AGENTIC_CAB_MODEL_RUNTIME": "sdk",
 }
 
 
@@ -64,6 +65,12 @@ def test_readme_documents_running_two_instances() -> None:
     assert "AGENTIC_CAB_DATA_DIR" in section  # noqa: S101 pytest assertion
     assert "AGENTIC_CAB_WEB_PORT" in section  # noqa: S101 pytest assertion
     assert "`fixtures/geocode` is read-only" in section  # noqa: S101 pytest assertion
+
+
+def test_readme_documents_model_runtime() -> None:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for phrase in ("Claude Code login", "personal use", "API key", "AGENTIC_CAB_MODEL_RUNTIME"):
+        assert phrase in text, phrase  # noqa: S101 pytest assertion
 
 
 def test_makefile_web_help_does_not_hardcode_port() -> None:

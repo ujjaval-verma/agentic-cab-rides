@@ -1,0 +1,222 @@
+"""`ClaudeAgentSdkRuntime` through the real SDK `query()` loop and a fake Claude Code CLI.
+
+`FakeClaudeCli` plays the CLI side of the stream-json control protocol, so tool
+calls go through the SDK's real MCP bridge and `create_sdk_mcp_server`'s real
+`run_tool`. No subprocess, no network, no Claude Code login.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from agentic_cab.adapters.clock import FrozenClock
+from agentic_cab.adapters.cost_meter import InMemoryCostMeter
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import (
+    ClaudeAgentSdkRuntime,
+    ToolCallRejected,
+)
+from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
+from agentic_cab.tools.catalog import CATALOG, tool_defs
+from tests._fake_claude_cli import CliLog, FakeClaudeCli
+from tests._model_fakes import (
+    FakeAsyncAnthropic,
+    ScriptedBrain,
+    StepUsage,
+    call,
+    reply,
+    tools,
+)
+
+_START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
+
+
+def _runtime(brain: ScriptedBrain, log: CliLog) -> ClaudeAgentSdkRuntime:
+    return ClaudeAgentSdkRuntime(
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        transport_factory=FakeClaudeCli.factory(brain, log),
+    )
+
+
+def _echo_handlers() -> dict[str, Any]:
+    """A handler per catalog tool that returns a deterministic payload."""
+
+    def _make(name: str) -> Any:
+        async def _handle(args: dict[str, Any]) -> dict[str, Any]:
+            return {"tool": name, "args": args, "id": f"{name}-id"}
+
+        return _handle
+
+    return {spec.name: _make(spec.name) for spec in CATALOG}
+
+
+async def _turn(
+    rt: Any, message: str, handlers: dict[str, Any] | None = None, meter: Any = None
+) -> tuple[str, list[dict[str, Any]]]:
+    return await rt.run_turn(
+        user_message=message,
+        history=[],
+        tools=tool_defs(),
+        handlers=handlers or _echo_handlers(),
+        meter=meter or InMemoryCostMeter(),
+        clock=FrozenClock(start=_START),
+    )
+
+
+async def test_options_are_pinned() -> None:
+    log = CliLog()
+    rt = _runtime(ScriptedBrain(turns=[[reply("hi")]]), log)
+    text, _ = await _turn(rt, "hello")
+
+    assert text == "hi"  # noqa: S101 pytest assertion
+    (opts,) = log.options
+    assert opts.system_prompt == SYSTEM_PROMPT  # noqa: S101 pytest assertion
+    assert isinstance(opts.system_prompt, str)  # noqa: S101 pytest assertion
+    assert opts.tools == []  # noqa: S101 pytest assertion
+    assert opts.allowed_tools == ["mcp__cab__*"]  # noqa: S101 pytest assertion
+    assert opts.setting_sources == []  # noqa: S101 pytest assertion
+    assert isinstance(opts.mcp_servers, dict)  # noqa: S101 pytest assertion
+    assert set(opts.mcp_servers) == {"cab"}  # noqa: S101 pytest assertion
+    assert opts.mcp_servers["cab"].get("type") == "sdk"  # noqa: S101 pytest assertion
+    assert opts.model == MODEL_ID  # noqa: S101 pytest assertion
+    assert opts.fork_session is True  # noqa: S101 pytest assertion
+
+
+async def test_mcp_tools_list_is_exactly_the_catalog() -> None:
+    log = CliLog()
+    await _turn(_runtime(ScriptedBrain(turns=[[reply("hi")]]), log), "hello")
+    assert log.instances[0].listed_tools == [spec.name for spec in CATALOG]  # noqa: S101 pytest assertion
+
+
+async def test_sdk_invalid_args_end_turn() -> None:
+    """Missing required args: the SDK's jsonschema check rejects the call before
+    our wrapper runs, and the runtime raises ToolCallRejected."""
+    ran: list[dict[str, Any]] = []
+
+    async def _prepare(args: dict[str, Any]) -> dict[str, Any]:
+        ran.append(args)
+        return {}
+
+    log = CliLog()
+    brain = ScriptedBrain(turns=[[tools(call("prepare_booking")), reply("never")]])
+    handlers = {**_echo_handlers(), "prepare_booking": _prepare}
+
+    with pytest.raises(ToolCallRejected) as excinfo:
+        await _turn(_runtime(brain, log), "book", handlers)
+
+    assert excinfo.value.tool_name == "prepare_booking"  # noqa: S101 pytest assertion
+    assert ran == []  # noqa: S101 pytest assertion
+    assert log.instances[0].closed  # noqa: S101 pytest assertion
+
+
+def _three_step_brain() -> ScriptedBrain:
+    return ScriptedBrain(
+        turns=[
+            [
+                tools(call("geocode_address", query="A"), call("geocode_address", query="B")),
+                lambda c: tools(
+                    call(
+                        "discover_options",
+                        pickup_geocode_id=c.last("geocode_address")["id"],
+                        dropoff_geocode_id=c.last("geocode_address")["id"],
+                    )
+                ),
+                lambda c: tools(
+                    call("prepare_booking", option_id=c.last("discover_options")["id"])
+                ),
+                reply("Prepared."),
+            ]
+        ]
+    )
+
+
+def _drop_none(value: Any) -> Any:
+    """API block dumps carry `None` optionals (`citations`, `caller`); compare without them."""
+    if isinstance(value, dict):
+        return {k: _drop_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [_drop_none(v) for v in value]
+    return value
+
+
+async def test_payloads_and_history_match_the_api_runtime() -> None:
+    api = AnthropicApiRuntime(
+        FakeAsyncAnthropic(_three_step_brain()),  # type: ignore[arg-type]
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        max_tokens=AGENT_MAX_TOKENS,
+    )
+    api_meter, sdk_meter = InMemoryCostMeter(), InMemoryCostMeter()
+    api_text, api_history = await _turn(api, "book A to B", meter=api_meter)
+    sdk_text, sdk_history = await _turn(
+        _runtime(_three_step_brain(), CliLog()), "book A to B", meter=sdk_meter
+    )
+
+    assert sdk_text == api_text == "Prepared."  # noqa: S101 pytest assertion
+    assert sdk_history == _drop_none(api_history)  # noqa: S101 pytest assertion
+    api_calls = [c.model_dump(exclude={"provider", "latency_ms"}) for c in api_meter.drain()]
+    sdk_calls = sdk_meter.drain()
+    assert {c.provider for c in sdk_calls} == {"claude-agent-sdk"}  # noqa: S101 pytest assertion
+    assert [c.model_dump(exclude={"provider", "latency_ms"}) for c in sdk_calls] == api_calls  # noqa: S101 pytest assertion
+
+
+async def test_one_llm_call_per_message_id_even_when_split() -> None:
+    """Claude Code emits one assistant frame per content block, all with the same
+    message id: two tool_use blocks in one response are still one model call."""
+    meter = InMemoryCostMeter()
+    brain = ScriptedBrain(
+        turns=[
+            [
+                tools(
+                    call("geocode_address", query="A"),
+                    call("geocode_address", query="B"),
+                    usage=StepUsage(300, 40),
+                ),
+                reply("done", usage=StepUsage(500, 10)),
+            ]
+        ]
+    )
+    await _turn(_runtime(brain, CliLog()), "go", meter=meter)
+
+    calls = meter.drain()
+    assert [(c.input_tokens, c.output_tokens) for c in calls] == [(300, 40), (500, 10)]  # noqa: S101 pytest assertion
+
+
+async def test_construction_is_lazy_and_turns_are_serialized() -> None:
+    log = CliLog()
+    release = asyncio.Event()
+    order: list[str] = []
+
+    async def _geocode(args: dict[str, Any]) -> dict[str, Any]:
+        order.append(f"start {args['query']}")
+        if args["query"] == "first":
+            await release.wait()
+        order.append(f"end {args['query']}")
+        return {"id": args["query"]}
+
+    brain = ScriptedBrain(
+        turns=[
+            [tools(call("geocode_address", query="first")), reply("one")],
+            [tools(call("geocode_address", query="second")), reply("two")],
+        ]
+    )
+    rt = _runtime(brain, log)
+    assert log.instances == []  # noqa: S101 pytest assertion
+
+    handlers = {**_echo_handlers(), "geocode_address": _geocode}
+    first = asyncio.create_task(_turn(rt, "1", handlers))
+    second = asyncio.create_task(_turn(rt, "2", handlers))
+    while order != ["start first"]:
+        await asyncio.sleep(0.01)
+    assert len(log.instances) == 1  # noqa: S101 pytest assertion
+    release.set()
+    assert (await first)[0] == "one"  # noqa: S101 pytest assertion
+    assert (await second)[0] == "two"  # noqa: S101 pytest assertion
+    assert order == ["start first", "end first", "start second", "end second"]  # noqa: S101 pytest assertion
+    assert log.options[1].resume == log.instances[0].session_id  # noqa: S101 pytest assertion

@@ -63,6 +63,25 @@ def test_invalid_port_raises_naming_the_variable(value: str) -> None:
         RuntimeSettings.from_env({"AGENTIC_CAB_WEB_PORT": value})
 
 
+def test_model_runtime_defaults_to_sdk() -> None:
+    assert RuntimeSettings.from_env({}).model_runtime == "sdk"  # noqa: S101 pytest assertion
+
+
+def test_model_runtime_accepts_api() -> None:
+    s = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "api"})
+    assert s.model_runtime == "api"  # noqa: S101 pytest assertion
+
+
+def test_blank_model_runtime_falls_back_to_sdk() -> None:
+    s = RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "  "})
+    assert s.model_runtime == "sdk"  # noqa: S101 pytest assertion
+
+
+def test_unknown_model_runtime_raises_naming_the_variable() -> None:
+    with pytest.raises(ValueError, match="AGENTIC_CAB_MODEL_RUNTIME"):
+        RuntimeSettings.from_env({"AGENTIC_CAB_MODEL_RUNTIME": "gpt"})
+
+
 @pytest.mark.parametrize("sub", ["", "nested"])
 def test_cache_dir_inside_fixtures_dir_is_refused(sub: str) -> None:
     target = Path("fixtures/geocode") / sub if sub else Path("fixtures/geocode")

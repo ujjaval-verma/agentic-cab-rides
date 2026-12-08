@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agentic_cab.adapters.chat_history import write_chat_history
+from tests._model_fakes import api_runtimes
 
 _NAME = "Sarah Smith"
 _PHONE = "555-123-4567"
@@ -110,7 +111,7 @@ async def test_repl_turn_persists_redacted_chat(tmp_path: Path) -> None:
     client.messages.create.return_value = response
 
     clock = FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC))
-    with patch("agentic_cab.composition.Anthropic", return_value=client):
+    with patch("agentic_cab.composition.build_model_runtimes", return_value=api_runtimes(client)):
         await run_repl(
             data_dir=tmp_path / "data",
             log_dir=tmp_path / "logs",

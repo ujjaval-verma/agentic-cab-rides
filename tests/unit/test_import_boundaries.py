@@ -17,9 +17,14 @@ import pytest
 _SRC = Path(__file__).resolve().parents[2] / "src" / "agentic_cab"
 
 _SHELL = ("agentic_cab.composition", "agentic_cab.web", "agentic_cab.scenarios")
+# The model SDKs are adapter concerns: the agent drives the model only through
+# the `ModelRuntime` port.
+_MODEL_SDKS = ("anthropic", "claude_agent_sdk")
 _FORBIDDEN: dict[str, tuple[str, ...]] = {
-    "agent": ("agentic_cab.adapters", *_SHELL),
+    "agent": ("agentic_cab.adapters", *_SHELL, *_MODEL_SDKS),
     "tools": ("agentic_cab.adapters", "agentic_cab.agent", *_SHELL),
+    # Adapters sit at the bottom: the system prompt and model id are passed in.
+    "adapters": ("agentic_cab.agent", "agentic_cab.tools", *_SHELL),
 }
 
 
@@ -133,17 +138,55 @@ _COMPOSED_ADAPTERS = (
     "FrozenClock",
     "YamlPolicy",
     "load_policy",
+    "AnthropicApiRuntime",
+    "ClaudeAgentSdkRuntime",
+    "AsyncAnthropic",
 )
 
 
-def test_session_adapters_are_built_only_in_the_composition_root() -> None:
-    composition = _SRC / "composition.py"
-    violations = [
-        f"{path.relative_to(_SRC)}:{lineno} constructs {name}"
-        for path in sorted(_SRC.rglob("*.py"))
-        if path != composition and (_SRC / "adapters") not in path.parents
+def _composition_violations(root: Path) -> list[str]:
+    composition = root / "composition.py"
+    return [
+        f"{path.relative_to(root)}:{lineno} constructs {name}"
+        for path in sorted(root.rglob("*.py"))
+        if path != composition and (root / "adapters") not in path.parents
         for lineno, name in _calls(path)
         if name in _COMPOSED_ADAPTERS
+    ]
+
+
+def test_session_adapters_are_built_only_in_the_composition_root() -> None:
+    assert _composition_violations(_SRC) == []  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize(
+    "construction",
+    [
+        "ClaudeAgentSdkRuntime(model='m', system_prompt='s')",
+        "AnthropicApiRuntime(client, model='m', system_prompt='s', max_tokens=1)",
+        "AsyncAnthropic()",
+    ],
+)
+def test_a_model_runtime_built_outside_the_composition_root_is_caught(
+    tmp_path: Path, construction: str
+) -> None:
+    (tmp_path / "composition.py").write_text(construction + "\n")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "app.py").write_text(construction + "\n")
+    assert _composition_violations(tmp_path) == [  # noqa: S101 pytest assertion
+        f"web/app.py:1 constructs {construction.partition('(')[0]}"
+    ]
+
+
+def test_nothing_imports_the_sync_anthropic_client() -> None:
+    """Model calls are awaited (`AsyncAnthropic`), so none blocks the web event loop."""
+    violations = [
+        f"{path.relative_to(_SRC)}:{node.lineno} imports anthropic.Anthropic"
+        for path in sorted(_SRC.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path)))
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "anthropic"
+        and any(alias.name == "Anthropic" for alias in node.names)
     ]
     assert violations == []  # noqa: S101 pytest assertion
 

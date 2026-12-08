@@ -6,10 +6,15 @@ The REPL entry point `run_repl` lives here too; it drives `agent/chat.py`'s
 loop and owns the `repl_exit` session-cost emission.
 
 Web lifetimes: `build_web_dependencies` builds what one web app shares across
-all its sessions (store, HTTP client, the geocoder over that client, model
-client, action log). The app's lifespan holds it and closes it with
+all its sessions (store, HTTP client, the geocoder over that client, the model
+runtime source, action log). The app's lifespan holds it and closes it with
 `WebDependencies.aclose`. `new_web_session_adapters` builds the per-session
-pieces.
+pieces, including the session's own `ModelRuntime`.
+
+Model runtimes (`build_model_runtimes`): `AGENTIC_CAB_MODEL_RUNTIME=sdk` (the
+default) drives the user's own Claude Code login through the Claude Agent SDK;
+`api` uses the Anthropic API with `ANTHROPIC_API_KEY`. Runtimes are built only
+here; the agent sees them only through the `ModelRuntime` port.
 
 This module sits at the shell level beside `__main__.py`, `web/` and
 `scenarios/`: it imports adapters, tools and agent, and nothing below it imports
@@ -29,7 +34,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +42,7 @@ from typing import Any
 
 import httpx
 import structlog
-from anthropic import Anthropic
+from anthropic import AsyncAnthropic
 from rich.console import Console
 
 from agentic_cab.adapters.action_log import JSONLActionLog
@@ -48,6 +53,8 @@ from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChann
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.adapters.policy.yaml_policy import DEFAULT_POLICY_PATH, YamlPolicy, load_policy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
@@ -56,6 +63,8 @@ from agentic_cab.adapters.uber_sim.surge import SurgeCurve
 from agentic_cab.agent.chat import InputSource, repl_loop
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.agent.session_seal import emit_session_seal
+from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
+from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.core.ids import new_principal_id, new_session_id, new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import (
@@ -65,6 +74,7 @@ from agentic_cab.core.ports import (
     ConfirmationChannel,
     CostMeter,
     GeocoderPort,
+    ModelRuntime,
     PolicyPort,
     StateStore,
 )
@@ -109,10 +119,67 @@ class WebSessionAdapters:
     sim: UberSimAdapter
     meter: InMemoryCostMeter
     geocodes: GeocodeLedger
+    model_runtime: ModelRuntime
 
 
 def _urandom_seed() -> int:
     return int.from_bytes(os.urandom(4), "big")
+
+
+# ---------- Model runtimes ----------
+
+API_KEY_ENV = "ANTHROPIC_API_KEY"
+
+
+async def _no_close() -> None:
+    return None
+
+
+@dataclass(frozen=True)
+class ModelRuntimes:
+    """Where one surface gets its `ModelRuntime`s.
+
+    `new()` builds one runtime per session (the REPL session, each web session,
+    each scenario run); `aclose()` releases what they share (the `api` client).
+    """
+
+    new: Callable[[], ModelRuntime]
+    aclose: Callable[[], Awaitable[None]]
+
+
+def build_model_runtimes(
+    settings: RuntimeSettings,
+    *,
+    environ: Mapping[str, str],
+    api_client_factory: Callable[[], AsyncAnthropic] | None = None,
+) -> ModelRuntimes:
+    """The model runtimes `settings.model_runtime` selects. Builds no connection.
+
+    - `sdk` (default): a `ClaudeAgentSdkRuntime` per session on the user's own
+      Claude Code login. No API key is needed. If `ANTHROPIC_API_KEY` is in
+      `environ`, Claude Code bills it instead of the subscription, so its
+      *presence* (never its value) is logged.
+    - `api`: one shared `AsyncAnthropic` (`api_client_factory`, else the SDK
+      default, which reads `ANTHROPIC_API_KEY` itself); an
+      `AnthropicApiRuntime` per session over it; `aclose` closes the client.
+    """
+    if settings.model_runtime == "sdk":
+        if environ.get(API_KEY_ENV, "").strip():
+            _log.warning("model_runtime.sdk.api_key_present", variable=API_KEY_ENV)
+
+        def _new_sdk() -> ModelRuntime:
+            return ClaudeAgentSdkRuntime(model=MODEL_ID, system_prompt=SYSTEM_PROMPT)
+
+        return ModelRuntimes(new=_new_sdk, aclose=_no_close)
+
+    client = (api_client_factory or AsyncAnthropic)()
+
+    def _new_api() -> ModelRuntime:
+        return AnthropicApiRuntime(
+            client, model=MODEL_ID, system_prompt=SYSTEM_PROMPT, max_tokens=AGENT_MAX_TOKENS
+        )
+
+    return ModelRuntimes(new=_new_api, aclose=client.close)
 
 
 def build_geocoder(
@@ -217,25 +284,27 @@ async def run_repl(
     input_source: InputSource | None = None,
     channel: ConfirmationChannel | None = None,
     settings: RuntimeSettings | None = None,
+    model_runtimes: ModelRuntimes | None = None,
 ) -> None:
     """Entry point for the interactive REPL.
 
     All parameters are dependency-injectable for testing. When omitted, production
     defaults are used (SystemClock, /dev/tty, `RuntimeSettings.from_env(os.environ)`
-    read at call time). Explicit path kwargs win over `settings`.
+    read at call time, and the model runtime that settings select). Explicit path
+    kwargs win over `settings`.
     """
     _settings = (settings or RuntimeSettings.from_env(os.environ)).with_overrides(
         data_dir=data_dir, log_dir=log_dir, geocode_fixtures_dir=geocode_fixtures_dir
     )
     rt = build_repl_runtime(_settings, channel=channel)
-    client = Anthropic()
+    runtimes = model_runtimes or build_model_runtimes(_settings, environ=os.environ)
     chat_log_path = session_chat_path(_settings.chat_dir, rt.session_id)
 
     _log.info("repl.start", session_id=rt.session_id)
 
     try:
         await repl_loop(
-            client=client,
+            runtime=runtimes.new(),
             handlers=rt.handlers,
             tools=rt.tools,
             console=console or Console(),
@@ -256,6 +325,12 @@ async def run_repl(
         )
         # Then seal the hash chain; the seal is the file's last row. Never raises.
         emit_session_seal(log=rt.log, clock=rt.clock, session_id=rt.session_id, reason="repl_exit")
+        # Last: release the model client. A failure is logged, never raised, so it
+        # cannot mask a crash out of the loop.
+        try:
+            await runtimes.aclose()
+        except Exception:
+            _log.exception("repl.close_failed", resource="model_runtimes")
 
     _log.info("repl.end", session_id=rt.session_id)
 
@@ -320,8 +395,10 @@ def build_scenario_runtime(
 class WebDependencies:
     """What one web app builds once in its lifespan and shares across every session.
 
-    `aclose` releases the resources that hold handles: the model client, the
-    HTTP client (which the geocoder uses, so its throttle dies with it) and the
+    `model_runtimes` is the one runtime source; each web session gets its own
+    runtime from it (`new_web_session_adapters`). `aclose` releases the
+    resources that hold handles: the model runtimes' shared client, the HTTP
+    client (which the geocoder uses, so its throttle dies with it) and the
     SQLite connection. The action log holds no handle (it opens its file per
     `emit`), so there is nothing to close for it.
     """
@@ -330,15 +407,15 @@ class WebDependencies:
     store: SqliteStateStore
     http: httpx.AsyncClient
     geocoder: NominatimGeocoder
-    model_client: Anthropic
+    model_runtimes: ModelRuntimes
     action_log: JSONLActionLog
 
     async def aclose(self) -> None:
         """Close each resource; a failure is logged and the rest are still closed."""
         try:
-            self.model_client.close()
+            await self.model_runtimes.aclose()
         except Exception:
-            _log.exception("web.deps.close_failed", resource="model_client")
+            _log.exception("web.deps.close_failed", resource="model_runtimes")
         try:
             await self.http.aclose()
         except Exception:
@@ -380,24 +457,26 @@ def build_web_dependencies(
     settings: RuntimeSettings,
     *,
     http_factory: Callable[[], httpx.AsyncClient] | None = None,
-    model_client_factory: Callable[[], Anthropic] | None = None,
+    model_runtimes_factory: Callable[[], ModelRuntimes] | None = None,
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> WebDependencies:
-    """Build one web app's shared store, HTTP client, geocoder, model client and log.
+    """Build one web app's shared store, HTTP client, geocoder, model runtimes and log.
 
     `monotonic`/`sleep` drive the geocoder's 1 req/s throttle; `None` keeps the
     adapter's defaults (`time.monotonic`, `asyncio.sleep`).
 
     `None` factories mean production: `httpx.AsyncClient(timeout=10)` and
-    `Anthropic()` (which makes no request until a turn runs). The geocoder uses
-    the same HTTP client, so the app has one Nominatim throttle for all its
-    sessions. The store allows cross-thread use and its schema is applied once.
-    The policy loads first, so an invalid one stops startup with nothing opened.
-    Every other step that can fail (schema, the geocode cache and action log dirs, the
-    model client) runs before the HTTP client is built; if one fails, the store
-    and model client already opened are closed before the error propagates. The
-    HTTP client comes last, so it is never left open and never needs an await here.
+    `build_model_runtimes(settings, environ=os.environ)` (which makes no request
+    until a turn runs). The geocoder uses the same HTTP client, so the app has
+    one Nominatim throttle for all its sessions. The store allows cross-thread
+    use and its schema is applied once. The policy loads first, so an invalid
+    one stops startup with nothing opened. Every other step that can fail
+    (schema, the geocode cache and action log dirs, the model runtimes) runs
+    before the HTTP client is built; if one fails, the store is closed before
+    the error propagates. The HTTP client comes last, so it is never left open
+    and nothing here needs an await. (If building it fails, an `api` runtime's
+    client is left to the garbage collector: closing it would need an await.)
     """
     policy = load_policy(DEFAULT_POLICY_PATH)
     store = SqliteStateStore(db_path=settings.data_dir / "state.db", check_same_thread=False)
@@ -405,14 +484,17 @@ def build_web_dependencies(
         store.apply_schema()
         geocode_cache = _web_geocode_cache(settings)
         action_log = JSONLActionLog(log_dir=settings.log_dir)
-        model_client = (model_client_factory or Anthropic)()
+        model_runtimes = (
+            model_runtimes_factory()
+            if model_runtimes_factory is not None
+            else build_model_runtimes(settings, environ=os.environ)
+        )
     except BaseException:
         store.close()
         raise
     try:
         http = (http_factory or _default_http_client)()
     except BaseException:
-        model_client.close()
         store.close()
         raise
     return WebDependencies(
@@ -422,15 +504,16 @@ def build_web_dependencies(
         geocoder=NominatimGeocoder(
             cache=geocode_cache, http=http, monotonic=monotonic, sleep=sleep
         ),
-        model_client=model_client,
+        model_runtimes=model_runtimes,
         action_log=action_log,
     )
 
 
-def new_web_session_adapters(*, clock: Clock) -> WebSessionAdapters:
-    """Fresh per-session sim, meter and geocode ledger for one web session."""
+def new_web_session_adapters(*, clock: Clock, model_runtimes: ModelRuntimes) -> WebSessionAdapters:
+    """Fresh per-session sim, meter, geocode ledger and model runtime for one web session."""
     return WebSessionAdapters(
         sim=UberSimAdapter(clock=clock, rng_seed=_urandom_seed()),
         meter=InMemoryCostMeter(),
         geocodes=GeocodeLedger(),
+        model_runtime=model_runtimes.new(),
     )

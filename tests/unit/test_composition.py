@@ -8,6 +8,7 @@ that one meter is shared by every consumer in a session.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,26 +16,32 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.clock import FrozenClock, SystemClock
 from agentic_cab.adapters.confirmation.cli import CLIConfirmationChannel
 from agentic_cab.adapters.confirmation.scripted import ScriptedConfirmationChannel
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
+from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
+from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
 from agentic_cab.composition import (
     Runtime,
     WebDependencies,
     build_geocoder,
+    build_model_runtimes,
     build_repl_runtime,
     build_scenario_runtime,
     build_web_dependencies,
     new_web_session_adapters,
 )
+from agentic_cab.core.ports import ModelRuntime
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import CATALOG, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
+from tests._model_fakes import api_runtimes
 from tests.unit._fake_clock import FakeClock
 
 _NOMINATIM_PAYLOAD = [
@@ -208,7 +215,9 @@ def test_build_geocoder_passes_cache_kwargs(tmp_path: Path) -> None:
 def _web_deps(tmp_path: Path, model_client: MagicMock | None = None) -> WebDependencies:
     client = model_client if model_client is not None else MagicMock()
     return build_web_dependencies(
-        _settings(tmp_path), http_factory=_mock_http, model_client_factory=lambda: client
+        _settings(tmp_path),
+        http_factory=_mock_http,
+        model_runtimes_factory=lambda: api_runtimes(client),
     )
 
 
@@ -224,7 +233,9 @@ async def test_web_dependencies_geocoder_goes_through_the_shared_http_client(
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     deps = build_web_dependencies(
-        _settings(tmp_path), http_factory=lambda: http, model_client_factory=MagicMock
+        _settings(tmp_path),
+        http_factory=lambda: http,
+        model_runtimes_factory=lambda: api_runtimes(MagicMock()),
     )
     try:
         assert deps.http is http  # noqa: S101 pytest assertion
@@ -245,7 +256,7 @@ async def test_build_web_dependencies_geocoder_uses_injected_sleeper(tmp_path: P
     deps = build_web_dependencies(
         _settings(tmp_path),
         http_factory=lambda: http,
-        model_client_factory=MagicMock,
+        model_runtimes_factory=lambda: api_runtimes(MagicMock()),
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )
@@ -311,12 +322,72 @@ def test_web_dependencies_leave_nothing_open_when_a_mkdir_step_fails(
         patch.object(SqliteStateStore, "close", _close),
         pytest.raises(PermissionError, match="denied"),
     ):
-        build_web_dependencies(_settings(tmp_path), http_factory=_http, model_client_factory=_model)
+        build_web_dependencies(
+            _settings(tmp_path),
+            http_factory=_http,
+            model_runtimes_factory=lambda: api_runtimes(_model()),
+        )
 
     assert len(closed_stores) == 1  # noqa: S101 pytest assertion
     assert all(c.is_closed for c in made_http)  # noqa: S101 pytest assertion
     for model in made_models:
         model.close.assert_called_once_with()
+
+
+# ---------- Model runtimes ----------
+
+_FAKE_KEY = "test-placeholder-not-a-key"
+
+
+def test_default_settings_build_the_sdk_runtime_without_an_api_key(tmp_path: Path) -> None:
+    """No ANTHROPIC_API_KEY, default settings: the SDK runtime, built with no I/O."""
+    with patch("agentic_cab.adapters.model_runtime.claude_agent_sdk.query") as query:
+        runtimes = build_model_runtimes(_settings(tmp_path), environ={})
+        runtime = runtimes.new()
+    assert isinstance(runtime, ClaudeAgentSdkRuntime)  # noqa: S101 pytest assertion
+    assert isinstance(runtime, ModelRuntime)  # noqa: S101 pytest assertion
+    query.assert_not_called()
+
+
+def test_each_new_runtime_is_a_fresh_instance(tmp_path: Path) -> None:
+    runtimes = build_model_runtimes(_settings(tmp_path), environ={})
+    assert runtimes.new() is not runtimes.new()  # noqa: S101 pytest assertion
+
+
+def test_api_setting_builds_the_api_runtime(tmp_path: Path) -> None:
+    settings = replace(_settings(tmp_path), model_runtime="api")
+    runtimes = build_model_runtimes(settings, environ={}, api_client_factory=MagicMock)
+    assert isinstance(runtimes.new(), AnthropicApiRuntime)  # noqa: S101 pytest assertion
+
+
+@pytest.mark.parametrize("mode", ["sdk", "api"])
+def test_api_key_presence_is_logged_only_in_sdk_mode_and_never_its_value(
+    tmp_path: Path, mode: str
+) -> None:
+    settings = replace(_settings(tmp_path), model_runtime=mode)
+    with capture_logs() as logs:
+        build_model_runtimes(
+            settings, environ={"ANTHROPIC_API_KEY": _FAKE_KEY}, api_client_factory=MagicMock
+        )
+    events = [e for e in logs if e["event"] == "model_runtime.sdk.api_key_present"]
+    assert len(events) == (1 if mode == "sdk" else 0)  # noqa: S101 pytest assertion
+    assert _FAKE_KEY not in repr(logs)  # noqa: S101 pytest assertion
+
+
+def test_no_key_event_without_a_key(tmp_path: Path) -> None:
+    with capture_logs() as logs:
+        build_model_runtimes(_settings(tmp_path), environ={"ANTHROPIC_API_KEY": "  "})
+    assert not [e for e in logs if e["event"] == "model_runtime.sdk.api_key_present"]  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_api_runtimes_aclose_awaits_the_async_client_close(tmp_path: Path) -> None:
+    client = MagicMock()
+    client.close = AsyncMock()
+    settings = replace(_settings(tmp_path), model_runtime="api")
+    runtimes = build_model_runtimes(settings, environ={}, api_client_factory=lambda: client)
+    await runtimes.aclose()
+    client.close.assert_awaited_once_with()
 
 
 def test_web_dependencies_open_nothing_when_the_policy_is_invalid(tmp_path: Path) -> None:
@@ -328,10 +399,13 @@ def test_web_dependencies_open_nothing_when_the_policy_is_invalid(tmp_path: Path
     assert list(tmp_path.iterdir()) == []  # noqa: S101 pytest assertion
 
 
-def test_new_web_session_adapters_are_fresh_per_session() -> None:
+def test_new_web_session_adapters_are_fresh_per_session(tmp_path: Path) -> None:
     clock = SystemClock()
-    a = new_web_session_adapters(clock=clock)
-    b = new_web_session_adapters(clock=clock)
+    runtimes = build_model_runtimes(_settings(tmp_path), environ={})
+    a = new_web_session_adapters(clock=clock, model_runtimes=runtimes)
+    b = new_web_session_adapters(clock=clock, model_runtimes=runtimes)
+    assert isinstance(a.model_runtime, ClaudeAgentSdkRuntime)  # noqa: S101 pytest assertion
+    assert a.model_runtime is not b.model_runtime  # noqa: S101 pytest assertion
     assert isinstance(a.sim, UberSimAdapter)  # noqa: S101 pytest assertion
     assert isinstance(a.meter, InMemoryCostMeter)  # noqa: S101 pytest assertion
     assert isinstance(a.geocodes, GeocodeLedger)  # noqa: S101 pytest assertion
