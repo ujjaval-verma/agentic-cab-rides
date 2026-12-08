@@ -333,6 +333,13 @@ class ModelRuntime(Protocol):
     Returns `(final_text, [*history, user_turn, *new_messages])` in Anthropic
     message shape.
 
+    `history` is the caller's record of the conversation, which the caller
+    persists and hands back next turn. A runtime may send it to the model
+    (`AnthropicApiRuntime`) or may keep the conversation itself and only append
+    to `history` (`ClaudeAgentSdkRuntime` resumes its own SDK session). So one
+    instance serves exactly one conversation: build a fresh runtime per session
+    and pass it back the history it returned, never a different one.
+
     Tool-exception contract (the same on every runtime). When a handler raises:
       (a) `run_turn` raises that same exception object;
       (b) no other handler runs in that turn;
