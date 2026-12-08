@@ -7,7 +7,9 @@ It subclasses the SDK's public `claude_agent_sdk.Transport`, so a
 exception-to-`isError` mapping included). Only the CLI is fake:
 
 1. it answers the SDK's `initialize` control request;
-2. it reads the user prompt;
+2. it reads the user prompt, writes the session transcript when
+   `CliLog.config_dir` is set (a resumed session's content first, as a fork
+   does) and emits the init `system` frame carrying its `session_id`;
 3. it runs the MCP handshake (`initialize`, `notifications/initialized`) and a
    `tools/list` against server `cab` through `mcp_message` control requests;
 4. for each scripted step of the `ScriptedBrain` it emits the assistant
@@ -26,8 +28,10 @@ import asyncio
 import contextlib
 import itertools
 import json
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import mcp.types
@@ -37,6 +41,7 @@ from agentic_cab.core.constants import MODEL_ID
 from tests._model_fakes import ScriptedBrain, Step, message_id, tool_use_id
 
 _PREFIX = "mcp__cab__"
+_PROJECT = "-fake-project"
 _END = object()
 
 
@@ -47,6 +52,14 @@ class CliLog:
     instances: list[FakeClaudeCli] = field(default_factory=list)
     options: list[ClaudeAgentOptions] = field(default_factory=list)
     session_counter: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
+    # When set, each CLI writes its session transcript under here, as Claude Code
+    # does under its config dir (`CLAUDE_CONFIG_DIR` or `~/.claude`).
+    config_dir: Path | None = None
+
+    def transcript(self, session_id: str) -> Path | None:
+        if self.config_dir is None:
+            return None
+        return self.config_dir / "projects" / _PROJECT / f"{session_id}.jsonl"
 
 
 class FakeClaudeCli(Transport):
@@ -60,7 +73,8 @@ class FakeClaudeCli(Transport):
         self.options = options
         self.brain = brain
         self.log = log or CliLog()
-        self.session_id = f"fake-session-{next(self.log.session_counter):04d}"
+        # A UUID, as Claude Code's are (deterministic: invariant 9).
+        self.session_id = str(uuid.UUID(int=next(self.log.session_counter)))
         self.connected = False
         self.closed = False
         self.input_ended = False
@@ -149,7 +163,29 @@ class FakeClaudeCli(Transport):
                 future.set_result(response)
         elif kind == "user":
             prompt = frame["message"]["content"]
+            self._write_transcript(prompt)
+            self._emit(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": self.session_id,
+                    "model": MODEL_ID,
+                    "tools": [],
+                }
+            )
             self._script = asyncio.ensure_future(self._run(prompt))
+
+    def _write_transcript(self, prompt: str) -> None:
+        """Write this session's transcript: with `resume`, the prior session's
+        content first (a fork copies the conversation), then the raw prompt."""
+        path = self.log.transcript(self.session_id)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        prior = self.log.transcript(self.options.resume) if self.options.resume else None
+        content = prior.read_text() if prior is not None and prior.exists() else ""
+        line = json.dumps({"type": "user", "sessionId": self.session_id, "content": prompt})
+        path.write_text(content + line + "\n")
 
     async def _mcp(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send one JSON-RPC request to server `cab`; return its JSON-RPC response."""

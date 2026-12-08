@@ -233,6 +233,45 @@ async def test_repl_exits_on_eof(tmp_path: Path) -> None:
     )
 
 
+class _SpyRuntime:
+    """A `ModelRuntime` that records when its session state is released."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    async def run_turn(self, **_kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
+        raise AssertionError("no turn expected")
+
+    def close(self) -> None:
+        self.events.append("runtime.close")
+
+
+@pytest.mark.asyncio
+async def test_repl_exit_closes_the_session_runtime(tmp_path: Path) -> None:
+    """/exit closes the session's runtime (deleting what it kept), before the source."""
+    from rich.console import Console
+
+    from agentic_cab.composition import ModelRuntimes
+
+    events: list[str] = []
+
+    async def _aclose() -> None:
+        events.append("runtimes.aclose")
+
+    inputs = iter(["/exit"])
+    await run_repl(
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+        geocode_fixtures_dir=tmp_path / "geocode",
+        console=Console(force_terminal=False, no_color=True),
+        input_source=lambda: next(inputs, None),
+        channel=_make_deps(tmp_path)["channel"],
+        model_runtimes=ModelRuntimes(new=lambda: _SpyRuntime(events), aclose=_aclose),
+    )
+
+    assert events == ["runtime.close", "runtimes.aclose"]  # noqa: S101 pytest assertion
+
+
 @pytest.mark.asyncio
 async def test_repl_uses_runtime_settings_paths(tmp_path: Path) -> None:
     """settings drive state.db, the chat path, and a writable cache over read-only fixtures."""

@@ -9,15 +9,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI
 
+from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.composition import ModelRuntimes
 from agentic_cab.core.ports import Clock, CostMeter, ModelRuntime, ToolCallable
-from agentic_cab.web.app import create_app
+from agentic_cab.web.app import _evict_session, create_app
 
 _BASE_URL = "http://127.0.0.1:8000"
 
@@ -29,6 +31,10 @@ class _ParkingRuntime:
         self.release = release
         self.entered = entered
         self.turns = 0
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
 
     async def run_turn(
         self,
@@ -148,3 +154,34 @@ async def test_a_pending_model_call_does_not_block_the_event_loop(tmp_path: Path
             event = await asyncio.wait_for(anext(sub), timeout=5)
 
     assert event == {"kind": "agent_reply", "text": "reply 1"}  # noqa: S101 pytest assertion
+
+
+async def test_shutdown_closes_every_live_session_runtime(tmp_path: Path) -> None:
+    source = _Source(released=True)
+    app = _app(tmp_path, source)
+    async with _client(app) as client:
+        await _mint(client)
+        await _mint(client)
+        assert [r.closed for r in source.built] == [0, 0]  # noqa: S101 pytest assertion
+
+    assert [r.closed for r in source.built] == [1, 1]  # noqa: S101 pytest assertion
+
+
+async def test_eviction_closes_the_session_runtime(tmp_path: Path) -> None:
+    source = _Source(released=True)
+    app = _app(tmp_path, source)
+    async with _client(app) as client:
+        sid = await _mint(client)
+        (runtime,) = source.built
+        _evict_session(
+            sid,
+            sessions=app.state.sessions,
+            bus=app.state.bus,
+            clock=FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC)),
+            log=app.state.deps.action_log,
+            reason="idle",
+        )
+        assert runtime.closed == 1  # noqa: S101 pytest assertion
+        assert sid not in app.state.sessions  # noqa: S101 pytest assertion
+
+    assert runtime.closed == 1  # noqa: S101 pytest assertion

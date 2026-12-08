@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -34,6 +35,17 @@ from tests._model_fakes import (
 )
 
 _START = datetime(2026, 5, 20, 9, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Every test here runs against a throwaway Claude Code config dir, never `~/.claude`."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    return tmp_path
+
+
+def _transcripts(config_dir: Path) -> list[Path]:
+    return sorted((config_dir / "projects").rglob("*.jsonl"))
 
 
 def _runtime(brain: ScriptedBrain, log: CliLog) -> ClaudeAgentSdkRuntime:
@@ -86,6 +98,10 @@ async def test_options_are_pinned() -> None:
     assert opts.mcp_servers["cab"].get("type") == "sdk"  # noqa: S101 pytest assertion
     assert opts.model == MODEL_ID  # noqa: S101 pytest assertion
     assert opts.fork_session is True  # noqa: S101 pytest assertion
+    # Deliberately not redirected (moving the config dir hides the user's login,
+    # a store only adds a second copy): transcripts are deleted on `close()`.
+    assert opts.session_store is None  # noqa: S101 pytest assertion
+    assert "CLAUDE_CONFIG_DIR" not in opts.env  # noqa: S101 pytest assertion
 
 
 async def test_mcp_tools_list_is_exactly_the_catalog() -> None:
@@ -220,3 +236,92 @@ async def test_construction_is_lazy_and_turns_are_serialized() -> None:
     assert (await second)[0] == "two"  # noqa: S101 pytest assertion
     assert order == ["start first", "end first", "start second", "end second"]  # noqa: S101 pytest assertion
     assert log.options[1].resume == log.instances[0].session_id  # noqa: S101 pytest assertion
+
+
+async def test_fake_cli_writes_forked_transcripts(config_dir: Path) -> None:
+    """The fake reproduces the leak: each forked turn writes a transcript that
+    carries the whole conversation so far, raw prompt text included."""
+    log = CliLog(config_dir=config_dir)
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
+    await _turn(rt, "first prompt")
+    await _turn(rt, "second prompt")
+
+    files = _transcripts(config_dir)
+    assert len(files) == 2  # noqa: S101 pytest assertion
+    assert all("first prompt" in f.read_text() for f in files)  # noqa: S101 pytest assertion
+
+
+def _leftover_text(config_dir: Path) -> str:
+    return "".join(p.read_text() for p in config_dir.rglob("*") if p.is_file())
+
+
+async def test_close_deletes_every_transcript_the_session_created(config_dir: Path) -> None:
+    log = CliLog(config_dir=config_dir)
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
+    await _turn(rt, "Pick me up at 221B Baker Street, I am Ada Lovelace")
+    await _turn(rt, "Make it a sedan")
+    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert log.options[1].resume == log.instances[0].session_id  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    leftover = _leftover_text(config_dir)
+    assert "Baker" not in leftover  # noqa: S101 pytest assertion
+    assert "Lovelace" not in leftover  # noqa: S101 pytest assertion
+
+
+async def test_close_also_deletes_a_failed_turns_fork(config_dir: Path) -> None:
+    async def _boom(args: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler failed")
+
+    log = CliLog(config_dir=config_dir)
+    brain = ScriptedBrain(
+        turns=[[reply("one")], [tools(call("geocode_address", query="A")), reply("never")]]
+    )
+    rt = _runtime(brain, log)
+    await _turn(rt, "Pick me up at 221B Baker Street")
+    with pytest.raises(RuntimeError, match="handler failed"):
+        await _turn(rt, "go", {**_echo_handlers(), "geocode_address": _boom})
+    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_close_is_idempotent_and_never_raises(config_dir: Path) -> None:
+    log = CliLog(config_dir=config_dir)
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
+    await _turn(rt, "1")
+    await _turn(rt, "2")
+    _transcripts(config_dir)[0].unlink()
+
+    rt.close()
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_a_turn_still_in_flight_at_close_is_deleted_when_it_ends(config_dir: Path) -> None:
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def _slow(args: dict[str, Any]) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {"id": "g"}
+
+    log = CliLog(config_dir=config_dir)
+    rt = _runtime(
+        ScriptedBrain(turns=[[tools(call("geocode_address", query="A")), reply("ok")]]), log
+    )
+    turn = asyncio.create_task(
+        _turn(rt, "Ada Lovelace", {**_echo_handlers(), "geocode_address": _slow})
+    )
+    await entered.wait()
+    rt.close()
+    release.set()
+    await turn
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion

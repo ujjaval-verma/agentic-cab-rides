@@ -333,6 +333,8 @@ def _evict_session(
         meter=sessions[sid].meter, log=log, clock=clock, session_id=sid, reason="web_evicted"
     )
     emit_session_seal(log=log, clock=clock, session_id=sid, reason="web_evicted")
+    # End the runtime's session (the SDK runtime deletes its transcripts). Never raises.
+    sessions[sid].model_runtime.close()
     del sessions[sid]
     bus.close_session(sid)
     _log.info("web.session.evicted", session_id=sid, reason=reason)
@@ -509,11 +511,13 @@ def create_app(
             yield  # app runs here
         finally:
             # Shutdown ends every live session: seal each one's hash chain (a no-op
-            # for a session with no rows). The helper never raises.
-            for sid in list(a.state.sessions):
+            # for a session with no rows), then close its runtime (the SDK runtime
+            # deletes its transcripts). Neither raises.
+            for sid, state in list(a.state.sessions.items()):
                 emit_session_seal(
                     log=deps.action_log, clock=_clock, session_id=sid, reason="web_shutdown"
                 )
+                state.model_runtime.close()
             await deps.aclose()
 
     app = FastAPI(title="Agentic Cab Rides", lifespan=_lifespan)
