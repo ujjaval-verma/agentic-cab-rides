@@ -421,3 +421,33 @@ async def test_a_turn_still_in_flight_at_close_is_deleted_when_it_ends(config_di
     await turn
 
     assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_close_mid_turn_after_prior_turns_leaves_nothing(config_dir: Path) -> None:
+    """A turn that succeeds after `close()` must not keep its fork as a resume point."""
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def _slow(args: dict[str, Any]) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {"id": "g"}
+
+    log = CliLog(config_dir=config_dir)
+    brain = ScriptedBrain(
+        turns=[[reply("one")], [tools(call("geocode_address", query="A")), reply("two")]]
+    )
+    rt = _runtime(brain, log)
+    await _turn(rt, "Pick me up at 221B Baker Street")
+    turn = asyncio.create_task(
+        _turn(rt, "Ada Lovelace", {**_echo_handlers(), "geocode_address": _slow})
+    )
+    await entered.wait()
+    rt.close()
+    release.set()
+    assert (await turn)[0] == "two"  # noqa: S101 pytest assertion
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    leftover = _leftover_text(config_dir)
+    assert "Baker" not in leftover  # noqa: S101 pytest assertion
+    assert "Lovelace" not in leftover  # noqa: S101 pytest assertion
