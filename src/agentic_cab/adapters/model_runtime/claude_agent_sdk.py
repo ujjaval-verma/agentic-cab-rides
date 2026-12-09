@@ -23,10 +23,12 @@ process, or the injected transport) under a per-instance lock:
   succeeds, so a failed turn is invisible to the next one, like the API path's
   unchanged history. Claude Code writes every session (each fork holds the
   whole conversation, raw text included) as a transcript under its config dir.
-  The runtime records every session id its messages report (init `system`,
-  assistant and result messages, failed turns included) and `close()` deletes
-  exactly those with `claude_agent_sdk.delete_session`; a turn still in flight
-  at `close()` deletes its own when it ends. Persistence is deliberately not
+  The runtime names each fork before its turn starts (`session_id`, from the
+  injected `session_id_factory`), and also records every session id its
+  messages report (init `system`, assistant and result messages, failed turns
+  included) in case a CLI ignores the pinned id. `close()` deletes exactly
+  those with `claude_agent_sdk.delete_session`; a turn still in flight at
+  `close()` deletes its own when it ends. Persistence is deliberately not
   redirected: the SDK has no option to turn it off without losing resume,
   `CLAUDE_CONFIG_DIR` in `env` would hide the user's login, and a
   `session_store` only adds a second copy (docs/ARCHITECTURE.md, invariant 8).
@@ -48,6 +50,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Self
@@ -329,10 +332,13 @@ class ClaudeAgentSdkRuntime:
         model: str,
         system_prompt: str,
         transport_factory: TransportFactory | None = None,
+        session_id_factory: Callable[[], str] = lambda: str(uuid.uuid4()),
     ) -> None:
         self._model = model
         self._system_prompt = system_prompt
         self._transport_factory = transport_factory
+        # Names each turn's fork before the turn starts (a UUID, as the SDK requires).
+        self._session_id_factory = session_id_factory
         self._session_id: str | None = None
         self._lock = asyncio.Lock()
         # Every Claude Code session (transcript) this runtime's turns created.
@@ -361,8 +367,9 @@ class ClaudeAgentSdkRuntime:
                 "model_runtime.sdk.transcript_delete_failed", runtime=RUNTIME_NAME, count=failed
             )
 
-    def options(self: Self, *, mcp_server: Any) -> ClaudeAgentOptions:
-        """The SDK options for one turn (pinned by a unit test).
+    def options(self: Self, *, mcp_server: Any, fork_id: str) -> ClaudeAgentOptions:
+        """The SDK options for one turn (pinned by a unit test); `fork_id` names
+        the session this turn forks into.
 
         No `session_store` and no `CLAUDE_CONFIG_DIR` in `env`, on purpose: see
         the module docstring's Session bullet."""
@@ -376,6 +383,7 @@ class ClaudeAgentSdkRuntime:
             model=self._model,
             resume=self._session_id,
             fork_session=True,
+            session_id=fork_id,
             session_store=None,
             env={},
         )
@@ -395,7 +403,11 @@ class ClaudeAgentSdkRuntime:
             server = create_sdk_mcp_server(
                 SERVER_NAME, tools=[_wrap(t, handlers, turn) for t in tools]
             )
-            options = self.options(mcp_server=server)
+            # Known before the CLI writes it, so even a fork whose turn dies
+            # before any message reports its id gets deleted.
+            fork_id = self._session_id_factory()
+            self._created.add(fork_id)
+            options = self.options(mcp_server=server, fork_id=fork_id)
             transport = self._transport_factory(options) if self._transport_factory else None
             messages = query(prompt=user_message, options=options, transport=transport)
             try:

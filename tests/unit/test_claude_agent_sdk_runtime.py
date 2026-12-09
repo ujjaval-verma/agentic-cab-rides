@@ -8,6 +8,7 @@ calls go through the SDK's real MCP bridge and `create_sdk_mcp_server`'s real
 from __future__ import annotations
 
 import asyncio
+import itertools
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,7 +33,7 @@ from agentic_cab.adapters.model_runtime.claude_agent_sdk import (
 from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
 from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.tools.catalog import CATALOG, tool_defs
-from tests._fake_claude_cli import CliLog, FakeClaudeCli
+from tests._fake_claude_cli import CliLog, FakeClaudeCli, FakeCliCrashError
 from tests._model_fakes import (
     FakeAsyncAnthropic,
     ScriptedBrain,
@@ -56,11 +57,18 @@ def _transcripts(config_dir: Path) -> list[Path]:
     return sorted((config_dir / "projects").rglob("*.jsonl"))
 
 
+def _fork_id(n: int) -> str:
+    """The n-th (1-based) fork id `_runtime`'s factory hands out."""
+    return str(uuid.UUID(int=1000 + n))
+
+
 def _runtime(brain: ScriptedBrain, log: CliLog) -> ClaudeAgentSdkRuntime:
+    counter = itertools.count(1)
     return ClaudeAgentSdkRuntime(
         model=MODEL_ID,
         system_prompt=SYSTEM_PROMPT,
         transport_factory=FakeClaudeCli.factory(brain, log),
+        session_id_factory=lambda: _fork_id(next(counter)),
     )
 
 
@@ -91,11 +99,19 @@ async def _turn(
 
 async def test_options_are_pinned() -> None:
     log = CliLog()
-    rt = _runtime(ScriptedBrain(turns=[[reply("hi")]]), log)
+    rt = _runtime(ScriptedBrain(turns=[[reply("hi")], [reply("again")]]), log)
     text, _ = await _turn(rt, "hello")
+    await _turn(rt, "hello again")
 
     assert text == "hi"  # noqa: S101 pytest assertion
-    (opts,) = log.options
+    opts, second = log.options
+    # Each fork's id is assigned before its turn starts, so even a fork whose
+    # turn dies before any message reports the id can be deleted.
+    assert opts.resume is None  # noqa: S101 pytest assertion
+    assert opts.session_id == _fork_id(1)  # noqa: S101 pytest assertion
+    assert second.resume == _fork_id(1)  # noqa: S101 pytest assertion
+    assert second.session_id == _fork_id(2)  # noqa: S101 pytest assertion
+    assert second.fork_session is True  # noqa: S101 pytest assertion
     assert opts.system_prompt == SYSTEM_PROMPT  # noqa: S101 pytest assertion
     assert isinstance(opts.system_prompt, str)  # noqa: S101 pytest assertion
     assert opts.tools == []  # noqa: S101 pytest assertion
@@ -315,6 +331,20 @@ async def test_close_also_deletes_a_failed_turns_fork(config_dir: Path) -> None:
     rt.close()
 
     assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_close_deletes_a_fork_written_before_its_id_was_reported(config_dir: Path) -> None:
+    log = CliLog(config_dir=config_dir, fail_before_init={1})
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("never")]]), log)
+    await _turn(rt, "Pick me up at 221B Baker Street")
+    with pytest.raises(FakeCliCrashError):
+        await _turn(rt, "Ada Lovelace")
+    assert log.transcript(_fork_id(2)) in _transcripts(config_dir)  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    assert "Lovelace" not in _leftover_text(config_dir)  # noqa: S101 pytest assertion
 
 
 async def test_close_is_idempotent_and_never_raises(config_dir: Path) -> None:
