@@ -8,11 +8,19 @@ calls go through the SDK's real MCP bridge and `create_sdk_mcp_server`'s real
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    ResultMessage,
+    SystemMessage,
+    create_sdk_mcp_server,
+    query,
+)
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -102,6 +110,25 @@ async def test_options_are_pinned() -> None:
     # a store only adds a second copy): transcripts are deleted on `close()`.
     assert opts.session_store is None  # noqa: S101 pytest assertion
     assert "CLAUDE_CONFIG_DIR" not in opts.env  # noqa: S101 pytest assertion
+
+
+async def test_fake_cli_uses_the_pinned_session_id(config_dir: Path) -> None:
+    """Like Claude Code's `--session-id`, a pinned `session_id` names the session."""
+    pinned = str(uuid.UUID(int=99))
+    log = CliLog(config_dir=config_dir)
+    options = ClaudeAgentOptions(
+        session_id=pinned, mcp_servers={"cab": create_sdk_mcp_server("cab", tools=[])}
+    )
+    cli = FakeClaudeCli(options, ScriptedBrain(turns=[[reply("hi")]]), log=log)
+
+    messages = [m async for m in query(prompt="hello", options=options, transport=cli)]
+
+    assert cli.session_id == pinned  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(pinned)]  # noqa: S101 pytest assertion
+    (init,) = [m for m in messages if isinstance(m, SystemMessage) and m.subtype == "init"]
+    assert init.data["session_id"] == pinned  # noqa: S101 pytest assertion
+    (result,) = [m for m in messages if isinstance(m, ResultMessage)]
+    assert result.session_id == pinned  # noqa: S101 pytest assertion
 
 
 async def test_mcp_tools_list_is_exactly_the_catalog() -> None:
