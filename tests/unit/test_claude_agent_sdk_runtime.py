@@ -289,9 +289,11 @@ async def test_fake_cli_writes_forked_transcripts(config_dir: Path) -> None:
     await _turn(rt, "first prompt")
     await _turn(rt, "second prompt")
 
-    files = _transcripts(config_dir)
-    assert len(files) == 2  # noqa: S101 pytest assertion
-    assert all("first prompt" in f.read_text() for f in files)  # noqa: S101 pytest assertion
+    # Turn 1's fork is superseded (and deleted); turn 2's carries both prompts.
+    (only,) = _transcripts(config_dir)
+    assert only == log.transcript(_fork_id(2))  # noqa: S101 pytest assertion
+    assert "first prompt" in only.read_text()  # noqa: S101 pytest assertion
+    assert "second prompt" in only.read_text()  # noqa: S101 pytest assertion
 
 
 def _leftover_text(config_dir: Path) -> str:
@@ -303,7 +305,7 @@ async def test_close_deletes_every_transcript_the_session_created(config_dir: Pa
     rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
     await _turn(rt, "Pick me up at 221B Baker Street, I am Ada Lovelace")
     await _turn(rt, "Make it a sedan")
-    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(2))]  # noqa: S101 pytest assertion
 
     rt.close()
 
@@ -326,20 +328,57 @@ async def test_close_also_deletes_a_failed_turns_fork(config_dir: Path) -> None:
     await _turn(rt, "Pick me up at 221B Baker Street")
     with pytest.raises(RuntimeError, match="handler failed"):
         await _turn(rt, "go", {**_echo_handlers(), "geocode_address": _boom})
-    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+    # The failed fork is deleted at once; turn 1's (the resume point) stays.
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
 
     rt.close()
 
     assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
 
 
-async def test_close_deletes_a_fork_written_before_its_id_was_reported(config_dir: Path) -> None:
+async def test_only_the_resume_fork_survives_between_turns(config_dir: Path) -> None:
+    async def _boom(args: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler failed")
+
+    log = CliLog(config_dir=config_dir)
+    brain = ScriptedBrain(
+        turns=[
+            [reply("one")],
+            [tools(call("geocode_address", query="A")), reply("never")],
+            [reply("three")],
+        ]
+    )
+    rt = _runtime(brain, log)
+    await _turn(rt, "Pick me up at 221B Baker Street, I am Ada Lovelace")
+    with pytest.raises(RuntimeError, match="handler failed"):
+        await _turn(rt, "go", {**_echo_handlers(), "geocode_address": _boom})
+    # The failed turn's fork is gone; the one turn 3 resumes from stays.
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
+
+    await _turn(rt, "Make it a sedan")
+
+    # The failed turn did not move the resume pointer.
+    assert log.options[2].resume == _fork_id(1)  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(3))]  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    leftover = _leftover_text(config_dir)
+    assert "Baker" not in leftover  # noqa: S101 pytest assertion
+    assert "Lovelace" not in leftover  # noqa: S101 pytest assertion
+
+
+async def test_a_fork_written_before_its_id_was_reported_is_deleted(config_dir: Path) -> None:
     log = CliLog(config_dir=config_dir, fail_before_init={1})
     rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("never")]]), log)
     await _turn(rt, "Pick me up at 221B Baker Street")
     with pytest.raises(FakeCliCrashError):
         await _turn(rt, "Ada Lovelace")
-    assert log.transcript(_fork_id(2)) in _transcripts(config_dir)  # noqa: S101 pytest assertion
+    # No message ever reported turn 2's id, yet its fork is gone: the id was
+    # assigned before the turn started.
+    assert log.instances[1].session_id == _fork_id(2)  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
 
     rt.close()
 
