@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -41,7 +41,8 @@ from agentic_cab.core.ports import ModelRuntime
 from agentic_cab.core.settings import RuntimeSettings
 from agentic_cab.tools.catalog import CATALOG, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
-from tests._model_fakes import api_runtimes
+from tests._fake_claude_cli import FakeClaudeCli
+from tests._model_fakes import ScriptedBrain, api_runtimes, reply
 from tests.unit._fake_clock import FakeClock
 
 _NOMINATIM_PAYLOAD = [
@@ -378,6 +379,46 @@ def test_no_key_event_without_a_key(tmp_path: Path) -> None:
     with capture_logs() as logs:
         build_model_runtimes(_settings(tmp_path), environ={"ANTHROPIC_API_KEY": "  "})
     assert not [e for e in logs if e["event"] == "model_runtime.sdk.api_key_present"]  # noqa: S101 pytest assertion
+
+
+async def _sdk_cost_bases(tmp_path: Path, environ: dict[str, str]) -> set[str]:
+    """Run one turn on the SDK runtime composition builds, over a fake Claude Code CLI."""
+    real = ClaudeAgentSdkRuntime
+
+    def _with_fake_cli(**kwargs: Any) -> ClaudeAgentSdkRuntime:
+        factory = FakeClaudeCli.factory(ScriptedBrain(turns=[[reply("hi")]]))
+        return real(**kwargs, transport_factory=factory)
+
+    meter = InMemoryCostMeter()
+    with patch("agentic_cab.composition.ClaudeAgentSdkRuntime", _with_fake_cli):
+        runtime = build_model_runtimes(_settings(tmp_path), environ=environ).new()
+    await runtime.run_turn(
+        user_message="hi",
+        history=[],
+        tools=tool_defs(),
+        handlers={},
+        meter=meter,
+        clock=FrozenClock(start=datetime(2026, 5, 20, 9, 0, tzinfo=UTC)),
+    )
+    return {c.cost_basis for c in meter.drain()}
+
+
+@pytest.mark.asyncio
+async def test_sdk_runtime_with_an_api_key_records_billed_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    bases = await _sdk_cost_bases(tmp_path, {"ANTHROPIC_API_KEY": _FAKE_KEY})
+    assert bases == {"billed"}  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
+async def test_sdk_runtime_without_an_api_key_records_api_equivalent_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    assert await _sdk_cost_bases(tmp_path, {}) == {"api_equivalent"}  # noqa: S101 pytest assertion
+    assert await _sdk_cost_bases(tmp_path, {"ANTHROPIC_API_KEY": "  "}) == {"api_equivalent"}  # noqa: S101 pytest assertion
 
 
 @pytest.mark.asyncio

@@ -39,8 +39,10 @@ process, or the injected transport) under a per-instance lock:
   message's own `usage`, priced with `core/pricing.py::price_call` (integer
   microcents; the SDK's float `total_cost_usd` is never read). A call is
   recorded before any tool it asked for runs, so gated outcome rows see the
-  same calls as on the API path. The cost is notional: a subscription is not
-  billed per token.
+  same calls as on the API path. Each call carries the runtime's `cost_basis`,
+  set at construction: `api_equivalent` (the default) is notional, since a
+  subscription is not billed per token; composition passes `billed` when an
+  API key is in play.
 - **History.** SDK messages are translated back into the Anthropic-shaped
   history the API runtime builds (`mcp__cab__` prefix stripped).
 
@@ -79,7 +81,7 @@ from claude_agent_sdk import (
 
 from agentic_cab.core.ports import Clock, CostMeter, ToolCallable
 from agentic_cab.core.pricing import price_call
-from agentic_cab.core.types import LLMCall
+from agentic_cab.core.types import CostBasis, LLMCall
 
 _log = structlog.get_logger(__name__)
 
@@ -135,8 +137,11 @@ class _PendingCall:
 class _Turn:
     """One turn's mutable state, shared by the consumer loop and the tool wrappers."""
 
-    def __init__(self: Self, *, model: str, meter: CostMeter, clock: Clock) -> None:
+    def __init__(
+        self: Self, *, model: str, meter: CostMeter, clock: Clock, cost_basis: CostBasis
+    ) -> None:
         self.model = model
+        self.cost_basis: CostBasis = cost_basis
         self.meter = meter
         self.clock = clock
         self.last_boundary_ns = clock.monotonic_ns()
@@ -204,7 +209,7 @@ class _Turn:
                         cache_creation_input_tokens=cache_creation,
                     ),
                     latency_ms=call.latency_ms,
-                    cost_basis="api_equivalent",
+                    cost_basis=self.cost_basis,
                 )
             )
             self.recorded.add(message_id)
@@ -337,8 +342,10 @@ class ClaudeAgentSdkRuntime:
         system_prompt: str,
         transport_factory: TransportFactory | None = None,
         session_id_factory: Callable[[], str] = lambda: str(uuid.uuid4()),
+        cost_basis: CostBasis = "api_equivalent",
     ) -> None:
         self._model = model
+        self._cost_basis: CostBasis = cost_basis
         self._system_prompt = system_prompt
         self._transport_factory = transport_factory
         # Names each turn's fork before the turn starts (a UUID, as the SDK requires).
@@ -410,7 +417,7 @@ class ClaudeAgentSdkRuntime:
         clock: Clock,
     ) -> tuple[str, list[dict[str, Any]]]:
         async with self._lock:
-            turn = _Turn(model=self._model, meter=meter, clock=clock)
+            turn = _Turn(model=self._model, meter=meter, clock=clock, cost_basis=self._cost_basis)
             server = create_sdk_mcp_server(
                 SERVER_NAME, tools=[_wrap(t, handlers, turn) for t in tools]
             )

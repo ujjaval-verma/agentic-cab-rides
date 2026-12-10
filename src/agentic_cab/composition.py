@@ -79,6 +79,7 @@ from agentic_cab.core.ports import (
     StateStore,
 )
 from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.core.types import CostBasis
 from agentic_cab.tools.catalog import ToolHandler, build_handlers, tool_defs
 from agentic_cab.tools.geocode_ledger import GeocodeLedger
 
@@ -158,17 +159,22 @@ def build_model_runtimes(
     - `sdk` (default): a `ClaudeAgentSdkRuntime` per session on the user's own
       Claude Code login. No API key is needed. If `ANTHROPIC_API_KEY` is in
       `environ`, Claude Code bills it instead of the subscription, so its
-      *presence* (never its value) is logged.
+      *presence* (never its value) is logged, and its calls are `billed`
+      (otherwise `api_equivalent`).
     - `api`: one shared `AsyncAnthropic` (`api_client_factory`, else the SDK
       default, which reads `ANTHROPIC_API_KEY` itself); an
       `AnthropicApiRuntime` per session over it; `aclose` closes the client.
     """
     if settings.model_runtime == "sdk":
+        cost_basis: CostBasis = "api_equivalent"
         if environ.get(API_KEY_ENV, "").strip():
             _log.warning("model_runtime.sdk.api_key_present", variable=API_KEY_ENV)
+            cost_basis = "billed"
 
         def _new_sdk() -> ModelRuntime:
-            return ClaudeAgentSdkRuntime(model=MODEL_ID, system_prompt=SYSTEM_PROMPT)
+            return ClaudeAgentSdkRuntime(
+                model=MODEL_ID, system_prompt=SYSTEM_PROMPT, cost_basis=cost_basis
+            )
 
         return ModelRuntimes(new=_new_sdk, aclose=_no_close)
 

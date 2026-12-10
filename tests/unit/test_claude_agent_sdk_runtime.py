@@ -250,6 +250,27 @@ async def test_one_llm_call_per_message_id_even_when_split() -> None:
     assert [(c.input_tokens, c.output_tokens) for c in calls] == [(300, 40), (500, 10)]  # noqa: S101 pytest assertion
 
 
+async def test_sdk_calls_default_to_api_equivalent() -> None:
+    """A subscription is not billed per token: the cost is the API list price, notional."""
+    meter = InMemoryCostMeter()
+    await _turn(_runtime(ScriptedBrain(turns=[[reply("hi")]]), CliLog()), "go", meter=meter)
+
+    assert {c.cost_basis for c in meter.drain()} == {"api_equivalent"}  # noqa: S101 pytest assertion
+
+
+async def test_sdk_calls_carry_the_cost_basis_given_at_construction() -> None:
+    meter = InMemoryCostMeter()
+    rt = ClaudeAgentSdkRuntime(
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        transport_factory=FakeClaudeCli.factory(ScriptedBrain(turns=[[reply("hi")]]), CliLog()),
+        cost_basis="billed",
+    )
+    await _turn(rt, "go", meter=meter)
+
+    assert {c.cost_basis for c in meter.drain()} == {"billed"}  # noqa: S101 pytest assertion
+
+
 async def test_construction_is_lazy_and_turns_are_serialized() -> None:
     log = CliLog()
     release = asyncio.Event()
