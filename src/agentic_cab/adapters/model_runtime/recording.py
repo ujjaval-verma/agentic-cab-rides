@@ -7,7 +7,8 @@ layer around the two things the port hands over:
   meter (so gated outcome rows drain it as before) and starts or extends the
   current step;
 - `handlers`: each catalog closure is wrapped, so a tool call's input and the
-  JSON result its handler returned are captured, in the order the calls start.
+  JSON result its handler returned are captured, in the order the calls start
+  (results are aliased in that order too, even if they complete out of order).
   The wrapper awaits the same closure, so the gate keeps its channel
   (invariant 2); a channel's y/n decision is never captured as such.
 
@@ -56,6 +57,8 @@ class RecordingRejected(Exception):  # noqa: N818 the name states the outcome
 class _Call:
     name: str
     input: dict[str, Any]
+    raw: Any = None
+    done: bool = False
     result: Any = None
 
 
@@ -63,6 +66,20 @@ class _Call:
 class _Step:
     llm_calls: list[LLMCall] = field(default_factory=list[LLMCall])
     calls: list[_Call] = field(default_factory=list[_Call])
+    aliased: int = 0
+
+    def alias_completed(self: Self, aliases: IdAliaser) -> None:
+        """Alias the results of the completed calls at the head of the slot order.
+
+        Replay mints `@id:N` running the calls one by one in slot (start) order,
+        so a result is aliased only once every call that started before it has
+        completed: calls that run in parallel and finish out of order still get
+        the numbering replay gives them.
+        """
+        while self.aliased < len(self.calls) and self.calls[self.aliased].done:
+            call = self.calls[self.aliased]
+            call.result = aliases.alias(call.raw)
+            self.aliased += 1
 
 
 class _TurnCapture:
@@ -83,10 +100,13 @@ class _TurnCapture:
             if not self.steps:
                 self.steps.append(_Step())
             # Slot taken when the call starts, so the order is the order the model asked.
+            step = self.steps[-1]
             entry = _Call(name=name, input=self.aliases.alias_known(to_json_value(args)))
-            self.steps[-1].calls.append(entry)
+            step.calls.append(entry)
             result = await handler(args)
-            entry.result = self.aliases.alias(to_json_value(result))
+            entry.raw = to_json_value(result)
+            entry.done = True
+            step.alias_completed(self.aliases)
             return result
 
         return _capture
