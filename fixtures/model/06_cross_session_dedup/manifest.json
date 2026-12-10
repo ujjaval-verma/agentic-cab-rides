@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "model": "claude-opus-4-7",
+  "scenario": "06_cross_session_dedup",
+  "source": "scripted-seed",
+  "system_prompt_sha256": "f56ea2503e7cf7feec59013c1edbff88724253f5a41ca03eff96547dee05e52b",
+  "tool_defs_sha256": "d6af11fc01f6aa8f7f726c0aed4d90922d4ca3f3ec163895acb0ed2bb7647d76",
+  "turns": 4,
+  "user_turns_sha256": "fea0524b1db728f64c0429df95db6ce91139fd1a402cb028fba126624a959260"
+}

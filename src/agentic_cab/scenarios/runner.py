@@ -17,20 +17,27 @@ from typing import Any
 import httpx
 import yaml
 
+from agentic_cab.adapters.action_log import JSONLActionLog
 from agentic_cab.adapters.chat_history import write_chat_history
 from agentic_cab.adapters.clock import FrozenClock
+from agentic_cab.adapters.model_runtime.replay import ReplayRuntime
+from agentic_cab.adapters.model_runtime.replay_format import Source
 from agentic_cab.agent.loop import run_turn
 from agentic_cab.agent.session_cost import emit_session_cost
 from agentic_cab.agent.session_seal import emit_session_seal
 from agentic_cab.composition import (
     SCENARIO_GEOCODE_SUBDIR,
+    ModelRuntimes,
     build_model_runtimes,
+    build_recording_runtime,
+    build_replay_runtime,
     build_scenario_runtime,
 )
 from agentic_cab.core.ids import new_turn_id
 from agentic_cab.core.paths import session_chat_path
 from agentic_cab.core.ports import ModelRuntime
 from agentic_cab.core.settings import RuntimeSettings
+from agentic_cab.scenarios.invariants import evaluate
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -60,14 +67,26 @@ async def run_scenario(
     log_dir: Path,
     geocode_fixtures_dir: Path | None = None,
     model_runtime: ModelRuntime | None = None,
+    *,
+    replay_fixtures_dir: Path | None = None,
 ) -> str:
     """Run a scenario end-to-end. Returns session_id.
 
     `model_runtime=None` means the runtime `AGENTIC_CAB_MODEL_RUNTIME` selects
-    (read from `os.environ` here, at call time); tests inject one.
+    (read from `os.environ` here, at call time); tests inject one. With
+    `replay_fixtures_dir` (and no `model_runtime`), the scenario's recorded
+    turns are replayed from `<replay_fixtures_dir>/<name>/` instead: no model is
+    called, a missing or stale recording raises, and every recorded turn must be
+    used up (docs/MODEL_REPLAY.md).
     """
     scn = _load(scenario_path)
     owned_runtimes = None
+    replay: ReplayRuntime | None = None
+    if model_runtime is None and replay_fixtures_dir is not None:
+        replay = build_replay_runtime(
+            scn["name"], replay_fixtures_dir, user_turns=scn["user_turns"]
+        )
+        model_runtime = replay
     if model_runtime is None:
         owned_runtimes = build_model_runtimes(
             RuntimeSettings.from_env(os.environ), environ=os.environ
@@ -104,6 +123,8 @@ async def run_scenario(
                     meter=rt.meter,
                     clock=rt.clock,
                 )
+            if replay is not None:
+                replay.assert_exhausted()
         finally:
             # Record calls made after the last gated drain (the final reply, read-only
             # turns). Inside `finally` so a run that raises still logs what it spent;
@@ -133,3 +154,49 @@ async def run_scenario(
     # Persist chat for transcript renderer (one redacted JSON object per line)
     write_chat_history(session_chat_path(log_dir, rt.session_id), history)
     return rt.session_id
+
+
+class ScenarioInvariantsFailedError(RuntimeError):
+    """A recorded run broke its scenario's YAML invariants, so nothing was saved."""
+
+    def __init__(self, failures: list[tuple[str, dict[str, Any]]]) -> None:
+        super().__init__(f"scenario invariants failed: {failures}")
+        self.failures = failures
+
+
+async def record_scenario(
+    scenario_path: Path,
+    *,
+    fixtures_root: Path,
+    data_dir: Path,
+    log_dir: Path,
+    runtimes: ModelRuntimes,
+    source: Source = "recorded",
+    geocode_fixtures_dir: Path | None = None,
+) -> Path:
+    """Record one scenario's model turns into `<fixtures_root>/<name>/`; returns that dir.
+
+    `runtimes.new()` (the default `sdk` runtime for `make record`) is wrapped in a
+    `RecordingRuntime`; the scenario runs as usual, its YAML invariants must pass,
+    and only then is the recording saved, which the secret/PII scan can still
+    refuse. `runtimes` is closed here.
+    """
+    scn = _load(scenario_path)
+    try:
+        recorder = build_recording_runtime(runtimes.new(), scenario=scn["name"], source=source)
+        session_id = await run_scenario(
+            scenario_path,
+            data_dir=data_dir,
+            log_dir=log_dir,
+            geocode_fixtures_dir=geocode_fixtures_dir,
+            model_runtime=recorder,
+        )
+    finally:
+        await runtimes.aclose()
+    rows = JSONLActionLog(log_dir=log_dir).read(session_id)
+    failures = [(kind, params) for kind, ok, params in evaluate(rows, scn["invariants"]) if not ok]
+    if failures:
+        raise ScenarioInvariantsFailedError(failures)
+    directory = fixtures_root / scn["name"]
+    recorder.save(directory)
+    return directory

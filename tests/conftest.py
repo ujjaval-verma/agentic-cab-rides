@@ -6,10 +6,13 @@ belongs in a nested conftest.py (see tests/contract/conftest.py).
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.core.ports import CostMeter
+from tests._offline import go_offline
 from tests._plugins.lean_output import add_lean_option, configure_lean
 
 _RUNTIME_ENV_VARS = (
@@ -41,6 +44,14 @@ def _hermetic_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     for name in _RUNTIME_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def offline_runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """The scenario runner makes no network call, and Claude Code's config dir is
+    under `tmp_path` (tests/_offline.py). Returns `tmp_path`."""
+    go_offline(monkeypatch, tmp_path)
+    return tmp_path
 
 
 @pytest.fixture

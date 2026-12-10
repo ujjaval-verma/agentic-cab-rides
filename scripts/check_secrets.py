@@ -3,7 +3,10 @@
 
 Complements pre-commit's built-in `detect-private-key` (which catches PEM
 blocks). This hook catches token-shaped secrets — API keys for Anthropic,
-OpenAI, Stripe, GitHub, AWS, etc.
+OpenAI, Stripe, GitHub, AWS, etc. — and, in model recordings under
+`fixtures/model/`, PII (emails, phone numbers, home-directory paths).
+`scan_text` is the same scan over a string; the model recorder runs it over
+a recording before writing it.
 
 Each pattern requires enough alphanumeric entropy after a recognizable
 prefix that placeholder text like `sk-ant-...` or `sk-ant-<your-key>`
@@ -45,6 +48,22 @@ PATTERNS: dict[str, re.Pattern[str]] = {
         r"\beyJ[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b"
     ),
 }
+
+# PII in model recordings (fixtures/model/**, see docs/MODEL_REPLAY.md). A recording
+# is a published artifact built from model and tool text, so it must hold no email,
+# phone number or home-directory path (which names a local user). Scoped to the
+# recordings: docs legitimately carry contact addresses. Character classes keep the
+# path literals themselves out of this file.
+PII_PATTERNS: dict[str, re.Pattern[str]] = {
+    "email": re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}"),
+    "phone": re.compile(
+        r"(?<![\w.])(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.\-])\d{3}[\s.\-]\d{4}(?![\w.])"
+        r"|(?<![\w.])\+\d{10,15}(?![\w.])"
+    ),
+    "home_path": re.compile(r"[/](?:Users|home)[/][^/\s\"'<>]+"),
+}
+# Path segments under which PII_PATTERNS apply and no suppression is honoured.
+PII_SCOPE = ("fixtures", "model")
 
 NOQA_RE = re.compile(r"noqa:\s*secret-scan", re.IGNORECASE)
 
@@ -90,6 +109,45 @@ def tracked_files() -> list[Path]:
     return [REPO_ROOT / p for p in out.stdout.splitlines() if p]
 
 
+def _token_preview(matched: str) -> str:
+    """A short, redacted preview — never echo the full match."""
+    return matched[:10] + "…" + matched[-4:] if len(matched) > 18 else matched[:8] + "…"
+
+
+def _first_hit(line: str, *, pii: bool) -> tuple[str, str] | None:
+    for name, pat in PATTERNS.items():
+        m = pat.search(line)
+        if m:
+            return name, _token_preview(m.group(0))
+    if pii:
+        for name, pat in PII_PATTERNS.items():
+            if pat.search(line):
+                return name, "<redacted>"  # personal data: not even a partial echo
+    return None
+
+
+def scan_text(text: str, *, pii: bool = True) -> list[tuple[int, str, str]]:
+    """(line, pattern name, redacted preview) for each line of `text` that matches.
+
+    `pii=True` (a model recording) adds the PII patterns and honours no
+    `noqa: secret-scan` suppression: a recording cannot legitimately carry one.
+    """
+    hits: list[tuple[int, str, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not pii and NOQA_RE.search(line):
+            continue
+        hit = _first_hit(line, pii=pii)
+        if hit is not None:
+            hits.append((lineno, *hit))  # one hit per line is enough
+    return hits
+
+
+def _in_pii_scope(path: Path) -> bool:
+    parts = path.parts
+    n = len(PII_SCOPE)
+    return any(parts[i : i + n] == PII_SCOPE for i in range(len(parts) - n + 1))
+
+
 def scan_file(path: Path) -> list[tuple[int, str, str]]:
     if path.suffix in SKIP_SUFFIXES:
         return []
@@ -99,22 +157,7 @@ def scan_file(path: Path) -> list[tuple[int, str, str]]:
         text = path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
         return []  # binary or unreadable; skip
-
-    hits: list[tuple[int, str, str]] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if NOQA_RE.search(line):
-            continue
-        for name, pat in PATTERNS.items():
-            m = pat.search(line)
-            if m:
-                # Show a short, redacted preview — never echo the full match.
-                matched = m.group(0)
-                preview = (
-                    matched[:10] + "…" + matched[-4:] if len(matched) > 18 else matched[:8] + "…"
-                )
-                hits.append((lineno, name, preview))
-                break  # one hit per line is enough
-    return hits
+    return scan_text(text, pii=_in_pii_scope(path))
 
 
 def main(argv: list[str]) -> int:

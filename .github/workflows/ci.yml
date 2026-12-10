@@ -37,6 +37,11 @@ jobs:
       - name: Scenario invariants (no LLM, fixtures only)
         run: make transcripts-ci
 
+      # `make verify` already ran every unmarked scenario test, including the replay
+      # of every scenario; this runs the scenario/slow-marked ones it leaves out.
+      - name: Scenario-marked tests (offline replay)
+        run: make test-scenarios
+
   dependency-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 5

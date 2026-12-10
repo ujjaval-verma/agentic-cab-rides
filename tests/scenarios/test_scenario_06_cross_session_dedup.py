@@ -1,6 +1,7 @@
 """End-to-end coverage for scenarios/06_cross_session_dedup.yaml.
 
-Drives the scenario with a live LLM call. Asserts:
+Replays the scenario's model recording (`fixtures/model/06_cross_session_dedup/`),
+so it runs offline with no key or quota. Asserts:
 1. All YAML invariants pass via evaluate().
 2. Hard sanity: exactly two non-replayed executed rows for confirm_booking.
 3. Hard sanity: exactly one outcome row with status="duplicate_intent".
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentic_cab.composition import MODEL_FIXTURES_DIR
 from agentic_cab.scenarios.invariants import evaluate
 from agentic_cab.scenarios.runner import run_scenario
 
@@ -28,6 +30,7 @@ async def test_06_cross_session_dedup(tmp_path: Path) -> None:
         _SCENARIO_PATH,
         data_dir=tmp_path / "data",
         log_dir=tmp_path / "logs",
+        replay_fixtures_dir=MODEL_FIXTURES_DIR,
     )
 
     log_path = tmp_path / "logs" / f"{session_id}.jsonl"

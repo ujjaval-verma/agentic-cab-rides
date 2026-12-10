@@ -8,8 +8,8 @@ SHELL := /usr/bin/env bash
 UV ?= uv
 
 .PHONY: help install hooks link-env repl web transcripts transcripts-ci \
-        test test-fast verify audit lint typecheck fmt fmt-check \
-        clean reset replay audit-verify status demo ship ci-status
+        test test-fast test-scenarios verify audit lint typecheck fmt fmt-check \
+        clean reset record replay audit-verify status demo ship ci-status
 
 ENV_SRC := $(HOME)/.config/agentic-cab-rides/.env
 
@@ -91,8 +91,11 @@ transcripts-ci: ## Run scenarios and assert invariants only (no LLM, no markdown
 	  echo "skip: render-transcripts not yet wired (P0/P1); will run from P2 onwards"; \
 	fi
 
-test: ## Full pytest suite
+test: ## Full pytest suite (scenarios replay recorded model turns: fully offline)
 	$(UV) run pytest
+
+test-scenarios: ## The scenario/slow-marked tests under tests/scenarios (offline replay); test-fast runs the rest
+	$(UV) run pytest --lean -m "scenario or slow" tests/scenarios
 
 test-fast: ## Unit + contract tests only (no scenarios, no slow); lean output
 	$(UV) run pytest --lean -m "not scenario and not slow"
@@ -127,6 +130,10 @@ reset: ## Wipe the data, log, chat and geocode-cache dirs (AGENTIC_CAB_*_DIR) an
 	rm -rf "$(DATA_DIR)" "$(LOG_DIR)" "$(CHAT_DIR)" "$(GEOCODE_CACHE_DIR)"
 	mkdir -p "$(DATA_DIR)" "$(LOG_DIR)" "$(CHAT_DIR)"
 	AGENTIC_CAB_DATA_DIR="$(DATA_DIR)" $(UV) run python -m agentic_cab init-db
+
+record: ## Re-record one scenario's model turns on the default runtime (calls the model): `make record SCENARIO=<name>`
+	@test -n "$(SCENARIO)" || (echo "usage: make record SCENARIO=<scenario name, e.g. 01_happy_path>"; exit 1)
+	$(UV) run python -m agentic_cab record-scenario "$(SCENARIO)"
 
 replay: ## Pretty-print a session log: `make replay SESSION=<id>`
 	@test -n "$(SESSION)" || (echo "usage: make replay SESSION=<session_id>"; exit 1)

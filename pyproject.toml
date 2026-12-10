@@ -124,6 +124,6 @@ filterwarnings = [
 asyncio_mode = "auto"
 markers = [
     "contract: provider contract tests, parameterized across all adapters",
-    "scenario: end-to-end scenario runs (may invoke the LLM)",
+    "scenario: end-to-end scenario runs (offline replay of fixtures/model/ by default)",
     "slow: tests that take longer than 1s",
 ]

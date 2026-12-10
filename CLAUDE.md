@@ -42,8 +42,10 @@ make install         # uv sync + install pre-commit + pre-push hooks
 make repl            # CLI agent (CLIConfirmationChannel)
 make web             # FastAPI + browser at :8000 (WebConfirmationChannel)
 make transcripts     # Regenerate all 6 transcripts from scenarios/
-make test            # Full pytest suite
+make test            # Full pytest suite (scenarios replay recorded model turns: offline)
 make test-fast       # Unit + contract only
+make test-scenarios  # The scenario/slow-marked tests (offline replay); test-fast runs every scenario's replay
+make record SCENARIO=<name>   # Re-record one scenario's model turns (calls the model; docs/MODEL_REPLAY.md)
 make verify          # Pre-push gate: fmt-check + lint + typecheck + test-fast
 make replay SESSION=<id>   # Pretty-print a session log
 make audit-verify SESSION=<id>   # Verify a session log's hash chain offline (OK / BROKEN / UNSEALED)
@@ -59,7 +61,7 @@ make help            # Discover targets
 - **`uv` for everything.** `uv sync`, `uv run`, `uv lock`. `uv.lock` is committed.
 - **`ruff` for lint and format.** Single tool, configured in `pyproject.toml`. No black/isort/flake8.
 - **`pyright` strict** on `core/` and `tools/`; `basic` elsewhere.
-- **`pytest` markers:** `contract` (provider contract suite), `scenario` (end-to-end with LLM), `slow`. `test-fast` excludes the last two.
+- **`pytest` markers:** `contract` (provider contract suite), `scenario` (end-to-end, offline replay of `fixtures/model/` by default), `slow`. `test-fast` excludes the last two.
 - **Conventional Commits** for messages (`feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`).
 - **One concern per commit.** No bundling refactors with features.
 - **Worktrees** under `../agentic-cab-rides-<slug>` when running parallel slices.
