@@ -5,6 +5,8 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import yaml
+
 _ROOT = Path(__file__).resolve().parents[2]
 _LEAN_FLAGS = ("-q", "--tb=short", "--disable-warnings", "--strict-markers", "--strict-config")
 
@@ -36,6 +38,25 @@ def test_make_test_fast_uses_lean_output() -> None:
     recipe = _recipe("test-fast")
     assert "--lean" in recipe  # noqa: S101 pytest assertion
     assert '-m "not scenario and not slow"' in recipe  # noqa: S101 pytest assertion
+
+
+def test_make_test_scenarios_runs_the_scenario_suite() -> None:
+    recipe = _recipe("test-scenarios")
+    assert "pytest" in recipe  # noqa: S101 pytest assertion
+    assert "tests/scenarios" in recipe  # noqa: S101 pytest assertion
+
+
+def test_ci_runs_the_offline_scenarios() -> None:
+    workflow = yaml.safe_load((_ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    runs = [s.get("run", "") for s in workflow["jobs"]["verify"]["steps"]]
+    assert "make test-scenarios" in runs  # noqa: S101 pytest assertion
+
+
+def test_scenario_marker_says_offline_replay() -> None:
+    markers = _pytest_options()["markers"]
+    assert isinstance(markers, list)  # noqa: S101 pytest assertion
+    scenario = next(m for m in markers if m.startswith("scenario:"))
+    assert "offline replay" in scenario  # noqa: S101 pytest assertion
 
 
 def test_verify_still_runs_test_fast() -> None:

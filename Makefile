@@ -8,7 +8,7 @@ SHELL := /usr/bin/env bash
 UV ?= uv
 
 .PHONY: help install hooks link-env repl web transcripts transcripts-ci \
-        test test-fast verify audit lint typecheck fmt fmt-check \
+        test test-fast test-scenarios verify audit lint typecheck fmt fmt-check \
         clean reset record replay audit-verify status demo ship ci-status
 
 ENV_SRC := $(HOME)/.config/agentic-cab-rides/.env
@@ -91,8 +91,11 @@ transcripts-ci: ## Run scenarios and assert invariants only (no LLM, no markdown
 	  echo "skip: render-transcripts not yet wired (P0/P1); will run from P2 onwards"; \
 	fi
 
-test: ## Full pytest suite
+test: ## Full pytest suite (scenarios replay recorded model turns: fully offline)
 	$(UV) run pytest
+
+test-scenarios: ## Every scenario end-to-end, offline: replays fixtures/model/ (no model, key or quota)
+	$(UV) run pytest --lean tests/scenarios
 
 test-fast: ## Unit + contract tests only (no scenarios, no slow); lean output
 	$(UV) run pytest --lean -m "not scenario and not slow"

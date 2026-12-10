@@ -37,6 +37,9 @@ jobs:
       - name: Scenario invariants (no LLM, fixtures only)
         run: make transcripts-ci
 
+      - name: Scenarios (offline replay)
+        run: make test-scenarios
+
   dependency-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 5
