@@ -94,8 +94,8 @@ transcripts-ci: ## Run scenarios and assert invariants only (no LLM, no markdown
 test: ## Full pytest suite (scenarios replay recorded model turns: fully offline)
 	$(UV) run pytest
 
-test-scenarios: ## Every scenario end-to-end, offline: replays fixtures/model/ (no model, key or quota)
-	$(UV) run pytest --lean tests/scenarios
+test-scenarios: ## The scenario/slow-marked tests under tests/scenarios (offline replay); test-fast runs the rest
+	$(UV) run pytest --lean -m "scenario or slow" tests/scenarios
 
 test-fast: ## Unit + contract tests only (no scenarios, no slow); lean output
 	$(UV) run pytest --lean -m "not scenario and not slow"

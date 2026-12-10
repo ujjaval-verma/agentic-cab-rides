@@ -1,7 +1,7 @@
 """Every scenario under `scenarios/` runs end-to-end offline, from its model recording.
 
-No `scenario` marker on purpose: `make test-fast`, `make test`, `make test-scenarios`
-and CI all run these. Each scenario replays `fixtures/model/<name>/` through the
+No `scenario` marker on purpose: `make test-fast` (so `make verify` and CI) and
+`make test` run these. Each scenario replays `fixtures/model/<name>/` through the
 real runner, catalog handlers and `ScriptedConfirmationChannel`: no model, no key,
 no quota, no network. Its YAML invariants must hold and every recorded turn must be
 used up (the runner checks that). A missing or stale recording fails here.

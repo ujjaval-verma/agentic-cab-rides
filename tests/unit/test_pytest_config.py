@@ -40,10 +40,13 @@ def test_make_test_fast_uses_lean_output() -> None:
     assert '-m "not scenario and not slow"' in recipe  # noqa: S101 pytest assertion
 
 
-def test_make_test_scenarios_runs_the_scenario_suite() -> None:
+def test_make_test_scenarios_runs_only_what_test_fast_leaves_out() -> None:
+    """CI runs `make verify` (so `test-fast`) and then `make test-scenarios`: together
+    they cover tests/scenarios exactly once, the unmarked replay suite in `test-fast`."""
     recipe = _recipe("test-scenarios")
     assert "pytest" in recipe  # noqa: S101 pytest assertion
     assert "tests/scenarios" in recipe  # noqa: S101 pytest assertion
+    assert '-m "scenario or slow"' in recipe  # noqa: S101 pytest assertion
 
 
 def test_ci_runs_the_offline_scenarios() -> None:

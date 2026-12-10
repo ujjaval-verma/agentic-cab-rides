@@ -2,7 +2,7 @@
 
 Every scenario under [`scenarios/`](../scenarios) runs end-to-end without a model, a key or quota. `ReplayRuntime` ([`adapters/model_runtime/replay.py`](../src/agentic_cab/adapters/model_runtime/replay.py)) is a `ModelRuntime` adapter that plays the scenario's recorded model turns from `fixtures/model/<scenario>/`. `RecordingRuntime` ([`adapters/model_runtime/recording.py`](../src/agentic_cab/adapters/model_runtime/recording.py)) wraps the default runtime and makes those recordings (`make record`).
 
-`make test`, `make test-fast`, `make test-scenarios` and CI all run the scenarios this way ([`tests/scenarios/test_scenario_replay.py`](../tests/scenarios/test_scenario_replay.py)).
+`make test`, `make test-fast` (so `make verify`) and CI all run the scenarios this way ([`tests/scenarios/test_scenario_replay.py`](../tests/scenarios/test_scenario_replay.py)).
 
 ## What replay does, and what it never does
 
