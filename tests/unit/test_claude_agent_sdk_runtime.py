@@ -250,6 +250,29 @@ async def test_one_llm_call_per_message_id_even_when_split() -> None:
     assert [(c.input_tokens, c.output_tokens) for c in calls] == [(300, 40), (500, 10)]  # noqa: S101 pytest assertion
 
 
+async def test_thinking_and_tool_use_blocks_of_one_message_record_one_call() -> None:
+    """A message with a thinking block and a tool_use block arrives as two frames
+    with one message id: still one model call."""
+    meter = InMemoryCostMeter()
+    brain = ScriptedBrain(
+        turns=[
+            [
+                tools(
+                    call("geocode_address", query="A"),
+                    usage=StepUsage(300, 40),
+                    thinking="Let me look that up.",
+                ),
+                reply("done", usage=StepUsage(500, 10)),
+            ]
+        ]
+    )
+    await _turn(_runtime(brain, CliLog()), "go", meter=meter)
+
+    calls = meter.drain()
+    assert len(calls) == 2  # noqa: S101 pytest assertion
+    assert (calls[0].input_tokens, calls[0].output_tokens) == (300, 40)  # noqa: S101 pytest assertion
+
+
 async def test_sdk_calls_default_to_api_equivalent() -> None:
     """A subscription is not billed per token: the cost is the API list price, notional."""
     meter = InMemoryCostMeter()

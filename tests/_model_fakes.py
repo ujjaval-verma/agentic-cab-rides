@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
@@ -41,11 +41,15 @@ class StepUsage:
 
 @dataclass(frozen=True)
 class Step:
-    """One model response: tool calls (non-empty) or the final `text`."""
+    """One model response: tool calls (non-empty) or the final `text`.
+
+    `thinking`, when set, is a leading thinking block in the same message. Only the fake
+    Claude Code CLI emits it; `FakeAsyncAnthropic` ignores it."""
 
     tool_calls: tuple[ToolCall, ...] = ()
     text: str = ""
     usage: StepUsage = StepUsage(input_tokens=100, output_tokens=20)
+    thinking: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,12 +82,12 @@ def call(name: str, **args: Any) -> ToolCall:
     return ToolCall(name=name, input=args)
 
 
-def tools(*calls: ToolCall, usage: StepUsage | None = None) -> Step:
-    return Step(tool_calls=calls, usage=usage or Step().usage)
+def tools(*calls: ToolCall, usage: StepUsage | None = None, thinking: str = "") -> Step:
+    return Step(tool_calls=calls, usage=usage or Step().usage, thinking=thinking)
 
 
-def reply(text: str, usage: StepUsage | None = None) -> Step:
-    return Step(text=text, usage=usage or Step().usage)
+def reply(text: str, usage: StepUsage | None = None, thinking: str = "") -> Step:
+    return Step(text=text, usage=usage or Step().usage, thinking=thinking)
 
 
 def _default_usage(turn: int, step: int) -> StepUsage:
@@ -130,11 +134,7 @@ class ScriptedBrain:
         )
         step = entry(ctx) if callable(entry) else entry
         if step.usage == Step().usage:
-            step = Step(
-                tool_calls=step.tool_calls,
-                text=step.text,
-                usage=_default_usage(self.turn_index, self.step_index),
-            )
+            step = replace(step, usage=_default_usage(self.turn_index, self.step_index))
         self.step_index += 1
         return step
 

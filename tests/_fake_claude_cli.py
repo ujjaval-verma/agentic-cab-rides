@@ -15,11 +15,14 @@ exception-to-`isError` mapping included). Only the CLI is fake:
 3. it runs the MCP handshake (`initialize`, `notifications/initialized`) and a
    `tools/list` against server `cab` through `mcp_message` control requests;
 4. for each scripted step of the `ScriptedBrain` it emits the assistant
-   message (one frame per content block, all with the same `message_id` and
-   usage, as Claude Code does), then for each tool call sends a `tools/call`
-   and waits for its `control_response`, and emits the matching `user`
-   `tool_result` frame;
-5. it ends with a `result` frame carrying its `session_id`.
+   message (one frame per content block, a leading `thinking` block first
+   when the step sets one, all with the same `message_id` and usage, as
+   Claude Code does; `CliLog.placeholder_output_tokens` swaps each frame's
+   output tokens for a placeholder), then for each tool call sends a
+   `tools/call` and waits for its `control_response`, and emits the matching
+   `user` `tool_result` frame;
+5. it ends with a `result` frame carrying its `session_id` and the turn's real
+   input and output token totals (the sums over the steps' usage).
 
 No subprocess, no network, no login.
 """
@@ -64,6 +67,10 @@ class CliLog:
     # Indexes (into `instances`) of CLIs that die right after writing their
     # transcript, before the init frame reports their session id.
     fail_before_init: set[int] = field(default_factory=set[int])
+    # When set, every assistant frame reports this many output tokens instead of
+    # the step's real count (Claude Code's streamed per-message usage is a
+    # placeholder); the result frame still carries the real totals.
+    placeholder_output_tokens: int | None = None
 
     def transcript(self, session_id: str) -> Path | None:
         if self.config_dir is None:
@@ -266,6 +273,10 @@ class FakeClaudeCli(Transport):
         else:
             blocks = [{"type": "text", "text": step.text}]
             stop_reason = "end_turn"
+        if self.log.placeholder_output_tokens is not None:
+            usage["output_tokens"] = self.log.placeholder_output_tokens
+        if step.thinking:
+            blocks.insert(0, {"type": "thinking", "thinking": step.thinking, "signature": "sig"})
         return [
             {
                 "type": "assistant",
@@ -287,9 +298,12 @@ class FakeClaudeCli(Transport):
     async def _run(self, prompt: str) -> None:
         await self._handshake()
         self.brain.begin_turn(prompt)
+        total_input = total_output = 0
         while True:
             turn, step_no = self.brain.turn_index, self.brain.step_index
             step = self.brain.next_step()
+            total_input += step.usage.input_tokens
+            total_output += step.usage.output_tokens
             for frame in self._assistant_frames(step, turn, step_no):
                 self._emit(frame)
             if not step.tool_calls:
@@ -331,7 +345,7 @@ class FakeClaudeCli(Transport):
                 "num_turns": 1,
                 "session_id": self.session_id,
                 "result": step.text,
-                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "usage": {"input_tokens": total_input, "output_tokens": total_output},
             }
         )
         # Claude Code exits once its stdin closes after the result.
