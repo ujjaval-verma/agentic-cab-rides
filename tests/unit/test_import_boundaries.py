@@ -140,8 +140,25 @@ _COMPOSED_ADAPTERS = (
     "load_policy",
     "AnthropicApiRuntime",
     "ClaudeAgentSdkRuntime",
+    "ReplayRuntime",
+    "RecordingRuntime",
     "AsyncAnthropic",
 )
+
+
+_REPLAY_MODULES = ("replay.py", "recording.py", "replay_format.py")
+
+
+@pytest.mark.parametrize("module", _REPLAY_MODULES)
+def test_replay_adapters_import_only_core_and_their_siblings(module: str) -> None:
+    """The replay adapters see `core/` and each other, nothing else of ours (invariant 1)."""
+    path = _SRC / "adapters" / "model_runtime" / module
+    allowed = ("agentic_cab.core", "agentic_cab.adapters.model_runtime.replay_format")
+    ours = [m for _, m in _imported_modules(path) if _is_under(m, "agentic_cab")]
+    assert ours  # noqa: S101 pytest assertion
+    assert [m for m in ours if not any(_is_under(m, a) for a in allowed)] == []  # noqa: S101 pytest assertion
+    model_sdks = [m for _, m in _imported_modules(path) if m.split(".")[0] in _MODEL_SDKS]
+    assert model_sdks == []  # noqa: S101 pytest assertion
 
 
 def _composition_violations(root: Path) -> list[str]:
@@ -165,6 +182,8 @@ def test_session_adapters_are_built_only_in_the_composition_root() -> None:
         "ClaudeAgentSdkRuntime(model='m', system_prompt='s')",
         "AnthropicApiRuntime(client, model='m', system_prompt='s', max_tokens=1)",
         "AsyncAnthropic()",
+        "ReplayRuntime(path, model='m', system_prompt='s', tools=[])",
+        "RecordingRuntime(inner, scenario='x', model='m', system_prompt='s', scan=scan)",
     ],
 )
 def test_a_model_runtime_built_outside_the_composition_root_is_caught(

@@ -14,7 +14,10 @@ pieces, including the session's own `ModelRuntime`.
 Model runtimes (`build_model_runtimes`): `AGENTIC_CAB_MODEL_RUNTIME=sdk` (the
 default) drives the user's own Claude Code login through the Claude Agent SDK;
 `api` uses the Anthropic API with `ANTHROPIC_API_KEY`. Runtimes are built only
-here; the agent sees them only through the `ModelRuntime` port.
+here; the agent sees them only through the `ModelRuntime` port. Scenarios
+can instead replay committed recordings (`build_replay_runtime`), and
+`make record` wraps the default runtime to make them
+(`build_recording_runtime`); see docs/MODEL_REPLAY.md.
 
 This module sits at the shell level beside `__main__.py`, `web/` and
 `scenarios/`: it imports adapters, tools and agent, and nothing below it imports
@@ -32,6 +35,7 @@ scenario runs use `FrozenClock` at `clock.start` and the scenario's `rng_seed`.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -55,6 +59,9 @@ from agentic_cab.adapters.geocoding.cache import GeocodeCache
 from agentic_cab.adapters.geocoding.nominatim import NominatimGeocoder
 from agentic_cab.adapters.model_runtime.anthropic_api import AnthropicApiRuntime
 from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
+from agentic_cab.adapters.model_runtime.recording import RecordingRuntime, SecretScan
+from agentic_cab.adapters.model_runtime.replay import ReplayRuntime
+from agentic_cab.adapters.model_runtime.replay_format import Source
 from agentic_cab.adapters.policy.yaml_policy import DEFAULT_POLICY_PATH, YamlPolicy, load_policy
 from agentic_cab.adapters.state_store import SqliteStateStore
 from agentic_cab.adapters.uber_sim.provider import UberSimAdapter
@@ -186,6 +193,63 @@ def build_model_runtimes(
         )
 
     return ModelRuntimes(new=_new_api, aclose=client.close)
+
+
+# ---------- Model replay (scenarios) ----------
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+# Committed recordings, one directory per scenario (docs/MODEL_REPLAY.md).
+MODEL_FIXTURES_DIR = _REPO_ROOT / "fixtures" / "model"
+_CHECK_SECRETS = _REPO_ROOT / "scripts" / "check_secrets.py"
+
+
+def build_replay_runtime(
+    scenario_name: str, fixtures_root: Path, *, user_turns: Sequence[str] | None = None
+) -> ReplayRuntime:
+    """A `ReplayRuntime` over `fixtures_root/<scenario_name>`, checked against the
+    pinned model, the system prompt, the catalog's tool definitions and, when
+    given, the scenario's `user_turns`. Raises if the recording is missing or stale;
+    there is no live fallback."""
+    return ReplayRuntime(
+        fixtures_root / scenario_name,
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        tools=tool_defs(),
+        user_turns=user_turns,
+    )
+
+
+def load_secret_scan(script: Path = _CHECK_SECRETS) -> SecretScan:
+    """`scripts/check_secrets.py::scan_text` (PII patterns on) as a `SecretScan`: the
+    pre-commit hook's own scan, so the recorder and the hook cannot disagree."""
+    spec = importlib.util.spec_from_file_location("check_secrets", script)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"secret scanner not found: {script.name}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def _scan(text: str) -> list[str]:
+        return [name for _line, name, _preview in module.scan_text(text, pii=True)]
+
+    return _scan
+
+
+def build_recording_runtime(
+    inner: ModelRuntime,
+    *,
+    scenario: str,
+    source: Source = "recorded",
+    scan: SecretScan | None = None,
+) -> RecordingRuntime:
+    """Wrap `inner` so its turns are recorded for replay (`make record`)."""
+    return RecordingRuntime(
+        inner,
+        scenario=scenario,
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        scan=scan or load_secret_scan(),
+        source=source,
+    )
 
 
 def build_geocoder(

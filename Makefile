@@ -9,7 +9,7 @@ UV ?= uv
 
 .PHONY: help install hooks link-env repl web transcripts transcripts-ci \
         test test-fast verify audit lint typecheck fmt fmt-check \
-        clean reset replay audit-verify status demo ship ci-status
+        clean reset record replay audit-verify status demo ship ci-status
 
 ENV_SRC := $(HOME)/.config/agentic-cab-rides/.env
 
@@ -127,6 +127,10 @@ reset: ## Wipe the data, log, chat and geocode-cache dirs (AGENTIC_CAB_*_DIR) an
 	rm -rf "$(DATA_DIR)" "$(LOG_DIR)" "$(CHAT_DIR)" "$(GEOCODE_CACHE_DIR)"
 	mkdir -p "$(DATA_DIR)" "$(LOG_DIR)" "$(CHAT_DIR)"
 	AGENTIC_CAB_DATA_DIR="$(DATA_DIR)" $(UV) run python -m agentic_cab init-db
+
+record: ## Re-record one scenario's model turns on the default runtime (calls the model): `make record SCENARIO=<name>`
+	@test -n "$(SCENARIO)" || (echo "usage: make record SCENARIO=<scenario name, e.g. 01_happy_path>"; exit 1)
+	$(UV) run python -m agentic_cab record-scenario "$(SCENARIO)"
 
 replay: ## Pretty-print a session log: `make replay SESSION=<id>`
 	@test -n "$(SESSION)" || (echo "usage: make replay SESSION=<session_id>"; exit 1)
