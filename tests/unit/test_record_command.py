@@ -13,55 +13,33 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import yaml
 from typer.testing import CliRunner
 
 from agentic_cab import __main__ as cli
-from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.adapters.model_runtime.replay import ReplayFixtureMissing
-from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
 from agentic_cab.composition import ModelRuntimes, build_replay_runtime
 from agentic_cab.core.constants import MODEL_ID
 from agentic_cab.scenarios import runner
-from tests._fake_claude_cli import FakeClaudeCli
-from tests._scripted_brains import scenario_brain
+from tests._makefile import recipe
+from tests._seed_recordings import seed_runtimes
 
 _ROOT = Path(__file__).resolve().parents[2]
-_RealAsyncClient = httpx.AsyncClient
-
-
-def _no_network(request: httpx.Request) -> httpx.Response:
-    raise AssertionError(f"offline test made a network call: {request.url}")
-
-
-def _offline_client() -> httpx.AsyncClient:
-    return _RealAsyncClient(transport=httpx.MockTransport(_no_network))
-
-
-async def _no_close() -> None:
-    return None
 
 
 def _fake_runtimes(scenario: str) -> Any:
+    """Stands in for `build_model_runtimes`: the SDK runtime over `scenario`'s fake CLI brain."""
+
     def _build(*_args: Any, **_kwargs: Any) -> ModelRuntimes:
-        return ModelRuntimes(
-            new=lambda: ClaudeAgentSdkRuntime(
-                model=MODEL_ID,
-                system_prompt=SYSTEM_PROMPT,
-                transport_factory=FakeClaudeCli.factory(scenario_brain(scenario)),
-            ),
-            aclose=_no_close,
-        )
+        return seed_runtimes(scenario)
 
     return _build
 
 
 @pytest.fixture
-def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    monkeypatch.setattr(runner.httpx, "AsyncClient", _offline_client)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+def offline(offline_runner: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tmp_path = offline_runner
     monkeypatch.setenv("AGENTIC_CAB_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("AGENTIC_CAB_LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.chdir(_ROOT)
@@ -143,19 +121,8 @@ def test_unknown_scenario_fails(offline: Path) -> None:
     assert "99_nope" in result.output  # noqa: S101 pytest assertion
 
 
-def _recipe(target: str) -> str:
-    lines = (_ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith(f"{target}:"))
-    body: list[str] = []
-    for line in lines[start + 1 :]:
-        if not line.startswith("\t"):
-            break
-        body.append(line.strip())
-    return "\n".join(body)
-
-
 def test_make_record_requires_scenario_and_runs_the_command() -> None:
-    recipe = _recipe("record")
-    assert 'test -n "$(SCENARIO)"' in recipe  # noqa: S101 pytest assertion
-    assert "usage: make record SCENARIO=" in recipe  # noqa: S101 pytest assertion
-    assert 'record-scenario "$(SCENARIO)"' in recipe  # noqa: S101 pytest assertion
+    body = recipe("record")
+    assert 'test -n "$(SCENARIO)"' in body  # noqa: S101 pytest assertion
+    assert "usage: make record SCENARIO=" in body  # noqa: S101 pytest assertion
+    assert 'record-scenario "$(SCENARIO)"' in body  # noqa: S101 pytest assertion

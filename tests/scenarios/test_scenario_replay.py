@@ -17,7 +17,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import yaml
 
@@ -30,22 +29,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCENARIOS = _REPO_ROOT / "scenarios"
 _PATHS = sorted(_SCENARIOS.glob("*.yaml"))
 _NAMES = [p.stem for p in _PATHS]
-_RealAsyncClient = httpx.AsyncClient
 
-
-def _no_network(request: httpx.Request) -> httpx.Response:
-    raise AssertionError(f"offline test made a network call: {request.url}")
-
-
-def _offline_client() -> httpx.AsyncClient:
-    return _RealAsyncClient(transport=httpx.MockTransport(_no_network))
-
-
-@pytest.fixture(autouse=True)
-def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(runner.httpx, "AsyncClient", _offline_client)
-    # A replayed run never starts Claude Code; a seed run's fake CLI cleanup stays in tmp.
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+pytestmark = pytest.mark.usefixtures("offline_runner")
 
 
 def _rows(log_dir: Path, session_id: str) -> list[dict[str, Any]]:

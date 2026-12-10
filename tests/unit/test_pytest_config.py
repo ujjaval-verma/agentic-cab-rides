@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from tests._makefile import recipe
+
 _ROOT = Path(__file__).resolve().parents[2]
 _LEAN_FLAGS = ("-q", "--tb=short", "--disable-warnings", "--strict-markers", "--strict-config")
 
@@ -23,30 +25,19 @@ def test_pytest_addopts_are_token_lean() -> None:
     assert not missing  # noqa: S101 pytest assertion
 
 
-def _recipe(target: str) -> str:
-    lines = (_ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith(f"{target}:"))
-    body: list[str] = []
-    for line in lines[start + 1 :]:
-        if not line.startswith("\t"):
-            break
-        body.append(line.strip())
-    return "\n".join(body)
-
-
 def test_make_test_fast_uses_lean_output() -> None:
-    recipe = _recipe("test-fast")
-    assert "--lean" in recipe  # noqa: S101 pytest assertion
-    assert '-m "not scenario and not slow"' in recipe  # noqa: S101 pytest assertion
+    body = recipe("test-fast")
+    assert "--lean" in body  # noqa: S101 pytest assertion
+    assert '-m "not scenario and not slow"' in body  # noqa: S101 pytest assertion
 
 
 def test_make_test_scenarios_runs_only_what_test_fast_leaves_out() -> None:
     """CI runs `make verify` (so `test-fast`) and then `make test-scenarios`: together
     they cover tests/scenarios exactly once, the unmarked replay suite in `test-fast`."""
-    recipe = _recipe("test-scenarios")
-    assert "pytest" in recipe  # noqa: S101 pytest assertion
-    assert "tests/scenarios" in recipe  # noqa: S101 pytest assertion
-    assert '-m "scenario or slow"' in recipe  # noqa: S101 pytest assertion
+    body = recipe("test-scenarios")
+    assert "pytest" in body  # noqa: S101 pytest assertion
+    assert "tests/scenarios" in body  # noqa: S101 pytest assertion
+    assert '-m "scenario or slow"' in body  # noqa: S101 pytest assertion
 
 
 def test_ci_runs_the_offline_scenarios() -> None:

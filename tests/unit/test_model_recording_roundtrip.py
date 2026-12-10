@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 import yaml
 
@@ -33,22 +32,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCENARIOS = _REPO_ROOT / "scenarios"
 # Hash-chain fields hash the per-run ids, so they differ run to run.
 _CHAIN_KEYS = ("prev_hash", "row_hash", "final_hash")
-_RealAsyncClient = httpx.AsyncClient
 
-
-def _no_network(request: httpx.Request) -> httpx.Response:
-    raise AssertionError(f"offline test made a network call: {request.url}")
-
-
-def _offline_client() -> httpx.AsyncClient:
-    return _RealAsyncClient(transport=httpx.MockTransport(_no_network))
-
-
-@pytest.fixture(autouse=True)
-def _offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(runner.httpx, "AsyncClient", _offline_client)
-    # The SDK runtime's close deletes Claude Code transcripts: never `~/.claude`.
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+pytestmark = pytest.mark.usefixtures("offline_runner")
 
 
 def _no_hits(_text: str) -> list[str]:

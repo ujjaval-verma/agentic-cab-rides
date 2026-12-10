@@ -15,14 +15,11 @@ a seed (docs/MODEL_REPLAY.md).
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
-import httpx
+import pytest
 
 from agentic_cab.adapters.model_runtime.claude_agent_sdk import ClaudeAgentSdkRuntime
 from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
@@ -31,11 +28,11 @@ from agentic_cab.core.constants import MODEL_ID
 from agentic_cab.core.ports import ModelRuntime
 from agentic_cab.scenarios import runner
 from tests._fake_claude_cli import FakeClaudeCli
+from tests._offline import go_offline
 from tests._scripted_brains import SCENARIO_NAMES, scenario_brain
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCENARIOS = _REPO_ROOT / "scenarios"
-_RealAsyncClient = httpx.AsyncClient
 
 
 async def _no_close() -> None:
@@ -55,35 +52,12 @@ def seed_runtimes(scenario: str) -> ModelRuntimes:
     return ModelRuntimes(new=_new, aclose=_no_close)
 
 
-def _no_network(request: httpx.Request) -> httpx.Response:
-    raise RuntimeError(f"seed recording made a network call: {request.url}")
-
-
-def _offline_client() -> httpx.AsyncClient:
-    return _RealAsyncClient(transport=httpx.MockTransport(_no_network))
-
-
-@contextmanager
-def _isolated(work_dir: Path) -> Iterator[None]:
-    """No network (geocoding comes only from fixtures/geocode), and the SDK
-    runtime's transcript cleanup pointed at `work_dir`, never the user's config."""
-    saved_client = runner.httpx.AsyncClient
-    saved_config = os.environ.get("CLAUDE_CONFIG_DIR")
-    runner.httpx.AsyncClient = _offline_client  # type: ignore[misc]
-    os.environ["CLAUDE_CONFIG_DIR"] = str(work_dir / "claude-config")
-    try:
-        yield
-    finally:
-        runner.httpx.AsyncClient = saved_client  # type: ignore[misc]
-        if saved_config is None:
-            os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        else:
-            os.environ["CLAUDE_CONFIG_DIR"] = saved_config
-
-
 async def write_seed(scenario: str, *, fixtures_root: Path, work_dir: Path) -> Path:
-    """Record `scenario`'s scripted seed into `fixtures_root/<scenario>/`; returns that dir."""
-    with _isolated(work_dir):
+    """Record `scenario`'s scripted seed into `fixtures_root/<scenario>/`; returns that dir.
+
+    Runs offline (tests/_offline.py), with Claude Code's config dir under `work_dir`."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        go_offline(monkeypatch, work_dir)
         return await runner.record_scenario(
             _SCENARIOS / f"{scenario}.yaml",
             fixtures_root=fixtures_root,
