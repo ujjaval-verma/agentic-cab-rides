@@ -9,7 +9,9 @@ exception-to-`isError` mapping included). Only the CLI is fake:
 1. it answers the SDK's `initialize` control request;
 2. it reads the user prompt, writes the session transcript when
    `CliLog.config_dir` is set (a resumed session's content first, as a fork
-   does) and emits the init `system` frame carrying its `session_id`;
+   does) and emits the init `system` frame carrying its `session_id` (the
+   pinned `options.session_id` when set, as `--session-id` does); a CLI listed
+   in `CliLog.fail_before_init` instead ends its stream with an error here;
 3. it runs the MCP handshake (`initialize`, `notifications/initialized`) and a
    `tools/list` against server `cab` through `mcp_message` control requests;
 4. for each scripted step of the `ScriptedBrain` it emits the assistant
@@ -45,6 +47,10 @@ _PROJECT = "-fake-project"
 _END = object()
 
 
+class FakeCliCrashError(RuntimeError):
+    """The fake CLI's stream ended with a protocol error (see `CliLog.fail_before_init`)."""
+
+
 @dataclass
 class CliLog:
     """What every `FakeClaudeCli` built by one factory saw, across turns."""
@@ -55,6 +61,9 @@ class CliLog:
     # When set, each CLI writes its session transcript under here, as Claude Code
     # does under its config dir (`CLAUDE_CONFIG_DIR` or `~/.claude`).
     config_dir: Path | None = None
+    # Indexes (into `instances`) of CLIs that die right after writing their
+    # transcript, before the init frame reports their session id.
+    fail_before_init: set[int] = field(default_factory=set[int])
 
     def transcript(self, session_id: str) -> Path | None:
         if self.config_dir is None:
@@ -73,8 +82,10 @@ class FakeClaudeCli(Transport):
         self.options = options
         self.brain = brain
         self.log = log or CliLog()
-        # A UUID, as Claude Code's are (deterministic: invariant 9).
-        self.session_id = str(uuid.UUID(int=next(self.log.session_counter)))
+        # The pinned id (`--session-id`) when given, else a UUID as Claude Code's
+        # are (deterministic: invariant 9).
+        self.index = len(self.log.instances)
+        self.session_id = options.session_id or str(uuid.UUID(int=next(self.log.session_counter)))
         self.connected = False
         self.closed = False
         self.input_ended = False
@@ -134,6 +145,8 @@ class FakeClaudeCli(Transport):
             item = await self._out.get()
             if item is _END:
                 return
+            if isinstance(item, FakeCliCrashError):
+                raise item
             yield item
 
     # ---------- the CLI side ----------
@@ -164,6 +177,9 @@ class FakeClaudeCli(Transport):
         elif kind == "user":
             prompt = frame["message"]["content"]
             self._write_transcript(prompt)
+            if self.index in self.log.fail_before_init:
+                self._out.put_nowait(FakeCliCrashError("CLI died before its init frame"))
+                return
             self._emit(
                 {
                     "type": "system",

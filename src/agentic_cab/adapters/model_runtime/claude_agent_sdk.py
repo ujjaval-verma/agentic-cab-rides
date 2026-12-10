@@ -23,10 +23,15 @@ process, or the injected transport) under a per-instance lock:
   succeeds, so a failed turn is invisible to the next one, like the API path's
   unchanged history. Claude Code writes every session (each fork holds the
   whole conversation, raw text included) as a transcript under its config dir.
-  The runtime records every session id its messages report (init `system`,
-  assistant and result messages, failed turns included) and `close()` deletes
-  exactly those with `claude_agent_sdk.delete_session`; a turn still in flight
-  at `close()` deletes its own when it ends. Persistence is deliberately not
+  The runtime names each fork before its turn starts (`session_id`, from the
+  injected `session_id_factory`), and also records every session id its
+  messages report (init `system`, assistant and result messages, failed turns
+  included) in case a CLI ignores the pinned id. Those ids are deleted with
+  `claude_agent_sdk.delete_session`: a failed turn deletes its own fork when
+  it ends (and its ids are retried by the next purge), a successful turn
+  deletes every other one except its own (the next turn's resume point), and
+  `close()` deletes that last one; a turn still in flight at `close()` deletes
+  its own when it ends. Persistence is deliberately not
   redirected: the SDK has no option to turn it off without losing resume,
   `CLAUDE_CONFIG_DIR` in `env` would hide the user's login, and a
   `session_store` only adds a second copy (docs/ARCHITECTURE.md, invariant 8).
@@ -48,6 +53,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Self
@@ -329,10 +335,13 @@ class ClaudeAgentSdkRuntime:
         model: str,
         system_prompt: str,
         transport_factory: TransportFactory | None = None,
+        session_id_factory: Callable[[], str] = lambda: str(uuid.uuid4()),
     ) -> None:
         self._model = model
         self._system_prompt = system_prompt
         self._transport_factory = transport_factory
+        # Names each turn's fork before the turn starts (a UUID, as the SDK requires).
+        self._session_id_factory = session_id_factory
         self._session_id: str | None = None
         self._lock = asyncio.Lock()
         # Every Claude Code session (transcript) this runtime's turns created.
@@ -343,26 +352,34 @@ class ClaudeAgentSdkRuntime:
         """Delete every Claude Code transcript this session created. Idempotent,
         never raises. A turn still in flight purges again when it ends."""
         self._closed = True
-        self._purge()
+        self._purge(keep=None)
 
-    def _purge(self: Self) -> None:
+    def _purge(self: Self, keep: str | None) -> None:
+        """Delete every transcript this session created except `keep` (the one
+        the next turn resumes from), and forget them."""
+        self._delete(self._created - {keep})
+        self._created = {keep} if keep in self._created else set()
+
+    @staticmethod
+    def _delete(session_ids: set[str]) -> None:
+        """Delete these transcripts; one already gone is fine. Never raises."""
         failed = 0
-        for session_id in sorted(self._created):
+        for session_id in sorted(session_ids):
             try:
                 delete_session(session_id)
             except FileNotFoundError:
                 pass
             except (OSError, ValueError):
                 failed += 1
-        self._created.clear()
         if failed:
             # Count only: a session id or path never enters the log (invariant 8).
             _log.warning(
                 "model_runtime.sdk.transcript_delete_failed", runtime=RUNTIME_NAME, count=failed
             )
 
-    def options(self: Self, *, mcp_server: Any) -> ClaudeAgentOptions:
-        """The SDK options for one turn (pinned by a unit test).
+    def options(self: Self, *, mcp_server: Any, fork_id: str) -> ClaudeAgentOptions:
+        """The SDK options for one turn (pinned by a unit test); `fork_id` names
+        the session this turn forks into.
 
         No `session_store` and no `CLAUDE_CONFIG_DIR` in `env`, on purpose: see
         the module docstring's Session bullet."""
@@ -376,6 +393,7 @@ class ClaudeAgentSdkRuntime:
             model=self._model,
             resume=self._session_id,
             fork_session=True,
+            session_id=fork_id,
             session_store=None,
             env={},
         )
@@ -395,9 +413,14 @@ class ClaudeAgentSdkRuntime:
             server = create_sdk_mcp_server(
                 SERVER_NAME, tools=[_wrap(t, handlers, turn) for t in tools]
             )
-            options = self.options(mcp_server=server)
+            # Known before the CLI writes it, so even a fork whose turn dies
+            # before any message reports its id gets deleted.
+            fork_id = self._session_id_factory()
+            self._created.add(fork_id)
+            options = self.options(mcp_server=server, fork_id=fork_id)
             transport = self._transport_factory(options) if self._transport_factory else None
             messages = query(prompt=user_message, options=options, transport=transport)
+            completed = False
             try:
                 completed = await self._consume(messages, turn)
             finally:
@@ -409,12 +432,18 @@ class ClaudeAgentSdkRuntime:
                     # Failed and aborted turns wrote a transcript too.
                     self._created |= turn.session_ids
                     if self._closed:
-                        self._purge()
+                        self._purge(keep=None)
+                    elif not completed or turn.error is not None or turn.session_id is None:
+                        # This turn failed: delete its fork now, but keep its ids,
+                        # so the next purge retries a file a dying child wrote late.
+                        self._delete(({fork_id} | turn.session_ids) - {self._session_id})
             if turn.error is not None:
                 raise turn.error
             if not completed or turn.session_id is None:
                 raise ClaudeCodeError("Claude Code ended the turn without a result")
             self._session_id = turn.session_id
+            # Only the fork the next turn resumes from stays on disk.
+            self._purge(keep=None if self._closed else self._session_id)
             _log.info(
                 "model_runtime.turn",
                 runtime=RUNTIME_NAME,

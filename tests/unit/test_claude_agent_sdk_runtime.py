@@ -8,11 +8,20 @@ calls go through the SDK's real MCP bridge and `create_sdk_mcp_server`'s real
 from __future__ import annotations
 
 import asyncio
+import itertools
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    ResultMessage,
+    SystemMessage,
+    create_sdk_mcp_server,
+    query,
+)
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -24,7 +33,7 @@ from agentic_cab.adapters.model_runtime.claude_agent_sdk import (
 from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
 from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
 from agentic_cab.tools.catalog import CATALOG, tool_defs
-from tests._fake_claude_cli import CliLog, FakeClaudeCli
+from tests._fake_claude_cli import CliLog, FakeClaudeCli, FakeCliCrashError
 from tests._model_fakes import (
     FakeAsyncAnthropic,
     ScriptedBrain,
@@ -48,11 +57,18 @@ def _transcripts(config_dir: Path) -> list[Path]:
     return sorted((config_dir / "projects").rglob("*.jsonl"))
 
 
+def _fork_id(n: int) -> str:
+    """The n-th (1-based) fork id `_runtime`'s factory hands out."""
+    return str(uuid.UUID(int=1000 + n))
+
+
 def _runtime(brain: ScriptedBrain, log: CliLog) -> ClaudeAgentSdkRuntime:
+    counter = itertools.count(1)
     return ClaudeAgentSdkRuntime(
         model=MODEL_ID,
         system_prompt=SYSTEM_PROMPT,
         transport_factory=FakeClaudeCli.factory(brain, log),
+        session_id_factory=lambda: _fork_id(next(counter)),
     )
 
 
@@ -83,11 +99,19 @@ async def _turn(
 
 async def test_options_are_pinned() -> None:
     log = CliLog()
-    rt = _runtime(ScriptedBrain(turns=[[reply("hi")]]), log)
+    rt = _runtime(ScriptedBrain(turns=[[reply("hi")], [reply("again")]]), log)
     text, _ = await _turn(rt, "hello")
+    await _turn(rt, "hello again")
 
     assert text == "hi"  # noqa: S101 pytest assertion
-    (opts,) = log.options
+    opts, second = log.options
+    # Each fork's id is assigned before its turn starts, so even a fork whose
+    # turn dies before any message reports the id can be deleted.
+    assert opts.resume is None  # noqa: S101 pytest assertion
+    assert opts.session_id == _fork_id(1)  # noqa: S101 pytest assertion
+    assert second.resume == _fork_id(1)  # noqa: S101 pytest assertion
+    assert second.session_id == _fork_id(2)  # noqa: S101 pytest assertion
+    assert second.fork_session is True  # noqa: S101 pytest assertion
     assert opts.system_prompt == SYSTEM_PROMPT  # noqa: S101 pytest assertion
     assert isinstance(opts.system_prompt, str)  # noqa: S101 pytest assertion
     assert opts.tools == []  # noqa: S101 pytest assertion
@@ -102,6 +126,25 @@ async def test_options_are_pinned() -> None:
     # a store only adds a second copy): transcripts are deleted on `close()`.
     assert opts.session_store is None  # noqa: S101 pytest assertion
     assert "CLAUDE_CONFIG_DIR" not in opts.env  # noqa: S101 pytest assertion
+
+
+async def test_fake_cli_uses_the_pinned_session_id(config_dir: Path) -> None:
+    """Like Claude Code's `--session-id`, a pinned `session_id` names the session."""
+    pinned = str(uuid.UUID(int=99))
+    log = CliLog(config_dir=config_dir)
+    options = ClaudeAgentOptions(
+        session_id=pinned, mcp_servers={"cab": create_sdk_mcp_server("cab", tools=[])}
+    )
+    cli = FakeClaudeCli(options, ScriptedBrain(turns=[[reply("hi")]]), log=log)
+
+    messages = [m async for m in query(prompt="hello", options=options, transport=cli)]
+
+    assert cli.session_id == pinned  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(pinned)]  # noqa: S101 pytest assertion
+    (init,) = [m for m in messages if isinstance(m, SystemMessage) and m.subtype == "init"]
+    assert init.data["session_id"] == pinned  # noqa: S101 pytest assertion
+    (result,) = [m for m in messages if isinstance(m, ResultMessage)]
+    assert result.session_id == pinned  # noqa: S101 pytest assertion
 
 
 async def test_mcp_tools_list_is_exactly_the_catalog() -> None:
@@ -246,9 +289,11 @@ async def test_fake_cli_writes_forked_transcripts(config_dir: Path) -> None:
     await _turn(rt, "first prompt")
     await _turn(rt, "second prompt")
 
-    files = _transcripts(config_dir)
-    assert len(files) == 2  # noqa: S101 pytest assertion
-    assert all("first prompt" in f.read_text() for f in files)  # noqa: S101 pytest assertion
+    # Turn 1's fork is superseded (and deleted); turn 2's carries both prompts.
+    (only,) = _transcripts(config_dir)
+    assert only == log.transcript(_fork_id(2))  # noqa: S101 pytest assertion
+    assert "first prompt" in only.read_text()  # noqa: S101 pytest assertion
+    assert "second prompt" in only.read_text()  # noqa: S101 pytest assertion
 
 
 def _leftover_text(config_dir: Path) -> str:
@@ -260,7 +305,7 @@ async def test_close_deletes_every_transcript_the_session_created(config_dir: Pa
     rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("two")]]), log)
     await _turn(rt, "Pick me up at 221B Baker Street, I am Ada Lovelace")
     await _turn(rt, "Make it a sedan")
-    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(2))]  # noqa: S101 pytest assertion
 
     rt.close()
 
@@ -283,11 +328,62 @@ async def test_close_also_deletes_a_failed_turns_fork(config_dir: Path) -> None:
     await _turn(rt, "Pick me up at 221B Baker Street")
     with pytest.raises(RuntimeError, match="handler failed"):
         await _turn(rt, "go", {**_echo_handlers(), "geocode_address": _boom})
-    assert len(_transcripts(config_dir)) == 2  # noqa: S101 pytest assertion
+    # The failed fork is deleted at once; turn 1's (the resume point) stays.
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
 
     rt.close()
 
     assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_only_the_resume_fork_survives_between_turns(config_dir: Path) -> None:
+    async def _boom(args: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("handler failed")
+
+    log = CliLog(config_dir=config_dir)
+    brain = ScriptedBrain(
+        turns=[
+            [reply("one")],
+            [tools(call("geocode_address", query="A")), reply("never")],
+            [reply("three")],
+        ]
+    )
+    rt = _runtime(brain, log)
+    await _turn(rt, "Pick me up at 221B Baker Street, I am Ada Lovelace")
+    with pytest.raises(RuntimeError, match="handler failed"):
+        await _turn(rt, "go", {**_echo_handlers(), "geocode_address": _boom})
+    # The failed turn's fork is gone; the one turn 3 resumes from stays.
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
+
+    await _turn(rt, "Make it a sedan")
+
+    # The failed turn did not move the resume pointer.
+    assert log.options[2].resume == _fork_id(1)  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(3))]  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    leftover = _leftover_text(config_dir)
+    assert "Baker" not in leftover  # noqa: S101 pytest assertion
+    assert "Lovelace" not in leftover  # noqa: S101 pytest assertion
+
+
+async def test_a_fork_written_before_its_id_was_reported_is_deleted(config_dir: Path) -> None:
+    log = CliLog(config_dir=config_dir, fail_before_init={1})
+    rt = _runtime(ScriptedBrain(turns=[[reply("one")], [reply("never")]]), log)
+    await _turn(rt, "Pick me up at 221B Baker Street")
+    with pytest.raises(FakeCliCrashError):
+        await _turn(rt, "Ada Lovelace")
+    # No message ever reported turn 2's id, yet its fork is gone: the id was
+    # assigned before the turn started.
+    assert log.instances[1].session_id == _fork_id(2)  # noqa: S101 pytest assertion
+    assert _transcripts(config_dir) == [log.transcript(_fork_id(1))]  # noqa: S101 pytest assertion
+
+    rt.close()
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    assert "Lovelace" not in _leftover_text(config_dir)  # noqa: S101 pytest assertion
 
 
 async def test_close_is_idempotent_and_never_raises(config_dir: Path) -> None:
@@ -325,3 +421,33 @@ async def test_a_turn_still_in_flight_at_close_is_deleted_when_it_ends(config_di
     await turn
 
     assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+
+
+async def test_close_mid_turn_after_prior_turns_leaves_nothing(config_dir: Path) -> None:
+    """A turn that succeeds after `close()` must not keep its fork as a resume point."""
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def _slow(args: dict[str, Any]) -> dict[str, Any]:
+        entered.set()
+        await release.wait()
+        return {"id": "g"}
+
+    log = CliLog(config_dir=config_dir)
+    brain = ScriptedBrain(
+        turns=[[reply("one")], [tools(call("geocode_address", query="A")), reply("two")]]
+    )
+    rt = _runtime(brain, log)
+    await _turn(rt, "Pick me up at 221B Baker Street")
+    turn = asyncio.create_task(
+        _turn(rt, "Ada Lovelace", {**_echo_handlers(), "geocode_address": _slow})
+    )
+    await entered.wait()
+    rt.close()
+    release.set()
+    assert (await turn)[0] == "two"  # noqa: S101 pytest assertion
+
+    assert _transcripts(config_dir) == []  # noqa: S101 pytest assertion
+    leftover = _leftover_text(config_dir)
+    assert "Baker" not in leftover  # noqa: S101 pytest assertion
+    assert "Lovelace" not in leftover  # noqa: S101 pytest assertion
