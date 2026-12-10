@@ -42,7 +42,11 @@ process, or the injected transport) under a per-instance lock:
   same calls as on the API path. Each call carries the runtime's `cost_basis`,
   set at construction: `api_equivalent` (the default) is notional, since a
   subscription is not billed per token; composition passes `billed` when an
-  API key is in play.
+  API key is in play. Claude Code's per-message `output_tokens` is a streaming
+  snapshot, so at the result the turn's output is reconciled to
+  `ResultMessage.usage.output_tokens`: the final call (still pending then) takes
+  the remainder. Calls already recorded never change; if the total cannot be
+  met, `model_runtime.sdk.output_unreconciled` logs counts only.
 - **History.** SDK messages are translated back into the Anthropic-shaped
   history the API runtime builds (`mcp__cab__` prefix stripped).
 
@@ -132,6 +136,14 @@ async def _park() -> None:
 class _PendingCall:
     usage: Mapping[str, Any]
     latency_ms: int
+    # Set from `ResultMessage.usage` at the end of the turn; replaces the streamed count.
+    output_override: int | None = None
+
+    @property
+    def output_tokens(self: Self) -> int:
+        if self.output_override is not None:
+            return self.output_override
+        return _int(self.usage, "output_tokens")
 
 
 class _Turn:
@@ -188,7 +200,7 @@ class _Turn:
         """Record every pending model call on the meter, in arrival order."""
         for message_id, call in self.pending.items():
             input_tokens = _int(call.usage, "input_tokens")
-            output_tokens = _int(call.usage, "output_tokens")
+            output_tokens = call.output_tokens
             cache_read = _int(call.usage, "cache_read_input_tokens")
             cache_creation = _int(call.usage, "cache_creation_input_tokens")
             self.input_tokens += input_tokens
@@ -281,7 +293,34 @@ class _Turn:
             self.new_messages.append({"role": "user", "content": results})
         self.last_message_id = None
 
+    def reconcile_output(self: Self, result_total: int) -> None:
+        """Make the turn's recorded output tokens add up to `result_total`.
+
+        Claude Code's per-message `usage` is a streaming snapshot, not the final
+        count; the result's is. The turn's last pending call is its final text
+        message (a tool call flushes everything before it), so it takes whatever
+        the result total leaves over. Calls already recorded cannot change: if
+        the remainder is negative, or nothing is pending, they stay as they are
+        and only counts are logged (invariant 8)."""
+        pending = list(self.pending.values())
+        others = sum(call.output_tokens for call in pending[:-1])
+        remainder = result_total - self.output_tokens - others
+        if pending and remainder >= 0:
+            pending[-1].output_override = remainder
+            return
+        recorded = self.output_tokens + sum(call.output_tokens for call in pending)
+        if recorded != result_total:
+            _log.warning(
+                "model_runtime.sdk.output_unreconciled",
+                runtime=RUNTIME_NAME,
+                result_output_tokens=result_total,
+                recorded_output_tokens=recorded,
+            )
+
     def on_result(self: Self, msg: ResultMessage) -> None:
+        result_total = (msg.usage or {}).get("output_tokens")
+        if isinstance(result_total, int):
+            self.reconcile_output(result_total)
         self.flush()
         if msg.is_error:
             self.fail(ClaudeCodeError(f"Claude Code returned an error result: {msg.subtype}"))
