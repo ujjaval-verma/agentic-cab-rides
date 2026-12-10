@@ -138,6 +138,16 @@ input / output tokens, with cache reads at 0.1x input and cache writes at
 pricing an unknown model at zero would produce a ledger that looks complete
 but reports no spend.
 
+**Billed vs api_equivalent.** Each recorded call carries a `cost_basis`.
+`billed` is money actually charged per token: the API runtime, or the Agent SDK
+runtime when an API key is set. `api_equivalent` is the API list price applied
+to tokens a flat-rate subscription consumed. It is handy for comparing runs
+and sizing what an API deployment would cost, but nobody was invoiced that
+amount, so do not add it to a bill. Because the SDK's per-message output
+counts are streaming snapshots, the SDK runtime reconciles a turn's output
+tokens to the result message's total, applying the remainder to the turn's
+final call, so the ledger's output tokens match what the turn really used.
+
 **Drain points.** Two kinds of row carry `llm_calls_since_last_action` and
 `cost_microcents_since_last_action`:
 

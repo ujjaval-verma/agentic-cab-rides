@@ -8,9 +8,10 @@ by the same scripted brain (`tests/_scripted_brains.py`):
   the tools go through the real `create_sdk_mcp_server` path.
 
 Both runs must pass the scenario's own YAML invariants, and their action logs must
-be equal once per-run ids are stripped (and the meter's `provider`, which names the
-runtime). No network (the runner's HTTP client refuses every request, so geocoding
-comes only from `fixtures/geocode`), no API key, no Claude Code login.
+be equal once per-run ids are stripped (and the meter's `provider` and
+`cost_basis`, which name the runtime and how it is billed). No network (the runner's HTTP
+client refuses every request, so geocoding comes only from `fixtures/geocode`), no API key,
+no Claude Code login.
 """
 
 from __future__ import annotations
@@ -88,6 +89,7 @@ def _comparable(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row.pop(key, None)
         for llm_call in row.get("llm_calls_since_last_action") or []:
             llm_call.pop("provider", None)
+            llm_call.pop("cost_basis", None)
     return out
 
 

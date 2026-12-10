@@ -22,6 +22,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
     query,
 )
+from structlog.testing import capture_logs
 
 from agentic_cab.adapters.clock import FrozenClock
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
@@ -32,6 +33,7 @@ from agentic_cab.adapters.model_runtime.claude_agent_sdk import (
 )
 from agentic_cab.agent.system_prompt import SYSTEM_PROMPT
 from agentic_cab.core.constants import AGENT_MAX_TOKENS, MODEL_ID
+from agentic_cab.core.pricing import price_call
 from agentic_cab.tools.catalog import CATALOG, tool_defs
 from tests._fake_claude_cli import CliLog, FakeClaudeCli, FakeCliCrashError
 from tests._model_fakes import (
@@ -219,10 +221,13 @@ async def test_payloads_and_history_match_the_api_runtime() -> None:
 
     assert sdk_text == api_text == "Prepared."  # noqa: S101 pytest assertion
     assert sdk_history == _drop_none(api_history)  # noqa: S101 pytest assertion
-    api_calls = [c.model_dump(exclude={"provider", "latency_ms"}) for c in api_meter.drain()]
+    api_calls = [
+        c.model_dump(exclude={"provider", "latency_ms", "cost_basis"}) for c in api_meter.drain()
+    ]
     sdk_calls = sdk_meter.drain()
     assert {c.provider for c in sdk_calls} == {"claude-agent-sdk"}  # noqa: S101 pytest assertion
-    assert [c.model_dump(exclude={"provider", "latency_ms"}) for c in sdk_calls] == api_calls  # noqa: S101 pytest assertion
+    sdk_dumps = [c.model_dump(exclude={"provider", "latency_ms", "cost_basis"}) for c in sdk_calls]
+    assert sdk_dumps == api_calls  # noqa: S101 pytest assertion
 
 
 async def test_one_llm_call_per_message_id_even_when_split() -> None:
@@ -245,6 +250,102 @@ async def test_one_llm_call_per_message_id_even_when_split() -> None:
 
     calls = meter.drain()
     assert [(c.input_tokens, c.output_tokens) for c in calls] == [(300, 40), (500, 10)]  # noqa: S101 pytest assertion
+
+
+async def test_thinking_and_tool_use_blocks_of_one_message_record_one_call() -> None:
+    """A message with a thinking block and a tool_use block arrives as two frames
+    with one message id: still one model call."""
+    meter = InMemoryCostMeter()
+    brain = ScriptedBrain(
+        turns=[
+            [
+                tools(
+                    call("geocode_address", query="A"),
+                    usage=StepUsage(300, 40),
+                    thinking="Let me look that up.",
+                ),
+                reply("done", usage=StepUsage(500, 10)),
+            ]
+        ]
+    )
+    await _turn(_runtime(brain, CliLog()), "go", meter=meter)
+
+    calls = meter.drain()
+    assert len(calls) == 2  # noqa: S101 pytest assertion
+    assert (calls[0].input_tokens, calls[0].output_tokens) == (300, 40)  # noqa: S101 pytest assertion
+
+
+async def test_output_tokens_reconcile_to_result_usage() -> None:
+    """Claude Code's per-message output count is a streaming placeholder; the turn's
+    total is the result frame's. The final call (still pending at the result) takes
+    the remainder and is priced for it."""
+    meter = InMemoryCostMeter()
+    log = CliLog(placeholder_output_tokens=1)
+    await _turn(_runtime(_three_step_brain(), log), "book A to B", meter=meter)
+
+    calls = meter.drain()
+    assert len(calls) == 4  # noqa: S101 pytest assertion
+    assert [c.output_tokens for c in calls[:3]] == [1, 1, 1]  # noqa: S101 pytest assertion
+    # The scripted steps' default usage is 50 + step_index output tokens: 50+51+52+53.
+    assert sum(c.output_tokens for c in calls) == 206  # noqa: S101 pytest assertion
+    last = calls[-1]
+    assert last.cost_microcents == price_call(  # noqa: S101 pytest assertion
+        model=MODEL_ID,
+        input_tokens=last.input_tokens,
+        output_tokens=last.output_tokens,
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=0,
+    )
+
+
+async def test_unreconcilable_output_logs_warning_and_keeps_calls() -> None:
+    """Calls already recorded cannot be lowered: if the result total is below what was
+    recorded, the calls stay as they are and only counts are logged."""
+    meter = InMemoryCostMeter()
+    brain = ScriptedBrain(
+        turns=[
+            [
+                tools(call("geocode_address", query="A"), usage=StepUsage(300, 5)),
+                reply("done", usage=StepUsage(500, 5)),
+            ]
+        ]
+    )
+    log = CliLog(placeholder_output_tokens=100)
+    with capture_logs() as logs:
+        await _turn(_runtime(brain, log), "go", meter=meter)
+
+    assert [c.output_tokens for c in meter.drain()] == [100, 100]  # noqa: S101 pytest assertion
+    (event,) = [e for e in logs if e["event"] == "model_runtime.sdk.output_unreconciled"]
+    assert event["result_output_tokens"] == 10  # noqa: S101 pytest assertion
+    assert event["recorded_output_tokens"] == 200  # noqa: S101 pytest assertion
+    assert set(event) == {  # noqa: S101 pytest assertion
+        "event",
+        "log_level",
+        "runtime",
+        "result_output_tokens",
+        "recorded_output_tokens",
+    }
+
+
+async def test_sdk_calls_default_to_api_equivalent() -> None:
+    """A subscription is not billed per token: the cost is the API list price, notional."""
+    meter = InMemoryCostMeter()
+    await _turn(_runtime(ScriptedBrain(turns=[[reply("hi")]]), CliLog()), "go", meter=meter)
+
+    assert {c.cost_basis for c in meter.drain()} == {"api_equivalent"}  # noqa: S101 pytest assertion
+
+
+async def test_sdk_calls_carry_the_cost_basis_given_at_construction() -> None:
+    meter = InMemoryCostMeter()
+    rt = ClaudeAgentSdkRuntime(
+        model=MODEL_ID,
+        system_prompt=SYSTEM_PROMPT,
+        transport_factory=FakeClaudeCli.factory(ScriptedBrain(turns=[[reply("hi")]]), CliLog()),
+        cost_basis="billed",
+    )
+    await _turn(rt, "go", meter=meter)
+
+    assert {c.cost_basis for c in meter.drain()} == {"billed"}  # noqa: S101 pytest assertion
 
 
 async def test_construction_is_lazy_and_turns_are_serialized() -> None:

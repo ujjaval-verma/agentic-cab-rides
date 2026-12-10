@@ -1796,6 +1796,7 @@ def _record_tail(state: _SessionState) -> None:
                 output_tokens=output_tokens,
                 cost_microcents=cost,
                 latency_ms=0,
+                cost_basis="billed",
             )
         )
 

@@ -39,8 +39,14 @@ process, or the injected transport) under a per-instance lock:
   message's own `usage`, priced with `core/pricing.py::price_call` (integer
   microcents; the SDK's float `total_cost_usd` is never read). A call is
   recorded before any tool it asked for runs, so gated outcome rows see the
-  same calls as on the API path. The cost is notional: a subscription is not
-  billed per token.
+  same calls as on the API path. Each call carries the runtime's `cost_basis`,
+  set at construction: `api_equivalent` (the default) is notional, since a
+  subscription is not billed per token; composition passes `billed` when an
+  API key is in play. Claude Code's per-message `output_tokens` is a streaming
+  snapshot, so at the result the turn's output is reconciled to
+  `ResultMessage.usage.output_tokens`: the final call (still pending then) takes
+  the remainder. Calls already recorded never change; if the total cannot be
+  met, `model_runtime.sdk.output_unreconciled` logs counts only.
 - **History.** SDK messages are translated back into the Anthropic-shaped
   history the API runtime builds (`mcp__cab__` prefix stripped).
 
@@ -79,7 +85,7 @@ from claude_agent_sdk import (
 
 from agentic_cab.core.ports import Clock, CostMeter, ToolCallable
 from agentic_cab.core.pricing import price_call
-from agentic_cab.core.types import LLMCall
+from agentic_cab.core.types import CostBasis, LLMCall
 
 _log = structlog.get_logger(__name__)
 
@@ -130,13 +136,24 @@ async def _park() -> None:
 class _PendingCall:
     usage: Mapping[str, Any]
     latency_ms: int
+    # Set from `ResultMessage.usage` at the end of the turn; replaces the streamed count.
+    output_override: int | None = None
+
+    @property
+    def output_tokens(self: Self) -> int:
+        if self.output_override is not None:
+            return self.output_override
+        return _int(self.usage, "output_tokens")
 
 
 class _Turn:
     """One turn's mutable state, shared by the consumer loop and the tool wrappers."""
 
-    def __init__(self: Self, *, model: str, meter: CostMeter, clock: Clock) -> None:
+    def __init__(
+        self: Self, *, model: str, meter: CostMeter, clock: Clock, cost_basis: CostBasis
+    ) -> None:
         self.model = model
+        self.cost_basis: CostBasis = cost_basis
         self.meter = meter
         self.clock = clock
         self.last_boundary_ns = clock.monotonic_ns()
@@ -183,7 +200,7 @@ class _Turn:
         """Record every pending model call on the meter, in arrival order."""
         for message_id, call in self.pending.items():
             input_tokens = _int(call.usage, "input_tokens")
-            output_tokens = _int(call.usage, "output_tokens")
+            output_tokens = call.output_tokens
             cache_read = _int(call.usage, "cache_read_input_tokens")
             cache_creation = _int(call.usage, "cache_creation_input_tokens")
             self.input_tokens += input_tokens
@@ -204,6 +221,7 @@ class _Turn:
                         cache_creation_input_tokens=cache_creation,
                     ),
                     latency_ms=call.latency_ms,
+                    cost_basis=self.cost_basis,
                 )
             )
             self.recorded.add(message_id)
@@ -275,7 +293,34 @@ class _Turn:
             self.new_messages.append({"role": "user", "content": results})
         self.last_message_id = None
 
+    def reconcile_output(self: Self, result_total: int) -> None:
+        """Make the turn's recorded output tokens add up to `result_total`.
+
+        Claude Code's per-message `usage` is a streaming snapshot, not the final
+        count; the result's is. The turn's last pending call is its final text
+        message (a tool call flushes everything before it), so it takes whatever
+        the result total leaves over. Calls already recorded cannot change: if
+        the remainder is negative, or nothing is pending, they stay as they are
+        and only counts are logged (invariant 8)."""
+        pending = list(self.pending.values())
+        others = sum(call.output_tokens for call in pending[:-1])
+        remainder = result_total - self.output_tokens - others
+        if pending and remainder >= 0:
+            pending[-1].output_override = remainder
+            return
+        recorded = self.output_tokens + sum(call.output_tokens for call in pending)
+        if recorded != result_total:
+            _log.warning(
+                "model_runtime.sdk.output_unreconciled",
+                runtime=RUNTIME_NAME,
+                result_output_tokens=result_total,
+                recorded_output_tokens=recorded,
+            )
+
     def on_result(self: Self, msg: ResultMessage) -> None:
+        result_total = (msg.usage or {}).get("output_tokens")
+        if isinstance(result_total, int):
+            self.reconcile_output(result_total)
         self.flush()
         if msg.is_error:
             self.fail(ClaudeCodeError(f"Claude Code returned an error result: {msg.subtype}"))
@@ -336,8 +381,10 @@ class ClaudeAgentSdkRuntime:
         system_prompt: str,
         transport_factory: TransportFactory | None = None,
         session_id_factory: Callable[[], str] = lambda: str(uuid.uuid4()),
+        cost_basis: CostBasis = "api_equivalent",
     ) -> None:
         self._model = model
+        self._cost_basis: CostBasis = cost_basis
         self._system_prompt = system_prompt
         self._transport_factory = transport_factory
         # Names each turn's fork before the turn starts (a UUID, as the SDK requires).
@@ -409,7 +456,7 @@ class ClaudeAgentSdkRuntime:
         clock: Clock,
     ) -> tuple[str, list[dict[str, Any]]]:
         async with self._lock:
-            turn = _Turn(model=self._model, meter=meter, clock=clock)
+            turn = _Turn(model=self._model, meter=meter, clock=clock, cost_basis=self._cost_basis)
             server = create_sdk_mcp_server(
                 SERVER_NAME, tools=[_wrap(t, handlers, turn) for t in tools]
             )

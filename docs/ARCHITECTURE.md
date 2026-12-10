@@ -524,7 +524,8 @@ One more row kind exists, and it is **not** part of any gated action:
  "reason":"repl_exit",   // or "scenario_end" / "web_evicted"
  "llm_calls_since_last_action":[{"provider":"anthropic","model":"...",
    "input_tokens":700,"output_tokens":70,"cache_read_input_tokens":0,
-   "cache_creation_input_tokens":0,"cost_microcents":525000}],
+   "cache_creation_input_tokens":0,"cost_microcents":525000,
+   "cost_basis":"billed"}],   // or "api_equivalent"
  "cost_microcents_since_last_action":525000}
 ```
 
@@ -655,11 +656,26 @@ on every gated action, with `session_cost` as the final checkpoint.
 
 Each `LLMCall` names the runtime in `provider`: `"anthropic"` for the API
 runtime, `"claude-agent-sdk"` for the SDK runtime, which records one call per
-distinct assistant `message_id` from that message's usage. On the SDK runtime the
-cost is **notional**: the same `core/pricing.py::price_call` API price applied to
-the reported tokens, in integer microcents, so the two runtimes' rows compare
-directly. A Claude Code login is not billed per token, and the SDK's float
-`total_cost_usd` is never read.
+distinct assistant `message_id` from that message's usage. Every call is priced
+with `core/pricing.py::price_call` in integer microcents, so the two runtimes'
+rows compare directly, and the SDK's float `total_cost_usd` is never read.
+
+Each `LLMCall` also carries `cost_basis`, which says what that number means:
+
+- `"billed"`: money actually charged per token. The API runtime always stamps
+  it, and so does the SDK runtime when `ANTHROPIC_API_KEY` is present
+  (Claude Code then bills the key, not the login).
+- `"api_equivalent"`: **notional**. The API list price applied to tokens a
+  flat-rate Claude Code subscription consumed. It is useful to compare runs, but
+  it is not an invoice.
+
+`composition.py::build_model_runtimes` picks the basis (the key's presence is
+checked, its value never read); the agent and tools never see it. The SDK's
+per-message `output_tokens` is a streaming snapshot, so the SDK runtime takes
+the turn's output total from `ResultMessage.usage` and applies the remainder to
+the turn's final call. If that total cannot be met (calls already drained to an
+outcome row are not rewritten), it logs `model_runtime.sdk.output_unreconciled`
+with counts only.
 
 These fields carry token counts and integer microcents only —
 `LLMCall.latency_ms` is kept in memory on the meter and deliberately never
