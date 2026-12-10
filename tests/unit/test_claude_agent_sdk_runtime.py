@@ -219,10 +219,13 @@ async def test_payloads_and_history_match_the_api_runtime() -> None:
 
     assert sdk_text == api_text == "Prepared."  # noqa: S101 pytest assertion
     assert sdk_history == _drop_none(api_history)  # noqa: S101 pytest assertion
-    api_calls = [c.model_dump(exclude={"provider", "latency_ms"}) for c in api_meter.drain()]
+    api_calls = [
+        c.model_dump(exclude={"provider", "latency_ms", "cost_basis"}) for c in api_meter.drain()
+    ]
     sdk_calls = sdk_meter.drain()
     assert {c.provider for c in sdk_calls} == {"claude-agent-sdk"}  # noqa: S101 pytest assertion
-    assert [c.model_dump(exclude={"provider", "latency_ms"}) for c in sdk_calls] == api_calls  # noqa: S101 pytest assertion
+    sdk_dumps = [c.model_dump(exclude={"provider", "latency_ms", "cost_basis"}) for c in sdk_calls]
+    assert sdk_dumps == api_calls  # noqa: S101 pytest assertion
 
 
 async def test_one_llm_call_per_message_id_even_when_split() -> None:

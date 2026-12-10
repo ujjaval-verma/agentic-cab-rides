@@ -1,3 +1,6 @@
+import pytest
+from pydantic import ValidationError
+
 from agentic_cab.adapters.cost_meter import InMemoryCostMeter
 from agentic_cab.core.types import LLMCall
 
@@ -10,7 +13,21 @@ def _call(output_tokens: int) -> LLMCall:
         output_tokens=output_tokens,
         cost_microcents=50_000,
         latency_ms=120,
+        cost_basis="billed",
     )
+
+
+def test_llm_call_rejects_an_unknown_cost_basis():
+    with pytest.raises(ValidationError):
+        LLMCall(
+            provider="anthropic",
+            model="claude-opus-4-7",
+            input_tokens=1,
+            output_tokens=1,
+            cost_microcents=1,
+            latency_ms=1,
+            cost_basis="free",  # type: ignore[arg-type]
+        )
 
 
 def test_drain_returns_recorded_calls_in_order():

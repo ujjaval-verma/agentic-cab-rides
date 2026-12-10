@@ -204,6 +204,7 @@ class _Turn:
                         cache_creation_input_tokens=cache_creation,
                     ),
                     latency_ms=call.latency_ms,
+                    cost_basis="api_equivalent",
                 )
             )
             self.recorded.add(message_id)

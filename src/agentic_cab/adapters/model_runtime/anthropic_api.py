@@ -105,6 +105,7 @@ class AnthropicApiRuntime:
                         cache_creation_input_tokens=cache_creation,
                     ),
                     latency_ms=(end_ns - start_ns) // 1_000_000,
+                    cost_basis="billed",
                 )
             )
 

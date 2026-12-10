@@ -44,8 +44,15 @@ class ConfirmationDetails(BaseModel):
 # Microcents (1 cent = 1_000_000 microcents) keep the arithmetic exact and integer —
 # this honours CLAUDE.md invariant 10 rather than carving a float exception into it.
 # Conversion to Money happens only at a render boundary, after summing.
+CostBasis = Literal["api_equivalent", "billed"]
+
+
 class LLMCall(BaseModel):
-    """One model API call, priced. Cost is integer microcents — see CLAUDE.md invariant 10."""
+    """One model API call, priced. Cost is integer microcents — see CLAUDE.md invariant 10.
+
+    `cost_basis` says what the cost means: "billed" is money charged per token (API key);
+    "api_equivalent" is the API list price applied to tokens a flat-rate subscription used.
+    """
 
     model_config = ConfigDict(frozen=True)
     provider: str
@@ -56,6 +63,7 @@ class LLMCall(BaseModel):
     cache_creation_input_tokens: StrictInt = 0
     cost_microcents: StrictInt
     latency_ms: StrictInt
+    cost_basis: CostBasis
 
 
 class AddressRef(BaseModel):

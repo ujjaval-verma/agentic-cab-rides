@@ -38,6 +38,7 @@ def _call(cost_microcents: int, *, input_tokens: int = 10, output_tokens: int = 
         cache_creation_input_tokens=0,
         cost_microcents=cost_microcents,
         latency_ms=999,  # deliberately non-zero — must never reach the emitted row
+        cost_basis="billed",
     )
 
 
@@ -200,6 +201,7 @@ async def test_confirm_provider_raises_still_carries_cost_fields(
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
             "cost_microcents": 4200,
+            "cost_basis": "billed",
         }
     ]
     assert outcome["cost_microcents_since_last_action"] == 4200  # noqa: S101 pytest assertion

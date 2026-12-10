@@ -36,6 +36,7 @@ def _call(input_tokens: int, output_tokens: int, cost: int) -> LLMCall:
         output_tokens=output_tokens,
         cost_microcents=cost,
         latency_ms=1234,
+        cost_basis="billed",
     )
 
 
