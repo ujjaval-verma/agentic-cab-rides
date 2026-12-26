@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import random
-from datetime import datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal
 from typing import ClassVar, Self
 
@@ -105,8 +105,6 @@ class UberSimAdapter:
         self._availability = availability or DriverAvailability()
         self._option_cache: dict[str, Option] = {}
         self._intent_cache: dict[str, Intent] = {}  # option_id → intent that produced it
-        # booking_id → created_at for state machine (we record when confirm happened)
-        self._booking_created_at: dict[str, datetime] = {}
         # Exposed for tests: price cents used in last confirm re-quote
         self.last_confirm_price_cents: int = 0
         # Track whether any draft has been prepared (re-quote context signal)
@@ -186,19 +184,19 @@ class UberSimAdapter:
             confirm_price = draft.option_snapshot.price
         self.last_confirm_price_cents = confirm_price.amount_cents
 
-        booking = Booking(
+        return Booking(
             booking_id="bk-" + idempotency_key[:8],
             draft_id=draft.draft_id,
             status=BookingStatus.REQUESTED,
             provider=self.name,
             summary=draft.option_snapshot,
+            created_at=now,
         )
-        self._booking_created_at[booking.booking_id] = now
-        return booking
 
     async def track(self: Self, booking: Booking) -> Booking:
-        created_at = self._booking_created_at.get(booking.booking_id, self._clock.now())
-        return advance(booking, self._clock, self._availability, created_at)
+        if booking.created_at is None:
+            return booking
+        return advance(booking, self._clock, self._availability, booking.created_at)
 
     async def quote_cancel_fee(self: Self, booking: Booking) -> CancelQuote | NotCancellable:
         return quote_for_status(booking.booking_id, booking.status)
@@ -216,6 +214,7 @@ class UberSimAdapter:
             status=BookingStatus.CANCELLED,
             provider=booking.provider,
             summary=booking.summary,
+            created_at=booking.created_at,
             events=booking.events,
             cancellation=CancellationInfo(
                 cancelled_at=self._clock.now(),

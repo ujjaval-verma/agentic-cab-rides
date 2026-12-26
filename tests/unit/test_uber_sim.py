@@ -182,6 +182,12 @@ async def test_quote_cancel_fee_not_cancellable_without_raising(
 
 
 @pytest.mark.asyncio
+async def test_track_without_a_start_time_keeps_the_known_status(sim: UberSimAdapter) -> None:
+    booking = _make_booking("matched")
+    assert await sim.track(booking) == booking  # noqa: S101 pytest assertion
+
+
+@pytest.mark.asyncio
 async def test_quote_and_cancel_use_the_passed_booking(sim: UberSimAdapter) -> None:
     booking = _make_booking("driver_arriving")
     quote = await sim.quote_cancel_fee(booking)

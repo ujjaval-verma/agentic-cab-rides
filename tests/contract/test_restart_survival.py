@@ -1,6 +1,6 @@
 """Restart-survival contract test — spec §10a + CLAUDE.md inv. 5.
 
-Two scenarios:
+Restart scenarios:
 
 1. **Full-success replay:** Instance A fully confirms (claim + provider.confirm +
    finalize). Instance B uses the same deterministic key against the same SQLite
@@ -16,11 +16,13 @@ Two scenarios:
    NOT call provider.confirm. The tool level is covered by
    test_tool_confirm_in_progress.py; this test verifies the storage contract
    across two SqliteStateStore instances backed by the same file.
+
+3. **Tracking:** A new simulator resumes the ride from its confirmation time.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -279,3 +281,39 @@ async def test_tool_replay_via_same_key_returns_same_booking(tmp_path: Path, met
 
     # provider.confirm was NOT called on Instance B.
     assert not provider_confirm_called, "provider.confirm must not be called on a recalled key"  # noqa: S101 pytest assertion
+
+
+@pytest.mark.contract
+@pytest.mark.asyncio
+async def test_track_keeps_confirmation_time_after_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    store = _make_store(db_path)
+    local = timezone(timedelta(hours=2))
+    clock = FrozenClock(start=datetime(2026, 5, 20, 12, 0, tzinfo=local))
+    sim = UberSimAdapter(clock=clock)
+    draft = Draft(
+        draft_id="D-track",
+        option_snapshot=_booking().summary,
+        fingerprint="f" * 64,
+        created_at=clock.now(),
+        expires_at=clock.now() + timedelta(minutes=3),
+    )
+    store.put_draft(draft)
+    clock.tick(timedelta(seconds=100))  # Measuring from the draft would put the ride in progress.
+    confirmed_at = clock.now()
+    booking = await sim.confirm(draft, idempotency_key="K-track")
+    store.put_booking(booking)
+    store.close()
+
+    clock.tick(timedelta(seconds=90))
+    expected = await sim.track(booking)
+    assert expected.status is BookingStatus.DRIVER_ARRIVING  # noqa: S101 pytest assertion
+    restarted = _make_store(db_path)
+    saved = restarted.get_booking(booking.booking_id)
+    restarted.close()
+    assert saved is not None  # noqa: S101 pytest assertion
+    tracked = await UberSimAdapter(clock=clock).track(saved)
+    assert tracked.status is expected.status  # noqa: S101 pytest assertion
+    assert saved.created_at is not None  # noqa: S101 pytest assertion
+    assert saved.created_at == confirmed_at  # noqa: S101 pytest assertion
+    assert saved.created_at.tzinfo is UTC  # noqa: S101 pytest assertion

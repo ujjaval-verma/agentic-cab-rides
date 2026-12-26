@@ -161,7 +161,9 @@ class SqliteStateStore:
     # --- Bookings ---
 
     def put_booking(self: Self, booking: Booking) -> None:
-        now = datetime.now(UTC).isoformat()
+        now = datetime.now(UTC)
+        # Active bookings are ordered by the timestamp text, so keep it in UTC.
+        created_at = (booking.created_at or now).astimezone(UTC)
         with self._write() as conn:
             conn.execute(
                 """INSERT INTO bookings(booking_id, draft_id, provider, status, summary,
@@ -177,8 +179,8 @@ class SqliteStateStore:
                     booking.provider,
                     booking.status.value,
                     booking.summary.model_dump_json(),
-                    now,
-                    now,
+                    created_at.isoformat(),
+                    now.isoformat(),
                     None,
                     None,
                 ),
@@ -186,7 +188,7 @@ class SqliteStateStore:
 
     def get_booking(self: Self, booking_id: str) -> Booking | None:
         row = self._conn.execute(
-            "SELECT booking_id, draft_id, provider, status, summary"
+            "SELECT booking_id, draft_id, provider, status, summary, created_at"
             " FROM bookings WHERE booking_id = ?",
             (booking_id,),
         ).fetchone()
@@ -200,6 +202,7 @@ class SqliteStateStore:
             provider=row[2],
             status=status if status is not None else BookingStatus(raw_status),
             summary=Option.model_validate_json(row[4]),
+            created_at=datetime.fromisoformat(row[5]),
         )
 
     def update_booking_status(
@@ -255,8 +258,8 @@ class SqliteStateStore:
         return out
 
     def booked_cents_since(self: Self, since: datetime, currency: str) -> int:
-        # Dated by the draft, whose times come from the injected clock; bookings.created_at
-        # is wall-clock time. SQLite's datetime() converts both sides to UTC.
+        # Drafts always use the injected clock. Some bookings use wall time.
+        # SQLite's datetime() converts both sides to UTC.
         row = self._conn.execute(
             "SELECT COALESCE(SUM(json_extract(b.summary, '$.price.amount_cents')), 0)"
             " FROM bookings b JOIN drafts d ON d.draft_id = b.draft_id"

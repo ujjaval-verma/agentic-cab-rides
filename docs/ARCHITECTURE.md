@@ -262,7 +262,10 @@ that the architecture leans on:
   fingerprinted; confirm rejects it unless it equals the route, then it feeds
   re-quote and the intent hash.
 - **`Booking`** carries `summary: Option`, `events: list[BookingEvent]`, and
-  an optional `cancellation: CancellationInfo`. The booking's `intent_hash`
+  an optional `cancellation: CancellationInfo`. UberSim sets `created_at` from its
+  clock on confirmation. SQLite preserves it across updates so a fresh simulator
+  can resume tracking. For providers that omit it, the store uses insertion time.
+  The booking's `intent_hash`
   is not a field on the `Booking` model — it is persisted in SQLite against
   the booking row (written via `store.set_booking_intent_hash`) so the
   cross-session dedup path can look up active bookings by intent without

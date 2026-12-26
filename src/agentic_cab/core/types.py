@@ -230,6 +230,7 @@ class Booking(BaseModel):
     status: BookingStatus
     provider: str
     summary: Option
+    created_at: AwareDatetime | None = None
     events: list[BookingEvent] = Field(default_factory=list[BookingEvent])
     cancellation: CancellationInfo | None = None
 
